@@ -4,7 +4,9 @@ import test from "node:test";
 import { act, createElement } from "react";
 import { ExperimentOverview } from "../src/components/ExperimentOverview.tsx";
 import { renderChat, session } from "./chat.mjs";
+import { fmtClock } from "../src/i18n.ts";
 import { m } from "../src/paraglide/messages.js";
+import { runDuration } from "../src/runDisplay.ts";
 import { capitalized } from "../src/runMonitor/words.ts";
 import { createWorkspace } from "../src/workspace.tsx";
 import { find, render, serveApp, settle } from "./render.mjs";
@@ -32,11 +34,11 @@ const experiment = { id: "e1", projectId: "p", slug: "distil-glue-6l", branchNam
 const project = { id: "p", name: "glue", slug: "glue", githubOwner: "", githubRepo: "", baselineBranch: "main", repoPath: "/r", path: "/r", githubEnabled: false, artifactsDir: "/a" };
 
 /** The experiment's overview over `runs`, newest first; `monitor(id)` answers each monitor read. */
-async function overview(runs, monitor = () => pipeline(), { chat = null, sessions = [], selectedRunId = null } = {}) {
+async function overview(runs, monitor = () => pipeline(), { chat = null, sessions = [], selectedRunId = null, hosts = [] } = {}) {
   const requests = [];
   const shown = { ...experiment, chatSessionId: chat };
   serveApp({
-    "GET /api/compute/hosts": () => [],
+    "GET /api/compute/hosts": () => hosts,
     "GET /api/chat/sessions": () => ({ sessions }),
     "GET /api/projects/p/experiments": () => ({ experiments: [shown] }),
     "GET /api/projects/p/trackio/runs": () => ({ runs: [] }),
@@ -303,12 +305,15 @@ test("a finished run's page shows its blocks during quiet final collection", asy
   assert.ok(!find("button", m.app_retry()));
 });
 
-test("a run that can't be reached says so once, where its sentence goes", async () => {
+test("a run that can't be reached says so once with its next retry, where its sentence goes", async () => {
   const monitor = pipeline();
   const contact = { type: "unreachable", since: now - 60_000, cause: "ssh: connect timed out" };
-  const { container } = await overview([run("r2", { host: "lab-a40", contact, monitor: summary(monitor) })], () => monitor);
+  const nextRetryMs = now + 60_000;
+  const hosts = [{ alias: "lab-a40", status: "backoff", class: "key", sinceMs: contact.since, nextRetryMs }];
+  const { container } = await overview([run("r2", { host: "lab-a40", contact, monitor: summary(monitor) })], () => monitor, { hosts });
   const latest = [...container.querySelectorAll("section")].find((section) => section.querySelector("h2")?.textContent === m.experiment_latest_run());
   assert.equal(text(latest).split("Can't reach lab-a40").length - 1, 1);
+  assert.equal(text(latest).split(m.run_notice_retry_at({ time: fmtClock(nextRetryMs) })).length - 1, 1);
 });
 
 test("run history says what each run finished with or where it stopped", async () => {
@@ -358,8 +363,8 @@ test("run history opens the older SSH run's chart, stats and journal while the l
 
 test("a flagged run only names the agent when the launch chat is known", async () => {
   const flagged = fixture("flagged");
-  const waiting = { ...flagged, runId: "r2", asOf: now, flags: [{ ...flagged.flags[0], state: "waiting", mode: "copilot" }] };
-  const flaggedRun = () => run("r2", { monitor: summary(waiting, { tone: "flag", sentence: flagged.sentence, flag: { id: "f1", state: "waiting", mode: "copilot" } }) });
+  const waiting = { ...flagged, runId: "r2", asOf: now, flags: [{ ...flagged.flags[0], state: "waiting" }] };
+  const flaggedRun = () => run("r2", { monitor: summary(waiting, { tone: "flag", sentence: flagged.sentence, flag: { id: "f1", state: "waiting" } }) });
   const asks = (container) => [...container.querySelectorAll("button")].map(text);
 
   const subscribed = await overview([flaggedRun()], () => waiting, { chat: "s1", sessions: [{ ...session("s1"), harness: "claude-code" }] });
@@ -433,7 +438,24 @@ test("a Ray run that failed between polls keeps its metric charts and duration",
   assert.ok(text(latest).includes(failed.resultMarkdown));
   assert.ok(!text(latest).includes(m.run_page_never_started()));
   assert.ok(latest.querySelector('section[aria-label="Train loss"] svg[role="img"]'));
-  assert.ok(latest.querySelector(`[title="${m.experiment_overview_duration()}"]`));
+  const loss = [...latest.querySelectorAll("dl > div")].find((stat) => stat.querySelector("dt").textContent === monitor.view.signals.loss.label);
+  assert.ok(loss && !loss.querySelector("polyline"), "the loss stat leaves its course to the chart above it");
+  const row = text(container.querySelector(".experiment-run-history button"));
+  assert.ok(!row.endsWith("—") && row.endsWith(runDuration(failed, now)), row);
+});
+
+test("the run heading says a failed exit code, and Git shows the commit and command the shown run ran", async () => {
+  const monitor = pipeline();
+  const failed = run("r2", { status: "failed", exitCode: 3, endedAt: now, command: "python pipeline.py --seed 2", commitSha: "4f9c2a1e0b7d", monitor: summary(monitor, { tone: "failed" }) });
+  const { container } = await overview([failed], () => monitor);
+  const section = (root, name) => [...root.querySelectorAll("section")].find((each) => each.querySelector("h2")?.textContent === name);
+  assert.ok(text(section(container, m.experiment_latest_run()).querySelector("h2").parentElement).includes(`${m.experiment_overview_exit()} 3`));
+  assert.ok(!text(section(container, m.experiment_latest_run())).includes("$ python"), "the command is said once, under Git");
+  assert.ok(text(section(container, "Git")).includes("$ python pipeline.py --seed 2"));
+  assert.ok(text(section(container, "Git")).includes("4f9c2a1"), "which commit produced the shown run");
+
+  const bare = await overview([run("r3", { command: null })], () => monitor);
+  assert.ok(text(section(bare.container, "Git")).includes(`$ ${experiment.runCommand}`), "a run that recorded none shows the experiment's");
 });
 
 test("run history says why each failed run failed: the provider's words, else the log's last error", async () => {

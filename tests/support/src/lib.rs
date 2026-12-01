@@ -188,18 +188,37 @@ pub fn host_binaries() -> PathBuf {
     static BINARIES: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BINARIES
         .get_or_init(|| {
+            let os = if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                "linux"
+            };
+            let filename = format!("orx-host-{os}-{}", std::env::consts::ARCH);
+            // CI pre-builds the test host binary once before nextest starts, so
+            // parallel test processes never contend on a nested Cargo lock.
+            if let Some(prebuilt) = std::env::var_os("ORX_TEST_HOST_BIN_DIR")
+                .map(PathBuf::from)
+                .filter(|dir| !dir.as_os_str().is_empty())
+            {
+                let expected = prebuilt.join(&filename);
+                assert!(
+                    expected.is_file(),
+                    "ORX_TEST_HOST_BIN_DIR is set, but {} does not exist",
+                    expected.display()
+                );
+                return prebuilt;
+            }
             let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
             let target = std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| workspace.join("target"))
                 .join("test-hooks");
             let output = Command::new(env!("CARGO"))
-                .env("CARGO_PROFILE_DEV_DEBUG", "0")
-                .env("CARGO_PROFILE_DEV_STRIP", "symbols")
-                .env("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
                 .args([
                     "build",
                     "--locked",
+                    "--profile",
+                    "host-test",
                     "--features",
                     "test-hooks",
                     "-p",
@@ -215,19 +234,14 @@ pub fn host_binaries() -> PathBuf {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let binary = target.join("debug/orx-host");
+            let binary = target.join("host-test/orx-host");
             let mut digest = std::collections::hash_map::DefaultHasher::new();
             fs::read(&binary).unwrap().hash(&mut digest);
             let directory = target
                 .join("native")
                 .join(format!("{:016x}", digest.finish()));
             fs::create_dir_all(&directory).unwrap();
-            let os = if cfg!(target_os = "macos") {
-                "darwin"
-            } else {
-                "linux"
-            };
-            let destination = directory.join(format!("orx-host-{os}-{}", std::env::consts::ARCH));
+            let destination = directory.join(&filename);
             match fs::hard_link(binary, destination) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

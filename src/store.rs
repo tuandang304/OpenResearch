@@ -1,21 +1,22 @@
 //! Local run store — orx's own truth for externally-executed runs.
 //!
 //! Mirrors the opencode model: state lives in a SQLite db beside the work
-//! (`orx.db` under the data dir), and `orx serve` exposes it over loopback
+//! (`orx.db` under the data dir), and `orx up` exposes it over loopback
 //! HTTP/SSE. Run logs are plain append-only files under `run-logs/<runId>.log`
-//! so tailing (serve) and appending (supervise) never contend on the db.
+//! so reading and appending them never contend on the db.
 //!
-//! Data dir: `$ORX_DATA_DIR`, else `$XDG_DATA_HOME/openresearch`, else
-//! `~/.local/share/openresearch`.
+//! Data dir: resolved by [`data_dir`].
 
 mod acp;
 mod costs;
 mod env;
 mod flags;
 pub(crate) mod harness_accounts;
+mod report;
 pub(crate) mod run_metrics;
 pub(crate) mod search;
 mod telemetry;
+mod usage_limits;
 mod watch;
 pub(crate) use costs::{BilledRun, Per, Quote};
 pub(crate) use env::ProjectEnvVar;
@@ -23,7 +24,11 @@ pub(crate) use flags::{
     flag_ask_dedupe, Chosen, FlagChoice, FlagEvent, FlagNotice, NewFlag, Raise,
     FLAG_DELIVERY_UNCONFIRMED, WATCH_FLAG,
 };
+#[cfg(test)]
+pub(crate) use report::NOTES_KEPT;
+pub(crate) use report::{ChatReport, ReportOutcome, ReportTaken};
 pub(crate) use telemetry::{Cost, InvocationIdentity, SampleCost, TokenUsage};
+pub(crate) use usage_limits::UsageLimit;
 pub(crate) use watch::{LookResult, WatchCount, WatchLook, WatchLookRun};
 
 use std::path::{Path, PathBuf};
@@ -33,7 +38,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{anyhow, Context, Result};
-use crate::local::autonomy::Autonomy;
 use crate::local::model::{LocalExperiment, LocalProject};
 use crate::workspace_state::{GlobalWorkspaceState, WorkspaceState};
 
@@ -73,6 +77,8 @@ pub(crate) fn open_lifecycle_lock() -> Result<fd_lock::RwLock<std::fs::File>> {
     open_lifecycle_lock_in(&crate::config::config_dir())
 }
 
+/// The legacy `orx.lifecycle.lock` stays a hard link to this lock, so binaries that know only
+/// that path contend on the same file.
 pub(crate) fn open_lifecycle_lock_in(config_dir: &Path) -> Result<fd_lock::RwLock<std::fs::File>> {
     // The config dir stays put while the user can move the live data directory.
     let path = lifecycle_lock_path_in(config_dir);
@@ -485,6 +491,8 @@ impl RunNotice {
     }
 }
 
+/// Flag wakes have a table of their own because older servers drain `run_notices` and would
+/// deliver a wake they cannot read.
 #[derive(Clone, Copy)]
 enum NoticeOutbox {
     Run,
@@ -663,7 +671,7 @@ impl std::fmt::Display for RunStatus {
 }
 
 /// What quitting `orx up` does to a pending run.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AfterQuit {
     /// Already finished; only its result has not reached a chat.
@@ -675,7 +683,7 @@ pub(crate) enum AfterQuit {
 }
 
 /// A chat with a turn in flight.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingAgent {
     pub project_id: String,
@@ -685,9 +693,11 @@ pub(crate) struct PendingAgent {
     pub side_parent_id: Option<String>,
     pub harness: String,
     pub title: Option<String>,
+    /// Its kept agent goes on with the turn after a restart into an update; a quit still stops it.
+    pub resumes_after_restart: bool,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingRun {
     pub project_id: String,
@@ -704,7 +714,8 @@ pub(crate) struct PendingRun {
 }
 
 /// Chats with a turn in flight, and runs unfinished or with a result no chat has received.
-#[derive(Debug, Default, PartialEq, Serialize)]
+/// A desktop window reads it from `GET /api/pending-work` of servers newer than itself.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PendingWork {
     pub agents: Vec<PendingAgent>,
     pub runs: Vec<PendingRun>,
@@ -810,7 +821,14 @@ pub(crate) const CHAT_TURN_LEASE_TTL: std::time::Duration = std::time::Duration:
 const RECOVERY_ACTION_SQL: &str =
     "CASE WHEN delivery_state IN ('not_sent', 'rejected') THEN 'retry' ELSE 'continue' END";
 
-const QUIT_ERROR_KIND: &str = "server_quit";
+/// A turn cut short that resumes on its own at the next start, or at once past startup.
+pub(crate) const QUIT_ERROR_KIND: &str = "server_quit";
+
+/// A crash or a lapsed lease may come from the turn itself, so a turn it cuts short resumes on
+/// its own only if the agent never saw its prompt, and only once: a setup that crashes orx
+/// retries a message once, not at every start.
+const RESTART_RETRY_SQL: &str =
+    "delivery_state IN ('not_sent', 'rejected') AND restart_retried = 0";
 
 fn expire_turn_leases(conn: &Connection, held: &[String]) -> Result<()> {
     conn.execute(
@@ -908,6 +926,12 @@ fn migrate_chat_spawns(tx: &rusqlite::Transaction<'_>) -> Result<()> {
 /// Lock wait budget for opening the store and for each later SQLite statement.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
+/// The schema this build sets up, recorded in `store_metadata` once a store has it.
+const SCHEMA: i64 = match i64::from_str_radix(env!("ORX_STORE_SCHEMA"), 10) {
+    Ok(schema) => schema,
+    Err(_) => panic!("ORX_STORE_SCHEMA is not an integer"),
+};
+
 pub(crate) fn is_db_locked(error: &crate::error::Error) -> bool {
     error
         .downcast_ref::<rusqlite::Error>()
@@ -998,6 +1022,34 @@ const LOCAL_RUNS: &str = "CASE WHEN json_valid(backend_json) THEN
 const REMOTE_RUNS: &str = "CASE WHEN json_valid(backend_json) THEN
     json_extract(backend_json, '$.kind') IN ('ssh_job', 'slurm_job')
     OR json_extract(backend_json, '$.handle.type') IN ('Ssh', 'Slurm') END";
+
+/// Removes an attachment file, and its folder once empty. Best effort: the sweep retries what is left.
+fn remove_attachment(dir: &std::path::Path, file_name: &str) {
+    let _ = std::fs::remove_file(crate::local::chat::attachment_path(dir, file_name));
+    if let Some((folder, _)) = file_name.split_once('/') {
+        let _ = std::fs::remove_dir(dir.join(folder));
+    }
+}
+
+/// The attachment files a directory entry of the attachments dir holds, named
+/// as messages cite them: a file itself, or each file in a folder.
+fn attachment_files(entry: std::fs::DirEntry) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(name) = entry.file_name().into_string() else {
+        return Vec::new();
+    };
+    if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        return vec![(name, entry.path())];
+    }
+    std::fs::read_dir(entry.path())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let file_name = file.file_name().into_string().ok()?;
+            Some((format!("{name}/{file_name}"), file.path()))
+        })
+        .collect()
+}
 
 /// `(id, status)` of runs matching `runs` past each project's newest [`FULL_RUNS_PER_PROJECT`].
 fn runs_past_newest(runs: &'static str) -> String {
@@ -1097,12 +1149,6 @@ fn check_reader_floor(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static AFTER_SCHEMA_LOCK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 pub struct Store {
@@ -1235,14 +1281,30 @@ impl Store {
             delay = (delay * 2).min(Duration::from_millis(50));
         }
         conn.busy_timeout(busy_timeout.saturating_sub(opened_at.elapsed()))?;
+        // Schemas only grow, so a store this build already set up needs no write lock to open,
+        // unless an older build recreated a retired table that setup folds in and drops.
+        let has_metadata: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_metadata')",
+            [],
+            |row| row.get(0),
+        )?;
+        let set_up: bool = has_metadata
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM store_metadata WHERE key = 'schema' AND value = ?1)
+                    AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_spawns')",
+                params![SCHEMA],
+                |row| row.get(0),
+            )?;
+        if set_up {
+            conn.busy_timeout(busy_timeout)?;
+            return Ok(Self {
+                conn,
+                data_dir: dir,
+                data_dir_move_lock_path,
+            });
+        }
         let schema =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
-        #[cfg(test)]
-        AFTER_SCHEMA_LOCK.with(|hook| {
-            if let Some(hook) = hook.borrow_mut().as_mut() {
-                hook();
-            }
-        });
         schema.execute_batch(
             "CREATE TABLE IF NOT EXISTS store_metadata (
                 key TEXT PRIMARY KEY,
@@ -1496,6 +1558,17 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_chat_queued_messages_session
                 ON chat_queued_messages(session_id, created_at);
+            CREATE TABLE IF NOT EXISTS usage_limits (
+                harness     TEXT NOT NULL,
+                profile     TEXT NOT NULL DEFAULT '',
+                reset_at    INTEGER NOT NULL,
+                since       INTEGER NOT NULL,
+                PRIMARY KEY(harness, profile)
+            );
+            CREATE TABLE IF NOT EXISTS chat_limit_timer_stops (
+                session_id TEXT PRIMARY KEY,
+                stopped_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chat_run_wakeups (
                 run_id          TEXT NOT NULL,
                 chat_session_id TEXT NOT NULL,
@@ -1543,6 +1616,24 @@ impl Store {
                 claim_token     TEXT NOT NULL,
                 heartbeat_at    INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_turn_checkpoints (
+                turn_id    TEXT PRIMARY KEY,
+                keep_id    TEXT NOT NULL,
+                offset     INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS chat_turn_checkpoints_end
+            AFTER UPDATE OF state ON chat_turns
+            WHEN NEW.state NOT IN ('preparing', 'retrying', 'running')
+            BEGIN
+                DELETE FROM chat_turn_checkpoints WHERE turn_id = NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS chat_turn_checkpoints_gone
+            AFTER DELETE ON chat_turns
+            BEGIN
+                DELETE FROM chat_turn_checkpoints WHERE turn_id = OLD.id;
+            END;
             CREATE TABLE IF NOT EXISTS data_dir_move_lease (
                 id           INTEGER PRIMARY KEY CHECK (id = 1),
                 claim_token  TEXT NOT NULL,
@@ -1619,6 +1710,10 @@ impl Store {
                 revision TEXT NOT NULL,
                 PRIMARY KEY (harness, profile)
             );
+            CREATE TABLE IF NOT EXISTS chat_watch_models (
+                chat_session_id TEXT PRIMARY KEY,
+                route           TEXT
+            );
             CREATE TABLE IF NOT EXISTS watch_counts (
                 run_id TEXT NOT NULL,
                 pattern TEXT NOT NULL,
@@ -1667,6 +1762,30 @@ impl Store {
                 key         TEXT PRIMARY KEY,
                 description TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_report_versions (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_session_id TEXT NOT NULL,
+                written_at      INTEGER NOT NULL,
+                body            TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_report_versions_chat
+                ON chat_report_versions(chat_session_id, id);
+            CREATE TABLE IF NOT EXISTS chat_reports (
+                chat_session_id TEXT PRIMARY KEY,
+                enabled         INTEGER,
+                confirmed_at    INTEGER,
+                error           TEXT,
+                error_at        INTEGER,
+                due_at          INTEGER,
+                turn_due_at     INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS chat_report_notes (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_session_id TEXT NOT NULL,
+                note            TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_report_notes_chat
+                ON chat_report_notes(chat_session_id, id);
             CREATE TABLE IF NOT EXISTS ui_state (
                 id                       INTEGER PRIMARY KEY CHECK (id = 1),
                 onboarding_completed     INTEGER NOT NULL DEFAULT 0,
@@ -1686,6 +1805,7 @@ impl Store {
             "ALTER TABLE runs ADD COLUMN commit_sha TEXT",
             "ALTER TABLE runs ADD COLUMN result_markdown TEXT",
             "ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chat_reports ADD COLUMN read_version INTEGER",
             "ALTER TABLE runs ADD COLUMN chat_session_id TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN permission_mode TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN service_tier TEXT",
@@ -1759,6 +1879,7 @@ impl Store {
             "ALTER TABLE ui_state ADD COLUMN model_sightings TEXT",
             "ALTER TABLE runs ADD COLUMN waiting_reason TEXT",
             "ALTER TABLE runs ADD COLUMN price_json TEXT",
+            "ALTER TABLE runs ADD COLUMN billed_json TEXT",
             "ALTER TABLE runs ADD COLUMN monitor_config_json TEXT",
             "ALTER TABLE runs ADD COLUMN stop_context_json TEXT",
             "ALTER TABLE chat_usage_samples ADD COLUMN cost_micros INTEGER",
@@ -1767,6 +1888,9 @@ impl Store {
             "ALTER TABLE ui_state ADD COLUMN seen_nudges TEXT",
             "ALTER TABLE ui_state ADD COLUMN created_at INTEGER",
             "ALTER TABLE ui_state ADD COLUMN delegate_full_access INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE chat_turns ADD COLUMN restart_retried INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE ui_state ADD COLUMN status_for_new_chats INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE ui_state ADD COLUMN machine_icon TEXT",
         ] {
             if let Err(error) = schema.execute(ddl, []) {
                 if !matches!(
@@ -1804,12 +1928,25 @@ impl Store {
              END;
              CREATE TRIGGER IF NOT EXISTS delete_chat_run_dismissals AFTER DELETE ON chat_sessions BEGIN
                  DELETE FROM run_dismissals WHERE chat_session_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_report AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM chat_reports WHERE chat_session_id = OLD.id;
+                 DELETE FROM chat_report_versions WHERE chat_session_id = OLD.id;
+                 DELETE FROM chat_report_notes WHERE chat_session_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_watch_model AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM chat_watch_models WHERE chat_session_id = OLD.id;
              END;",
         )?;
         // Covers the periodic native-id scan so it never reads the large parts_json.
         schema.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_chat_messages_native_ids
              ON chat_messages(base_native_session_id, result_native_session_id, session_id);",
+        )?;
+        // Lets the sidebar's awaiting-input check skip transcripts that never held a prompt card.
+        schema.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_chat_messages_prompts
+             ON chat_messages(session_id) WHERE instr(parts_json, '\"prompt\"') > 0;",
         )?;
         // Keep the shown-runs projection proportional to what is live and unanswered, never to history.
         schema.execute_batch(&format!(
@@ -1830,7 +1967,8 @@ impl Store {
         if !cleanup_guard_installed {
             let enqueue_settled = remote_collections_settled("NEW.run_id");
             let queued_settled = remote_collections_settled("remote_cleanups.run_id");
-            // Released writers queue the log before publishing the terminal phase.
+            // Released writers queue the log before publishing the terminal phase. Triggers, so a
+            // writer that knows only `log_collections` still owes signals and cannot clean up first.
             schema.execute_batch(&format!(
                 "CREATE TRIGGER IF NOT EXISTS queue_remote_signal_collection
                  AFTER INSERT ON log_collections WHEN NEW.done = 0 BEGIN
@@ -1888,10 +2026,6 @@ impl Store {
         schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_subscriptions AFTER DELETE ON chat_sessions BEGIN DELETE FROM chat_subscriptions WHERE subscriber_session_id = OLD.id OR target_session_id = OLD.id; END;")?;
         // A delegate that outlives its delegator, in a worktree of its own, stands as the user's.
         schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_delegates AFTER DELETE ON chat_sessions BEGIN DELETE FROM chat_delegates WHERE session_id = OLD.id OR parent_session_id = OLD.id; END;")?;
-        schema.execute(
-            "DELETE FROM native_invocation_identities WHERE session_id IS NULL AND created_at < ?1",
-            [now_ms() - 7 * 24 * 60 * 60 * 1000],
-        )?;
         // Legacy tool failures cannot identify the missing dependency, so require one fresh check.
         schema.execute(
             "DELETE FROM ssh_host_tests
@@ -2081,6 +2215,11 @@ impl Store {
         // to do it safely exists: `reconcileReasoning` in `ui/src/api.ts` drops
         // one the selected model doesn't offer, and each harness's mapper drops
         // it again before it can reach a CLI.
+        schema.execute(
+            "INSERT INTO store_metadata (key, value) VALUES ('schema', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA],
+        )?;
         schema.commit()?;
         conn.busy_timeout(busy_timeout)?;
         Ok(Self {
@@ -2121,16 +2260,16 @@ impl Store {
             "SELECT onboarding_completed, tour_completed, preferred_harness,
                     preferred_model, preferred_service_tier,
                     preferred_permission_mode, preferred_reasoning_level, workspace_state_json,
-                    preferred_autonomy, nested_delegation, opencode_free_models, preferred_profile,
+                    nested_delegation, opencode_free_models, preferred_profile,
                     favorite_models, hidden_models, model_section_order,
                     collapsed_model_sections, model_sightings, hidden_agents,
                     run_banner, run_watching, seen_nudges,
-                    opencode_review_model, created_at, harness_failover_json,
-                    delegate_full_access
+                    opencode_review_model, created_at, status_for_new_chats, machine_icon,
+                    harness_failover_json, delegate_full_access
              FROM ui_state WHERE id = 1",
             [],
             |row| {
-                let profile: Option<String> = row.get(11)?;
+                let profile: Option<String> = row.get(10)?;
                 let harness = row.get::<_, Option<String>>(2)?;
                 let model = row.get::<_, Option<String>>(3)?;
                 let service_tier = row.get::<_, Option<String>>(4)?;
@@ -2157,30 +2296,30 @@ impl Store {
                     workspace: workspace_json
                         .as_deref()
                         .and_then(GlobalWorkspaceState::from_stored),
-                    preferred_autonomy: row
-                        .get::<_, Option<String>>(8)?
-                        .as_deref()
-                        .and_then(Autonomy::from_id),
                     harness_failover: crate::local::harness::HarnessFailover::from_stored(
-                        row.get::<_, Option<String>>(23)?.as_deref(),
+                        row.get::<_, Option<String>>(24)?.as_deref(),
                     ),
-                    nested_delegation: row.get(9)?,
-                    delegate_full_access: row.get(24)?,
-                    opencode_free_models: row.get(10)?,
-                    opencode_review_model: row.get(21)?,
-                    favorite_models: list(12)?,
-                    hidden_models: list(13)?,
-                    hidden_agents: list(17)?,
-                    model_section_order: list(14)?,
-                    collapsed_model_sections: list(15)?,
+                    nested_delegation: row.get(8)?,
+                    delegate_full_access: row.get(25)?,
+                    opencode_free_models: row.get(9)?,
+                    opencode_review_model: row.get(20)?,
+                    favorite_models: list(11)?,
+                    hidden_models: list(12)?,
+                    hidden_agents: list(16)?,
+                    model_section_order: list(13)?,
+                    collapsed_model_sections: list(14)?,
                     model_sightings: row
-                        .get::<_, Option<String>>(16)?
+                        .get::<_, Option<String>>(15)?
                         .and_then(|json| serde_json::from_str(&json).ok()),
-                    run_banner: RunBannerLevel::parse(&row.get::<_, String>(18)?)
+                    run_banner: RunBannerLevel::parse(&row.get::<_, String>(17)?)
                         .unwrap_or(RunBannerLevel::Strip),
-                    run_watching: row.get(19)?,
-                    seen_nudges: list(20)?,
-                    created_at: row.get(22)?,
+                    run_watching: row.get(18)?,
+                    seen_nudges: list(19)?,
+                    created_at: row.get(21)?,
+                    status_for_new_chats: row.get(22)?,
+                    machine_icon: row
+                        .get::<_, Option<String>>(23)?
+                        .and_then(|json| serde_json::from_str(&json).ok()),
                 })
             },
         )?)
@@ -2197,6 +2336,23 @@ impl Store {
     pub fn set_run_watching(&self, on: bool) -> Result<()> {
         self.conn
             .execute("UPDATE ui_state SET run_watching = ?1 WHERE id = 1", [on])?;
+        Ok(())
+    }
+
+    pub fn set_machine_icon(&self, icon: Option<&serde_json::Value>) -> Result<()> {
+        let json = icon.map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "UPDATE ui_state SET machine_icon = ?1 WHERE id = 1",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_status_for_new_chats(&self, on: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ui_state SET status_for_new_chats = ?1 WHERE id = 1",
+            [on],
+        )?;
         Ok(())
     }
 
@@ -2349,14 +2505,6 @@ impl Store {
         self.conn.execute(
             "UPDATE ui_state SET opencode_free_models = ?1 WHERE id = 1",
             params![offered],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_preferred_autonomy(&self, autonomy: Autonomy) -> Result<()> {
-        self.conn.execute(
-            "UPDATE ui_state SET preferred_autonomy = ?1 WHERE id = 1",
-            params![autonomy.id()],
         )?;
         Ok(())
     }
@@ -2527,6 +2675,7 @@ impl Store {
                     side_parent_id: row.get(3)?,
                     harness: row.get(4)?,
                     title: row.get(5)?,
+                    resumes_after_restart: false,
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;
@@ -3050,6 +3199,34 @@ impl Store {
             params![chat_session_id, token, now_ms()],
         )?;
         Ok(renewed == 1)
+    }
+
+    pub fn write_chat_turn_checkpoint(&self, checkpoint: TurnCheckpointWrite<'_>) -> Result<()> {
+        write_turn_checkpoint(&self.conn, checkpoint)
+    }
+
+    pub fn chat_turn_checkpoint(&self, turn_id: &str) -> Result<Option<StoredTurnCheckpoint>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT keep_id, offset, state_json FROM chat_turn_checkpoints WHERE turn_id = ?1",
+                params![turn_id],
+                |row| {
+                    Ok(StoredTurnCheckpoint {
+                        keep_id: row.get(0)?,
+                        offset: row.get::<_, i64>(1)? as u64,
+                        state_json: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Only a server runs turns, so a server holding the engine lock knows every lease it
+    /// finds belongs to one that died.
+    pub fn clear_chat_turn_leases(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM chat_turn_leases", [])?;
+        Ok(())
     }
 
     pub fn release_chat_turn(&self, chat_session_id: &str, token: &str) -> Result<()> {
@@ -4565,9 +4742,9 @@ impl Store {
         self.conn.execute(
             "INSERT INTO chat_sessions (id, project_id, harness, native_session_id, title, title_source, model,
                                         service_tier, permission_mode, plan_mode, plan_reset_pending, reasoning_level, archived, bootstrap_context,
-                                        active_leaf_id, created_at, updated_at, autonomy,
+                                        active_leaf_id, created_at, updated_at,
                                         side_parent_session_id, side_parent_leaf_id, profile_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 s.id,
                 s.project_id,
@@ -4586,7 +4763,6 @@ impl Store {
                 s.active_leaf_id,
                 s.created_at,
                 s.updated_at,
-                s.autonomy,
                 s.side_parent_session_id,
                 s.side_parent_leaf_id,
                 s.profile_id,
@@ -4609,28 +4785,21 @@ impl Store {
         Ok(rows.next().transpose()?)
     }
 
+    /// The chat if the sidebar lists it: neither a side chat nor a delegate.
+    pub fn get_sidebar_chat_session(&self, id: &str) -> Result<Option<StoredChatSession>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE id = ?1 AND {TOP_LEVEL_CHATS}"
+        ))?;
+        let mut rows = stmt.query_map(params![id], row_to_chat_session)?;
+        Ok(rows.next().transpose()?)
+    }
+
     pub fn chat_session_awaiting_input(&self, session_id: &str, busy: bool) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "WITH RECURSIVE active(id, parent_id, parts_json) AS (
-                SELECT m.id, m.parent_id, m.parts_json FROM chat_messages m
-                JOIN chat_sessions s ON s.active_leaf_id = m.id AND s.id = m.session_id
-                WHERE s.id = ?1
-                UNION ALL
-                SELECT m.id, m.parent_id, m.parts_json FROM chat_messages m
-                JOIN active a ON a.parent_id = m.id WHERE m.session_id = ?1
-             )
-             SELECT EXISTS (
-                SELECT 1 FROM active a, json_each(a.parts_json) p
-                WHERE json_extract(p.value, '$.type') = 'prompt'
-                  AND COALESCE(json_extract(p.value, '$.prompt.resolved'), 0) = 0
-                  AND CASE WHEN json_extract(p.value, '$.prompt.nativeId') IS NOT NULL
-                    THEN ?2
-                    ELSE json_extract(p.value, '$.prompt.kind') = 'question'
-                  END
-             )",
-            params![session_id, busy],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .conn
+            .query_row(AWAITING_INPUT_SQL, params![session_id, busy], |row| {
+                row.get(0)
+            })?)
     }
 
     pub fn list_chat_sessions_by_project(
@@ -5084,6 +5253,10 @@ impl Store {
             "DELETE FROM chat_queued_messages WHERE session_id = ?1",
             params![id],
         )?;
+        tx.execute(
+            "DELETE FROM chat_limit_timer_stops WHERE session_id = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM chat_turns WHERE session_id = ?1", params![id])?;
         tx.execute(
             "DELETE FROM chat_messages WHERE session_id = ?1",
@@ -5127,7 +5300,7 @@ impl Store {
         let dir = self.data_dir.join(crate::local::chat::ATTACHMENTS_DIR);
         for name in names.difference(&referenced) {
             if crate::local::chat::is_attachment_name(name) {
-                let _ = std::fs::remove_file(dir.join(name));
+                remove_attachment(&dir, name);
             }
         }
     }
@@ -5158,19 +5331,16 @@ impl Store {
         let Some(_move_hold) = self.hold_off_data_dir_move()? else {
             return Ok(false);
         };
-        let entries =
-            match std::fs::read_dir(self.data_dir.join(crate::local::chat::ATTACHMENTS_DIR)) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error.into()),
-            };
+        let dir = self.data_dir.join(crate::local::chat::ATTACHMENTS_DIR);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         let mut started = None;
         let mut referenced = None;
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let settled = entry.metadata().ok().filter(|metadata| {
+        for (name, path) in entries.flatten().flat_map(attachment_files) {
+            let settled = std::fs::symlink_metadata(&path).ok().filter(|metadata| {
                 metadata.is_file()
                     && metadata
                         .modified()
@@ -5188,7 +5358,7 @@ impl Store {
             }
             let started = *started.get_or_insert_with(std::time::Instant::now);
             // A file that cannot be removed is retried next pass without stalling the rest.
-            let _ = std::fs::remove_file(entry.path());
+            remove_attachment(&dir, &name);
             if started.elapsed() >= budget {
                 return Ok(true);
             }
@@ -5355,14 +5525,6 @@ impl Store {
         Ok(rows.next().transpose()?)
     }
 
-    pub fn set_chat_session_autonomy(&self, id: &str, autonomy: Autonomy) -> Result<()> {
-        self.conn.execute(
-            "UPDATE chat_sessions SET autonomy = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, autonomy.id(), now_ms()],
-        )?;
-        Ok(())
-    }
-
     pub fn set_chat_session_goal(&self, id: &str, goal: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE chat_sessions SET goal = ?2, updated_at = ?3 WHERE id = ?1",
@@ -5502,10 +5664,21 @@ impl Store {
     /// torn read-leaf/append would make a permission card and its own reply
     /// siblings, hiding one of them.
     pub fn upsert_chat_message_on_branch(&self, m: &StoredChatMessage) -> Result<Option<String>> {
+        self.upsert_chat_message_with_checkpoint(m, TurnCheckpointWrite::Keep)
+    }
+
+    /// [`Self::upsert_chat_message_on_branch`], committing the turn's checkpoint with it so
+    /// a resumed turn never applies output the message already shows, or misses some.
+    pub fn upsert_chat_message_with_checkpoint(
+        &self,
+        m: &StoredChatMessage,
+        checkpoint: TurnCheckpointWrite<'_>,
+    ) -> Result<Option<String>> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        write_turn_checkpoint(&tx, checkpoint)?;
         // Outer None = no such row yet; inner None = a row that is a branch root.
         let known: Option<Option<String>> = tx
             .query_row(
@@ -5540,6 +5713,23 @@ impl Store {
         }
         tx.commit()?;
         Ok(parent)
+    }
+
+    /// Reattaches each recovery card stored as a branch root, as a turn without a user message
+    /// once left it, to the message before it, since a root card hides the history above it.
+    pub fn reattach_root_recovery_cards(&self) -> Result<()> {
+        self.conn.execute(
+            r#"UPDATE chat_messages AS m SET parent_id = (
+                   SELECT p.id FROM chat_messages p
+                   WHERE p.session_id = m.session_id
+                     AND (p.created_at, p.rowid) < (m.created_at, m.rowid)
+                   ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1
+               )
+               WHERE m.parent_id IS NULL AND m.role = 'assistant'
+                 AND instr(m.parts_json, '"id":"turn-recovery"') > 0"#,
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_chat_recovery_message_if_actionable(
@@ -5888,6 +6078,26 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes a queued message consumed as a steer and records its original
+    /// submission id and request hash as a delivered steer receipt so a retry
+    /// of the original send cannot execute it a second time.
+    pub fn consume_queued_steer_message(&self, id: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO chat_steer_receipts (session_id, client_turn_id, request_hash, delivered)
+             SELECT session_id, client_turn_id, request_hash, 1
+             FROM chat_queued_messages
+             WHERE id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_queued_messages WHERE id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_queued_chat_messages_for_session(&self, session_id: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM chat_queued_messages WHERE session_id = ?1",
@@ -6146,8 +6356,7 @@ impl Store {
         Ok(())
     }
 
-    /// Fail an in-flight turn because this server is quitting, so the next start resumes it;
-    /// a turn a crash cuts short waits for the user instead.
+    /// Fail an in-flight turn because this server is quitting, so the next start resumes it.
     pub fn fail_chat_turn_for_quit(&self, turn_id: &str) -> Result<()> {
         self.conn.execute(
             &format!(
@@ -6164,7 +6373,8 @@ impl Store {
         Ok(())
     }
 
-    /// Turns a quit cut short that are still their chat's latest and unrecovered, oldest first.
+    /// Turns that resume on their own ([`QUIT_ERROR_KIND`]) and are still their chat's latest
+    /// and unrecovered, oldest first.
     pub fn chat_turns_to_resume(&self) -> Result<Vec<StoredChatTurn>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {CHAT_TURN_COLS} FROM chat_turns
@@ -6219,7 +6429,10 @@ impl Store {
         transaction.execute(
             &format!(
                 "UPDATE chat_turns
-                 SET state = 'failed', error_kind = 'server_restarted',
+                 SET state = 'failed',
+                     error_kind = CASE WHEN {RESTART_RETRY_SQL}
+                         THEN 'server_quit' ELSE 'server_restarted' END,
+                     restart_retried = restart_retried OR ({RESTART_RETRY_SQL}),
                      error_message = 'OpenResearch restarted before this turn finished.',
                      recovery_action = {RECOVERY_ACTION_SQL},
                      next_retry_at = NULL, updated_at = ?1
@@ -6527,6 +6740,8 @@ pub struct StoredChatSession {
     /// overwrite). NULL on legacy rows, which the conditional setter treats as
     /// "unknown, don't overwrite".
     pub title_source: Option<String>,
+    /// Native model id the chat is pinned to. `None`, on legacy rows or after an explicit clear,
+    /// inherits the agent's own configuration; a read never fills it in.
     pub model: Option<String>,
     /// Codex processing tier (`"default"` or `"priority"`); None uses CLI configuration.
     pub service_tier: Option<String>,
@@ -6550,8 +6765,6 @@ pub struct StoredChatSession {
     /// What the user asked the agent to keep working toward (`/goal`), carried
     /// into every turn until they clear it.
     pub goal: Option<String>,
-    /// Research autonomy level id (`crate::local::autonomy`); `None` is the default.
-    pub autonomy: Option<String>,
     /// Tip of the branch the UI is currently showing. Forked turns make the
     /// transcript a tree; this picks which path through it is live.
     pub active_leaf_id: Option<String>,
@@ -6586,9 +6799,6 @@ pub struct ProjectSettings {
     pub agent: Option<StoredAgentSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_lit_sources: Option<Vec<String>>,
-    /// The autonomy id new chats start with; an id this orx doesn't know is ignored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autonomy: Option<String>,
     #[serde(default, skip_serializing_if = "SlurmDefaults::is_empty")]
     pub slurm: SlurmDefaults,
     /// The Kubernetes namespace runs go to.
@@ -6697,7 +6907,6 @@ pub struct StoredUiState {
     pub tour_completed: bool,
     pub preferred_agent: Option<StoredAgentSelection>,
     pub workspace: Option<GlobalWorkspaceState>,
-    pub preferred_autonomy: Option<Autonomy>,
     pub harness_failover: crate::local::harness::HarnessFailover,
     /// Whether delegates may delegate in turn unless a `delegate` call says
     /// otherwise. Off: only chats the user started delegate.
@@ -6713,6 +6922,8 @@ pub struct StoredUiState {
     pub favorite_models: Vec<String>,
     /// Models turned off in the picker and for delegates: a canonical id, plus `:free` for its free tier.
     pub hidden_models: Vec<String>,
+    /// Agents, accounts and OpenCode providers turned off in Settings, by the keys
+    /// [`crate::local::model_routes::turned_off`] and [`crate::local::model_routes::off_providers`] read.
     pub hidden_agents: Vec<String>,
     /// The picker's section ids in the user's order.
     pub model_section_order: Vec<String>,
@@ -6720,12 +6931,17 @@ pub struct StoredUiState {
     /// The picker's own record of models it has seen, opaque to the server.
     pub model_sightings: Option<serde_json::Value>,
     pub run_banner: RunBannerLevel,
-    /// Whether the watcher looks at runs; off, nothing is sent to a model.
+    /// Whether the watcher looks at runs and keeps chats' status reports; off, nothing is sent
+    /// to a model.
     pub run_watching: bool,
     /// The ids of model feed nudges the user dismissed.
     pub seen_nudges: Vec<String>,
     /// When this copy first opened its store, in ms; empty for a store older than the field.
     pub created_at: Option<i64>,
+    /// Whether a chat's status report opens on its own; off, only the user opens one.
+    pub status_for_new_chats: bool,
+    /// The icon the user gave this machine, which the dashboards that reach it show for its chats.
+    pub machine_icon: Option<serde_json::Value>,
 }
 
 /// Normalized transcript entry; `parts_json` is the wire-format parts array
@@ -6754,6 +6970,55 @@ pub struct StoredChatMessage {
     pub result_native_message_id: Option<String>,
     /// The harness that owns both native session ids on this message.
     pub native_harness: Option<String>,
+}
+
+/// Where a running turn's harness can go on from, written with the transcript flush it matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurnCheckpoint {
+    pub keep_id: String,
+    pub offset: u64,
+    pub state_json: String,
+}
+
+pub enum TurnCheckpointWrite<'a> {
+    Keep,
+    Set {
+        turn_id: &'a str,
+        keep_id: &'a str,
+        offset: u64,
+        state_json: &'a str,
+    },
+    /// The transcript moved past the last checkpoint without a new one.
+    Clear {
+        turn_id: &'a str,
+    },
+}
+
+fn write_turn_checkpoint(conn: &Connection, checkpoint: TurnCheckpointWrite<'_>) -> Result<()> {
+    match checkpoint {
+        TurnCheckpointWrite::Keep => {}
+        TurnCheckpointWrite::Set {
+            turn_id,
+            keep_id,
+            offset,
+            state_json,
+        } => {
+            conn.execute(
+                "INSERT INTO chat_turn_checkpoints (turn_id, keep_id, offset, state_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(turn_id) DO UPDATE SET keep_id = ?2, offset = ?3, state_json = ?4,
+                     updated_at = ?5",
+                params![turn_id, keep_id, offset as i64, state_json, now_ms()],
+            )?;
+        }
+        TurnCheckpointWrite::Clear { turn_id } => {
+            conn.execute(
+                "DELETE FROM chat_turn_checkpoints WHERE turn_id = ?1",
+                params![turn_id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn upsert_chat_message_with(conn: &Connection, m: &StoredChatMessage) -> Result<()> {
@@ -6873,7 +7138,7 @@ const TOP_LEVEL_CHATS: &str = "side_parent_session_id IS NULL
 const CHAT_SESSION_COLS: &str = "id, project_id, harness, native_session_id, title, model, service_tier, \
      permission_mode, plan_mode, plan_reset_pending, reasoning_level, archived, context_usage_json, \
      created_at, updated_at, title_source, bootstrap_context, active_leaf_id, \
-     goal, autonomy, side_parent_session_id, side_parent_leaf_id, native_fork_at, profile_id";
+     goal, side_parent_session_id, side_parent_leaf_id, native_fork_at, profile_id";
 
 fn row_to_chat_session(
     row: &rusqlite::Row<'_>,
@@ -6898,11 +7163,10 @@ fn row_to_chat_session(
         bootstrap_context: row.get(16)?,
         active_leaf_id: row.get(17)?,
         goal: row.get(18)?,
-        autonomy: row.get(19)?,
-        side_parent_session_id: row.get(20)?,
-        side_parent_leaf_id: row.get(21)?,
-        native_fork_at: row.get(22)?,
-        profile_id: row.get(23)?,
+        side_parent_session_id: row.get(19)?,
+        side_parent_leaf_id: row.get(20)?,
+        native_fork_at: row.get(21)?,
+        profile_id: row.get(22)?,
     })
 }
 
@@ -8233,6 +8497,28 @@ const OPEN_FLAG: &str = "(f.kind = 'flag' AND r.cancel_requested = 0
                      AND json_extract(c.body_json, '$.flagId') = json_extract(f.body_json, '$.id')
                      AND json_extract(c.body_json, '$.c') IN ('keep', 'stop')))";
 
+/// Finds open cards through `idx_chat_messages_prompts` first, so the branch walk runs only for a
+/// chat that has one; the `instr` must match the index's condition for the index to apply.
+const AWAITING_INPUT_SQL: &str = "WITH RECURSIVE open_cards(id) AS (
+        SELECT m.id FROM chat_messages m, json_each(m.parts_json) p
+        WHERE m.session_id = ?1 AND instr(m.parts_json, '\"prompt\"') > 0
+          AND json_extract(p.value, '$.type') = 'prompt'
+          AND COALESCE(json_extract(p.value, '$.prompt.resolved'), 0) = 0
+          AND CASE WHEN json_extract(p.value, '$.prompt.nativeId') IS NOT NULL
+            THEN ?2
+            ELSE json_extract(p.value, '$.prompt.kind') = 'question'
+          END
+     ),
+     active(id, parent_id) AS (
+        SELECT m.id, m.parent_id FROM chat_messages m
+        JOIN chat_sessions s ON s.active_leaf_id = m.id AND s.id = m.session_id
+        WHERE s.id = ?1 AND EXISTS (SELECT 1 FROM open_cards)
+        UNION ALL
+        SELECT m.id, m.parent_id FROM chat_messages m
+        JOIN active a ON a.parent_id = m.id WHERE m.session_id = ?1
+     )
+     SELECT EXISTS (SELECT 1 FROM active WHERE id IN open_cards)";
+
 fn shown_runs_sql() -> String {
     format!(
         "WITH notices(chat, run, delivered_at, client_turn_id) AS (
@@ -8464,6 +8750,15 @@ fn real_path_under<'a>(
 pub(crate) mod tests {
     use super::*;
 
+    /// Makes the store look set up by another build, as every store an older orx wrote does,
+    /// so the next open sets it up again.
+    pub(crate) fn set_up_by_another_build(data_dir: &Path) {
+        Connection::open(data_dir.join("orx.db"))
+            .unwrap()
+            .execute("DELETE FROM store_metadata WHERE key = 'schema'", [])
+            .unwrap();
+    }
+
     #[test]
     fn open_busy_timeout_applies_before_schema_reads() {
         if !crate::config::in_test_child(&[]) {
@@ -8539,6 +8834,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_a_store_this_build_set_up_opens_without_the_write_lock() {
+        let dir = crate::local::git::TemporaryDirectory::new("orx-schema-set-up").unwrap();
+        let open_unwaiting = || {
+            Store::open_at_with_move_lock(
+                dir.path().to_path_buf(),
+                dir.path().join(".orx-data-dir-move.lock"),
+                Duration::ZERO,
+            )
+        };
+        let writer = Connection::open(dir.path().join("orx.db")).unwrap();
+        drop(Store::open_at(dir.path().to_path_buf()).unwrap());
+
+        for other_build in [
+            "DELETE FROM store_metadata WHERE key = 'schema'",
+            "UPDATE store_metadata SET value = value + 1 WHERE key = 'schema'",
+        ] {
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            open_unwaiting().unwrap();
+            writer.execute(other_build, []).unwrap();
+            writer.execute_batch("COMMIT; BEGIN IMMEDIATE").unwrap();
+            let error = open_unwaiting()
+                .err()
+                .expect("setting up waits for the lock");
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .unwrap()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            writer.execute_batch("ROLLBACK").unwrap();
+            drop(Store::open_at(dir.path().to_path_buf()).unwrap());
+        }
+    }
+
+    #[test]
     fn schema_setup_rolls_back_when_a_later_statement_fails() {
         let dir = crate::local::git::TemporaryDirectory::new("orx-schema-rollback").unwrap();
         let conn = Connection::open(dir.path().join("orx.db")).unwrap();
@@ -8584,7 +8915,7 @@ pub(crate) mod tests {
     fn schema_setup_rolls_back_when_permission_migration_fails() {
         let dir = crate::local::git::TemporaryDirectory::new("orx-migration-rollback").unwrap();
         let store = Store::open_at(dir.path().to_path_buf()).unwrap();
-        store.put_chat_session("chat", "codex", None);
+        store.put_chat_session("chat", "codex");
         store
             .conn
             .execute_batch(
@@ -8594,6 +8925,7 @@ pub(crate) mod tests {
                  BEGIN SELECT RAISE(ABORT, 'permission migration failed'); END;",
             )
             .unwrap();
+        set_up_by_another_build(store.data_dir());
 
         let error = Store::open_at(dir.path().to_path_buf()).err().unwrap();
         assert!(format!("{error:#}").contains("permission migration failed"));
@@ -9973,6 +10305,7 @@ pub(crate) mod tests {
                     side_parent_id: Some("chat".into()),
                     harness: "claude-code".into(),
                     title: None,
+                    resumes_after_restart: false,
                 },
                 PendingAgent {
                     project_id: "project".into(),
@@ -9981,6 +10314,7 @@ pub(crate) mod tests {
                     side_parent_id: None,
                     harness: "codex".into(),
                     title: Some("Tune the schedule".into()),
+                    resumes_after_restart: false,
                 },
             ]
         );
@@ -11309,6 +11643,7 @@ pub(crate) mod tests {
                  DROP TRIGGER queue_remote_signal_collection;",
             )
             .unwrap();
+        set_up_by_another_build(store.data_dir());
         let mut run = run_fixture("remote", "done", None);
         run.backend_json = r#"{"kind":"ssh_job"}"#.into();
         store.upsert_run(&run).unwrap();
@@ -11326,6 +11661,7 @@ pub(crate) mod tests {
              END;",
             )
             .unwrap();
+        set_up_by_another_build(store.data_dir());
         drop(store);
 
         let store = Store::open_at(dir.path().to_path_buf()).unwrap();
@@ -11987,7 +12323,7 @@ pub(crate) mod tests {
         store
             .create_local_project(&local_project_fixture("project"))
             .unwrap();
-        store.put_chat_session("chat", "claude-code", None);
+        store.put_chat_session("chat", "claude-code");
         store.put_chat_turn("chat", "reply", "running", 1);
         let writer = Store::open_at(dir.path().to_path_buf()).unwrap();
 
@@ -12134,10 +12470,19 @@ pub(crate) mod tests {
             (
                 "first",
                 "project",
-                &["att-1__own.png", "att-2__shared.pdf", "keep.txt"],
+                &[
+                    "111111111111/own.png",
+                    "att-2__shared.pdf",
+                    "444444444444/shared.png",
+                    "keep.txt",
+                ],
             ),
-            ("second", "project", &["att-3__own.png"]),
-            ("other", "elsewhere", &["att-2__shared.pdf"]),
+            ("second", "project", &["333333333333/own.png"]),
+            (
+                "other",
+                "elsewhere",
+                &["att-2__shared.pdf", "444444444444/shared.png"],
+            ),
         ];
         for (chat, project, files) in chats {
             let mut session = chat_session_fixture(chat);
@@ -12165,22 +12510,27 @@ pub(crate) mod tests {
                 .unwrap();
         }
         for file in [
-            "att-1__own.png",
+            "111111111111/own.png",
             "att-2__shared.pdf",
-            "att-3__own.png",
+            "333333333333/own.png",
+            "444444444444/shared.png",
             "keep.txt",
         ] {
-            std::fs::write(attachments.join(file), "bytes").unwrap();
+            let path = attachments.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "bytes").unwrap();
         }
 
         store.delete_chat_session("first").unwrap();
-        assert!(!attachments.join("att-1__own.png").exists());
+        assert!(!attachments.join("111111111111").exists());
         assert!(attachments.join("att-2__shared.pdf").exists());
+        assert!(attachments.join("444444444444/shared.png").exists());
         store.delete_local_project("project").unwrap();
-        assert!(!attachments.join("att-3__own.png").exists());
+        assert!(!attachments.join("333333333333").exists());
         assert!(attachments.join("att-2__shared.pdf").exists());
         store.delete_chat_session("other").unwrap();
         assert!(!attachments.join("att-2__shared.pdf").exists());
+        assert!(!attachments.join("444444444444").exists());
         assert!(attachments.join("keep.txt").exists());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -12200,7 +12550,7 @@ pub(crate) mod tests {
                 id: "msg".into(),
                 session_id: "chat".into(),
                 role: "user".into(),
-                parts_json: r#"[{"id":"img0","type":"image","text":"att-1__shown.png"}]"#.into(),
+                parts_json: r#"[{"id":"img0","type":"image","text":"att-1__shown.png"},{"id":"img1","type":"image","text":"111111111111/shown.png"}]"#.into(),
                 created_at: 1,
                 completed_at: None,
                 parent_id: None,
@@ -12213,16 +12563,32 @@ pub(crate) mod tests {
         let attachments = dir.join(crate::local::chat::ATTACHMENTS_DIR);
         std::fs::create_dir_all(&attachments).unwrap();
         let old = std::time::SystemTime::now() - 2 * CHAT_ATTACHMENT_SETTLE;
-        for file in ["att-1__shown.png", "att-2__orphan.png", "notes.txt"] {
-            let file = std::fs::File::create(attachments.join(file)).unwrap();
-            file.set_modified(old).unwrap();
+        let create = |file: &str, modified: std::time::SystemTime| {
+            let path = attachments.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        for file in [
+            "att-1__shown.png",
+            "111111111111/shown.png",
+            "att-2__orphan.png",
+            "222222222222/orphan.png",
+            "notes.txt",
+            "mine/notes.txt",
+        ] {
+            create(file, old);
         }
-        std::fs::write(attachments.join("att-3__unsent.png"), "bytes").unwrap();
+        create("att-3__unsent.png", std::time::SystemTime::now());
+        create("333333333333/unsent.png", std::time::SystemTime::now());
 
         let moving = store.acquire_data_dir_move_lock().unwrap();
         assert!(store.claim_data_dir_move("move", &[]).unwrap());
         store.cleanup_orphaned_chat_attachments().unwrap();
         assert!(attachments.join("att-2__orphan.png").exists());
+        assert!(attachments.join("222222222222/orphan.png").exists());
         store.release_data_dir_move("move").unwrap();
         drop(moving);
 
@@ -12232,14 +12598,21 @@ pub(crate) mod tests {
 
         assert!(!store.cleanup_orphaned_chat_attachments().unwrap());
         assert!(!attachments.join("att-2__orphan.png").exists());
-        for kept in ["att-1__shown.png", "att-3__unsent.png", "notes.txt"] {
+        assert!(!attachments.join("222222222222").exists());
+        for kept in [
+            "att-1__shown.png",
+            "111111111111/shown.png",
+            "att-3__unsent.png",
+            "333333333333/unsent.png",
+            "notes.txt",
+            "mine/notes.txt",
+        ] {
             assert!(attachments.join(kept).exists(), "{kept}");
         }
 
-        let orphans = ["att-4__a.png", "att-5__b.png", "att-6__c.png"];
+        let orphans = ["att-4__a.png", "555555555555/b.png", "att-6__c.png"];
         for file in orphans {
-            let file = std::fs::File::create(attachments.join(file)).unwrap();
-            file.set_modified(old).unwrap();
+            create(file, old);
         }
         let passes = (0..=orphans.len())
             .take_while(|_| {
@@ -13501,8 +13874,8 @@ pub(crate) mod tests {
             self.conn.execute(sql, []).unwrap();
         }
 
-        /// A chat of `harness` at `autonomy`, the default when none.
-        pub(crate) fn put_chat_session(&self, id: &str, harness: &str, autonomy: Option<&str>) {
+        /// A chat of `harness`.
+        pub(crate) fn put_chat_session(&self, id: &str, harness: &str) {
             self.create_chat_session(&StoredChatSession {
                 profile_id: None,
                 id: id.into(),
@@ -13522,7 +13895,6 @@ pub(crate) mod tests {
                 context_usage_json: None,
                 bootstrap_context: None,
                 goal: None,
-                autonomy: autonomy.map(str::to_owned),
                 active_leaf_id: None,
                 side_parent_session_id: None,
                 side_parent_leaf_id: None,
@@ -13664,7 +14036,6 @@ pub(crate) mod tests {
                 tour_completed: false,
                 preferred_agent: None,
                 workspace: None,
-                preferred_autonomy: None,
                 harness_failover: Default::default(),
                 nested_delegation: false,
                 delegate_full_access: true,
@@ -13680,6 +14051,8 @@ pub(crate) mod tests {
                 run_watching: true,
                 seen_nudges: Vec::new(),
                 created_at,
+                status_for_new_chats: true,
+                machine_icon: None,
             }
         );
 
@@ -13694,7 +14067,6 @@ pub(crate) mod tests {
         store.set_onboarding_completed(true).unwrap();
         store.set_tour_completed(true).unwrap();
         store.set_preferred_agent(&selection).unwrap();
-        store.set_preferred_autonomy(Autonomy::Copilot).unwrap();
         let failover = crate::local::harness::HarnessFailover {
             enabled: true,
             order: vec!["codex".into(), "opencode".into()],
@@ -13726,6 +14098,7 @@ pub(crate) mod tests {
         store
             .set_ui_json("seen_nudges", &["2026-11-12-c081d9e1"])
             .unwrap();
+        store.set_status_for_new_chats(false).unwrap();
 
         assert_eq!(
             store.ui_state().unwrap(),
@@ -13734,7 +14107,6 @@ pub(crate) mod tests {
                 tour_completed: true,
                 preferred_agent: Some(selection),
                 workspace: None,
-                preferred_autonomy: Some(Autonomy::Copilot),
                 harness_failover: failover,
                 nested_delegation: false,
                 delegate_full_access: true,
@@ -13750,6 +14122,8 @@ pub(crate) mod tests {
                 run_watching: true,
                 seen_nudges: vec!["2026-11-12-c081d9e1".into()],
                 created_at,
+                status_for_new_chats: false,
+                machine_icon: None,
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -14080,6 +14454,7 @@ pub(crate) mod tests {
         session.updated_at = 2;
         store.create_chat_session(&session).unwrap();
         store.conn.execute("DELETE FROM ui_state", []).unwrap();
+        set_up_by_another_build(store.data_dir());
         drop(store);
 
         let migrated = Store::open_at(dir.clone()).unwrap().ui_state().unwrap();
@@ -14199,6 +14574,7 @@ pub(crate) mod tests {
                 session.permission_mode = Some(mode.into());
                 store.create_chat_session(&session).unwrap();
             }
+            set_up_by_another_build(store.data_dir());
         }
         let store = Store::open_at(dir.clone()).unwrap();
         let state = |id: &str| {
@@ -14403,36 +14779,120 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_quit_leaves_its_turns_to_resume_and_a_crash_leaves_them_to_the_user() {
+    fn a_quit_and_a_crashed_unsent_prompt_resume_and_other_crashed_turns_wait() {
         let dir = std::env::temp_dir().join(format!("orx-store-quit-{}", uuid::Uuid::new_v4()));
         let store = Store::open_at(dir.clone()).unwrap();
-        for id in ["quit", "crashed"] {
+        let running = |id: &str, delivery: &str| {
             store
                 .create_chat_session(&chat_session_fixture(id))
                 .unwrap();
             let mut turn = chat_turn_fixture(id, &format!("client-{id}"));
             turn.session_id = id.into();
             turn.state = "running".into();
-            turn.delivery_state = "accepted".into();
+            turn.delivery_state = delivery.into();
             store.admit_chat_turn(None, &turn).unwrap();
-        }
+        };
+        running("quit", "accepted");
+        running("crashed", "accepted");
+        running("unsent", "not_sent");
+        running("rejected", "rejected");
 
         store.fail_chat_turn_for_quit("quit").unwrap();
         store.reconcile_unfinished_chat_turns().unwrap();
 
         let resumable = store.chat_turns_to_resume().unwrap();
-        assert_eq!(resumable.len(), 1);
-        assert_eq!(resumable[0].id, "quit");
-        assert_eq!(resumable[0].recovery_action.as_deref(), Some("continue"));
+        let mut resumed: Vec<_> = resumable
+            .iter()
+            .map(|turn| (turn.id.as_str(), turn.recovery_action.as_deref()))
+            .collect();
+        resumed.sort();
+        assert_eq!(
+            resumed,
+            [
+                ("quit", Some("continue")),
+                ("rejected", Some("retry")),
+                ("unsent", Some("retry")),
+            ]
+        );
         let crashed = store.get_chat_turn("crashed", "crashed").unwrap().unwrap();
         assert_eq!(crashed.state, "failed");
         assert_eq!(crashed.recovery_action.as_deref(), Some("continue"));
 
         let mut later = chat_turn_fixture("later", "client-later");
         later.session_id = "quit".into();
-        later.created_at = resumable[0].created_at + 1;
+        later.created_at = 3;
         store.admit_chat_turn(None, &later).unwrap();
-        assert!(store.chat_turns_to_resume().unwrap().is_empty());
+        assert!(store
+            .chat_turns_to_resume()
+            .unwrap()
+            .iter()
+            .all(|turn| turn.id != "quit"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unsent_prompt_whose_retry_crashes_again_waits_for_the_user() {
+        let dir = std::env::temp_dir().join(format!("orx-store-recrash-{}", uuid::Uuid::new_v4()));
+        let store = Store::open_at(dir.clone()).unwrap();
+        store
+            .create_chat_session(&chat_session_fixture("chat_1"))
+            .unwrap();
+        let mut turn = chat_turn_fixture("unsent", "client-unsent");
+        turn.state = "running".into();
+        store.admit_chat_turn(None, &turn).unwrap();
+        let resumable = |store: &Store| -> Vec<String> {
+            let turns = store.chat_turns_to_resume().unwrap();
+            turns.into_iter().map(|turn| turn.id).collect()
+        };
+
+        store.reconcile_unfinished_chat_turns().unwrap();
+        assert_eq!(resumable(&store), ["unsent"]);
+
+        assert!(store.reset_chat_turn_for_retry("unsent", 3).unwrap());
+        store.reconcile_unfinished_chat_turns().unwrap();
+        assert!(resumable(&store).is_empty());
+        let waiting = store.get_chat_turn("chat_1", "unsent").unwrap().unwrap();
+        assert_eq!(waiting.state, "failed");
+        assert_eq!(waiting.recovery_action.as_deref(), Some("retry"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_lapsed_lease_resumes_only_an_unsent_prompt() {
+        let dir = std::env::temp_dir().join(format!("orx-store-lapsed-{}", uuid::Uuid::new_v4()));
+        let store = Store::open_at(dir.clone()).unwrap();
+        for (id, delivery) in [("unsent", "not_sent"), ("unknown", "unknown")] {
+            store
+                .create_chat_session(&chat_session_fixture(id))
+                .unwrap();
+            let mut turn = chat_turn_fixture(id, &format!("client-{id}"));
+            turn.session_id = id.into();
+            turn.state = "running".into();
+            turn.delivery_state = delivery.into();
+            store.admit_chat_turn(None, &turn).unwrap();
+            assert!(store.claim_chat_turn(id, id, &[]).unwrap());
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE chat_turn_leases SET heartbeat_at = ?1",
+                params![expired_before(CHAT_TURN_LEASE_TTL) - 1],
+            )
+            .unwrap();
+
+        let mut lapsed = store.reconcile_expired_unfinished_chat_turns(&[]).unwrap();
+        lapsed.sort_by(|a, b| a.id.cmp(&b.id));
+        let kinds: Vec<_> = lapsed
+            .iter()
+            .map(|turn| (turn.id.as_str(), turn.error_kind.as_deref()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("unknown", Some("server_restarted")),
+                ("unsent", Some(QUIT_ERROR_KIND)),
+            ]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -14596,6 +15056,7 @@ pub(crate) mod tests {
         // Rewind the marker so reopening replays the backfill against rows that
         // look exactly like a pre-fork database: every parent NULL.
         store.conn.pragma_update(None, "user_version", 0).unwrap();
+        set_up_by_another_build(store.data_dir());
         store
             .conn
             .execute(
@@ -15210,7 +15671,6 @@ pub(crate) mod tests {
             context_usage_json: None,
             bootstrap_context: None,
             goal: None,
-            autonomy: None,
             active_leaf_id: None,
             side_parent_session_id: None,
             side_parent_leaf_id: None,
@@ -15425,15 +15885,77 @@ pub(crate) mod tests {
         assert!(!store
             .chat_session_awaiting_input("chat_pending", true)
             .unwrap());
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {AWAITING_INPUT_SQL}"))
+            .unwrap()
+            .query_map(params!["chat_pending", false], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_chat_messages_prompts")),
+            "reads every transcript: {plan:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recovery_card_left_as_a_root_rejoins_the_history_above_it() {
+        let dir =
+            std::env::temp_dir().join(format!("orx-store-root-card-{}", uuid::Uuid::new_v4()));
+        let card = serde_json::to_string(&vec![crate::local::chat::WirePart::tool(
+            "turn-recovery",
+            "error",
+            "error",
+            None,
+        )])
+        .unwrap();
+        let message =
+            |id: &str, role: &str, parent: Option<&str>, parts: &str, at: i64| StoredChatMessage {
+                id: id.into(),
+                session_id: "chat".into(),
+                role: role.into(),
+                parts_json: parts.into(),
+                created_at: at,
+                completed_at: None,
+                parent_id: parent.map(Into::into),
+                base_native_session_id: None,
+                result_native_session_id: None,
+                result_native_message_id: None,
+                native_harness: None,
+            };
+        let store = Store::open_at(dir.clone()).unwrap();
+        store
+            .create_chat_session(&chat_session_fixture("chat"))
+            .unwrap();
+        for stored in [
+            message("u1", "user", None, "[]", 1),
+            message("a1", "assistant", Some("u1"), "[]", 2),
+            message("card", "assistant", None, &card, 3),
+            message("u2", "user", None, "[]", 4),
+        ] {
+            store.upsert_chat_message(&stored).unwrap();
+        }
+
+        store.reattach_root_recovery_cards().unwrap();
+        let parent = |id: &str| store.get_chat_message(id).unwrap().unwrap().parent_id;
+        assert_eq!(parent("card").as_deref(), Some("a1"));
+        // A user's edit of the first message is a root of its own.
+        assert_eq!(parent("u1"), None);
+        assert_eq!(parent("u2"), None);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn chat_session_setters_survive_a_reopen() {
         let dir = std::env::temp_dir().join(format!("orx-store-setters-{}", uuid::Uuid::new_v4()));
         const USAGE: &str = r#"{"usedTokens":27564,"contextWindow":200000}"#;
-        let mut session = chat_session_fixture("chat");
-        session.autonomy = Some("copilot".into());
+        let session = chat_session_fixture("chat");
         Store::open_at(dir.clone())
             .unwrap()
             .create_chat_session(&session)
@@ -15443,21 +15965,12 @@ pub(crate) mod tests {
             store.get_chat_session("chat").unwrap().unwrap()
         };
         let fresh = read();
-        assert_eq!(fresh.autonomy.as_deref(), Some("copilot"));
         assert_eq!(fresh.context_usage_json, None);
         assert_eq!((fresh.title, fresh.title_source), (None, None));
         assert!(!fresh.plan_reset_pending);
 
         type Case = (fn(&Store), fn(&StoredChatSession) -> bool);
-        let cases: [Case; 5] = [
-            (
-                |store| {
-                    store
-                        .set_chat_session_autonomy("chat", Autonomy::Agentic)
-                        .unwrap()
-                },
-                |chat| chat.autonomy.as_deref() == Some("agentic"),
-            ),
+        let cases: [Case; 4] = [
             (
                 |store| store.set_chat_session_context_usage("chat", USAGE).unwrap(),
                 |chat| chat.context_usage_json.as_deref() == Some(USAGE),

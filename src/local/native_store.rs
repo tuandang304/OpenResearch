@@ -10,7 +10,8 @@ use crate::error::{anyhow, Context, Result};
 #[path = "opencode_db.rs"]
 pub mod opencode_database;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NativeStore {
     Isolated,
     Legacy,
@@ -961,6 +962,8 @@ fn link_entry(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Links every entry of the user's Codex home but its private state, where Claude's home takes an
+/// allowlist, so paths Codex's configuration gives relative to its home still resolve.
 pub(crate) fn prepare_codex_links(root: &Path, legacy: &Path, share_auth: bool) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let isolated = crate::paths::canonicalize(root)?;

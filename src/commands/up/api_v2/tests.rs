@@ -1,5 +1,5 @@
 use super::*;
-use crate::commands::remote_host::ServerDescriptor;
+use crate::commands::remote_host::{ServerDescriptor, RELAUNCH_WAIT};
 use crate::engine::handle::Handle;
 use crate::engine::{
     CancelOutcome, Fence, FileIdent, LaunchError, Observation, Recovery, RunIntent,
@@ -9,6 +9,7 @@ use crate::store::{LaunchSpec, SubmittingRun};
 use futures::StreamExt;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 #[derive(Default)]
 struct Fake {
@@ -122,7 +123,7 @@ impl Commands for Services {
             command: "train",
             created_at: 1,
             commit_sha: None,
-            chat_session_id: None,
+            chat_session_id: args.launching_chat_session().as_deref(),
             spec_digest: "digest",
             monitor_config: None,
             launch: &LaunchSpec {
@@ -520,7 +521,7 @@ async fn wait_is_one_sse_request_completed_by_first_matching_bus_event() {
         wait: true,
         ..Default::default()
     };
-    let mut events = f.client.events(&filter).await.unwrap();
+    let mut events = f.client.events(&filter, None).await.unwrap();
     assert_eq!(f.api.sse_clients(), 1);
     // A monitor event is the dashboard's, and never ends a wait.
     f.api.engine.bus.publish(RunEvent::Monitor {
@@ -563,11 +564,14 @@ async fn wait_is_one_sse_request_completed_by_first_matching_bus_event() {
     assert!(events.next().await.is_none());
     assert_eq!(f.requests.load(Ordering::SeqCst), 1);
     f.client
-        .wait(Filter {
-            run: Some("run".into()),
-            wait: true,
-            ..Default::default()
-        })
+        .wait(
+            Filter {
+                run: Some("run".into()),
+                wait: true,
+                ..Default::default()
+            },
+            Instant::now() + RELAUNCH_WAIT,
+        )
         .await
         .unwrap();
     assert_eq!(f.backend.reads.load(Ordering::SeqCst), 0);
@@ -585,7 +589,7 @@ async fn accepting_a_flag_wake_updates_the_monitor_without_waiting_for_a_tick() 
     let store = Store::open().unwrap();
     let chat = "flag-chat";
     let now = crate::store::now_ms();
-    store.put_chat_session(chat, "claude-code", None);
+    store.put_chat_session(chat, "claude-code");
     store.subscribe_run("run", chat, now).unwrap();
     let run = store.get_run("run").unwrap().unwrap();
     let flag = crate::engine::flags::new_flag(
@@ -638,22 +642,28 @@ async fn project_wait_returns_drained_and_filters_other_projects() {
     f.insert("old", "exp", "project", "done");
     let mut events = f
         .client
-        .events(&Filter {
-            project: Some("project".into()),
-            wait: true,
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                project: Some("project".into()),
+                wait: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(completion(&mut events).await["drained"], true);
     f.insert("new", "exp", "project", "running");
     let mut events = f
         .client
-        .events(&Filter {
-            project: Some("project".into()),
-            wait: true,
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                project: Some("project".into()),
+                wait: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     f.api
@@ -841,11 +851,14 @@ async fn idle_requires_ten_uninterrupted_minutes_and_all_blockers_clear() {
     }
     let events = f
         .client
-        .events(&Filter {
-            run: Some("run".into()),
-            follow: true,
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                run: Some("run".into()),
+                follow: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(f.backend.follows.load(Ordering::SeqCst), 1);
@@ -1000,17 +1013,151 @@ async fn cli_launch_and_cancel_use_the_server_and_kept_pages_span_file_boundarie
 }
 
 #[tokio::test]
+async fn a_chats_launch_makes_its_report_due_once_the_launching_turn_ends() {
+    use clap::Parser;
+    let f = Fixture::new().await;
+    f.api.store().put_chat_session("chat", "claude-code");
+    f.api.store().put_chat_turn("chat", "turn", "running", 1);
+    f.api
+        .store()
+        .set_chat_report_enabled("chat", true, 1)
+        .unwrap();
+    let cli =
+        crate::Cli::try_parse_from(["orx", "exp", "run", "exp", "--backend", "local"]).unwrap();
+    let Some(crate::Command::Exp(crate::ExpArgs {
+        command: crate::ExpCommand::Run(mut args),
+    })) = cli.command
+    else {
+        panic!("run command")
+    };
+    args.chat_session_id = Some("chat".into());
+
+    f.api.launch(*args).await.unwrap();
+
+    let store = f.api.store();
+    let report = store.chat_report("chat").unwrap().unwrap();
+    let due = report.turn_due_at.unwrap();
+    assert!(store.chat_turn_running_from("chat", due).unwrap());
+    store.complete_chat_turn("turn").unwrap();
+    assert!(!store.chat_turn_running_from("chat", due).unwrap());
+}
+
+#[tokio::test]
+async fn orx_milestone_notes_what_changed_and_says_why_when_it_cannot() {
+    use crate::local::chat::{CHAT_SESSION_ENV, UP_AUTH_TOKEN_ENV, UP_PORT_ENV};
+    use clap::Parser;
+    if !crate::config::in_test_child(&[CHAT_SESSION_ENV, UP_AUTH_TOKEN_ENV, UP_PORT_ENV]) {
+        return;
+    }
+    let f = Fixture::new().await;
+    f.api.store().put_chat_session("chat", "claude-code");
+    f.api.store().put_chat_session("delegate", "claude-code");
+    f.api
+        .store()
+        .record_chat_delegate("delegate", "chat", false)
+        .unwrap();
+    let serve = |app: Router| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    };
+    let older = serve(Router::new().fallback(super::super::spa)).await;
+    let unreadable = serve(Router::new().fallback(|| async { "Noted" })).await;
+    let busy = serve(
+        Router::new()
+            .fallback(|| async { (StatusCode::SERVICE_UNAVAILABLE, "The database is busy.") }),
+    )
+    .await;
+    let note = |port: u16, chat: Option<&str>, text: &str| {
+        std::env::set_var(UP_PORT_ENV, port.to_string());
+        match chat {
+            Some(chat) => std::env::set_var(CHAT_SESSION_ENV, chat),
+            None => std::env::remove_var(CHAT_SESSION_ENV),
+        }
+        let text = text.to_owned();
+        async move { crate::commands::milestone::noted(&text).await }
+    };
+    let ours = f.descriptor.port;
+    std::env::set_var(UP_AUTH_TOKEN_ENV, &f.descriptor.token);
+
+    assert_eq!(
+        note(ours, Some("chat"), "Width 512 beat\n  the baseline")
+            .await
+            .unwrap(),
+        "Noted. The status report updates in the background; carry on."
+    );
+    let report = f.api.store().chat_report("chat").unwrap().unwrap();
+    assert_eq!(
+        report.notes[0].1, "Width 512 beat the baseline",
+        "whitespace collapses to one line"
+    );
+    assert!(
+        report.enabled.is_none() && report.due_at.is_none(),
+        "noted for the first write, which waits for a result"
+    );
+
+    let skipped = |said: String, why: &str| {
+        assert!(
+            said.contains(why) && said.ends_with("Nothing was noted; carry on."),
+            "{said}"
+        )
+    };
+    skipped(
+        note(ours, Some("delegate"), "x").await.unwrap(),
+        "Delegates and side chats",
+    );
+    f.api
+        .store()
+        .set_chat_report_enabled("chat", false, 1)
+        .unwrap();
+    skipped(
+        note(ours, Some("chat"), "Depth 8 is next").await.unwrap(),
+        "turned the status report off",
+    );
+    let report = f.api.store().chat_report("chat").unwrap().unwrap();
+    assert!(report.notes.is_empty(), "an off chat notes nothing");
+    f.api.store().set_run_watching(false).unwrap();
+    skipped(
+        note(ours, Some("chat"), "x").await.unwrap(),
+        "Run watching is off",
+    );
+    assert!(note(older, Some("chat"), "x")
+        .await
+        .unwrap()
+        .contains("predates status reports"));
+
+    let refusal = |result: Result<String>| result.unwrap_err().to_string();
+    assert!(
+        refusal(note(ours, Some("chat"), " ").await).contains("orx milestone \"<what changed>\"")
+    );
+    assert!(refusal(note(ours, Some("gone"), "x").await).contains("Chat gone no longer exists"));
+    assert!(refusal(note(ours, None, "x").await).contains("OpenResearch chat"));
+    assert!(refusal(note(busy, Some("chat"), "x").await).contains("retry `orx milestone`"));
+    assert!(refusal(note(unreadable, Some("chat"), "x").await).contains("may not have been noted"));
+
+    let cli = crate::Cli::try_parse_from(["orx", "milestone", "-0.3 BLEU against the baseline"]);
+    let Some(crate::Command::Milestone(args)) = cli.unwrap().command else {
+        panic!("milestone command")
+    };
+    assert_eq!(args.note, "-0.3 BLEU against the baseline");
+}
+
+#[tokio::test]
 async fn project_wait_resync_excludes_already_completed_runs() {
     let f = Fixture::new().await;
     f.insert("old", "exp", "project", "done");
     f.insert("run", "exp", "project", "running");
     let mut events = f
         .client
-        .events(&Filter {
-            project: Some("project".into()),
-            wait: true,
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                project: Some("project".into()),
+                wait: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     for _ in 0..2048 {
@@ -1045,11 +1192,14 @@ async fn log_feed_is_refcounted_and_pushes_without_a_cli_poll() {
     f.insert("run", "exp", "project", "running");
     let mut events = f
         .client
-        .events(&Filter {
-            run: Some("run".into()),
-            follow: true,
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                run: Some("run".into()),
+                follow: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(events.next().await.unwrap().unwrap()["id"], "run");
@@ -1194,11 +1344,14 @@ async fn experiment_wait_excludes_older_completed_runs_after_subscribing() {
         .unwrap();
     let mut events = f
         .client
-        .events(&Filter {
-            experiment: Some("exp".into()),
-            wait: true,
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                experiment: Some("exp".into()),
+                wait: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     f.api.engine.bus.publish(RunEvent::Changed {
@@ -1233,11 +1386,14 @@ async fn experiment_wait_follows_new_launches_and_excludes_older_active_runs() {
         .unwrap();
     let mut events = f
         .client
-        .events(&Filter {
-            experiment: Some("exp".into()),
-            wait: true,
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                experiment: Some("exp".into()),
+                wait: true,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     for id in ["old", "run", "new"] {
@@ -1362,7 +1518,7 @@ async fn reconnect_child() {
             .unwrap();
         assert_eq!(result, json!({"command":"one launch"}));
         if std::env::var_os("ORX_TEST_STALE_PORT").is_some() {
-            let events = stale.events(&Filter::default()).await.unwrap();
+            let events = stale.events(&Filter::default(), None).await.unwrap();
             futures::pin_mut!(events);
             assert!(events.next().await.is_none());
         }
@@ -1370,12 +1526,15 @@ async fn reconnect_child() {
     }
     if mode == "wait" || mode == "projectwait" {
         client
-            .wait(Filter {
-                run: (mode == "wait").then(|| "run".into()),
-                project: (mode == "projectwait").then(|| "project".into()),
-                wait: true,
-                ..Default::default()
-            })
+            .wait(
+                Filter {
+                    run: (mode == "wait").then(|| "run".into()),
+                    project: (mode == "projectwait").then(|| "project".into()),
+                    wait: true,
+                    ..Default::default()
+                },
+                Instant::now() + RELAUNCH_WAIT,
+            )
             .await
             .unwrap();
     } else {
@@ -2661,13 +2820,51 @@ async fn cli_wait_skips_unknown_sse_event_names_before_decoding_their_data() {
     });
     ApiClient::new(descriptor)
         .unwrap()
-        .wait(Filter {
-            run: Some("run".into()),
-            wait: true,
-            ..Default::default()
-        })
+        .wait(
+            Filter {
+                run: Some("run".into()),
+                wait: true,
+                ..Default::default()
+            },
+            Instant::now() + RELAUNCH_WAIT,
+        )
         .await
         .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn cli_wait_times_out_when_the_server_never_answers_the_event_stream() {
+    let f = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut descriptor = f.descriptor.clone();
+    let port = listener.local_addr().unwrap().port();
+    descriptor.port = port;
+    let app = axum::Router::new().route(
+        "/api/v2/events",
+        axum::routing::get(std::future::pending::<&'static str>),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        ApiClient::new(descriptor).unwrap().wait(
+            Filter {
+                run: Some("run".into()),
+                wait: true,
+                ..Default::default()
+            },
+            Instant::now() + crate::config::paced(Duration::from_millis(200)),
+        ),
+    )
+    .await
+    .expect("the wait outlived its own deadline");
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("Timed out") && error.contains(&format!("127.0.0.1:{port}")),
+        "{error}"
+    );
     server.abort();
 }
 
@@ -3056,10 +3253,13 @@ async fn a_waiting_reason_reaches_both_views_and_the_event_stream() {
     f.insert("run", "exp", "project", "starting");
     let mut events = f
         .client
-        .events(&Filter {
-            run: Some("run".into()),
-            ..Default::default()
-        })
+        .events(
+            &Filter {
+                run: Some("run".into()),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
     async fn next(events: &mut (impl Stream<Item = Result<Value>> + Unpin)) -> Value {
@@ -3472,10 +3672,9 @@ async fn a_chart_edit_preserves_the_agents_view_and_refuses_a_stale_copy() {
 async fn a_flag_is_settled_once_by_whoever_chooses_first() {
     let f = Fixture::new().await;
     let store = || f.api.store();
-    store().put_chat_session("chat-1", "claude-code", Some("copilot"));
+    store().put_chat_session("chat-1", "claude-code");
     for id in ["live", "other", "stop", "done"] {
         f.insert(id, "exp", "project", "running");
-        store().subscribe_run(id, "chat-1", 1).unwrap();
     }
     let look = {
         let store = store();
@@ -3503,6 +3702,10 @@ async fn a_flag_is_settled_once_by_whoever_chooses_first() {
     raise("other", "f2", Some(look.to_string()));
     raise("stop", "f3", None);
     raise("done", "f4", None);
+    // Followed only once raised, the flags woke no chat.
+    for id in ["live", "other", "stop", "done"] {
+        store().subscribe_run(id, "chat-1", 1).unwrap();
+    }
     store().set_run_status("done", "done");
     let choose = |run: &str, body: Value| {
         let client = f.client.clone();
@@ -3520,7 +3723,7 @@ async fn a_flag_is_settled_once_by_whoever_chooses_first() {
     assert_eq!(
         flag_of("live")["state"],
         "waiting",
-        "a Copilot flag waits for the user"
+        "a flag no chat was woken with waits for the user"
     );
     assert!(
         store().pending_run_notice_sessions().unwrap().is_empty(),
@@ -3647,15 +3850,15 @@ async fn a_flag_is_settled_once_by_whoever_chooses_first() {
 async fn a_stop_and_a_keep_that_race_leave_one_winner() {
     let f = Fixture::new().await;
     let store = || f.api.store();
-    store().put_chat_session("chat-1", "claude-code", Some("copilot"));
+    store().put_chat_session("chat-1", "claude-code");
     for (id, flag) in [("race", "f1"), ("cancelled", "f2")] {
         f.insert(id, "exp", "project", "running");
-        store().subscribe_run(id, "chat-1", 1).unwrap();
         let run = f.api.run(id).unwrap();
         let body = json!({"id": flag, "source": "tripwire", "at": 1, "template": "t", "detail": "t",
             "text": "t", "evidence": null, "whole": 0.5});
         let flag = crate::engine::flags::new_flag(&store(), &run, body, true).unwrap();
         store().raise_flags(&[flag], 1).unwrap();
+        store().subscribe_run(id, "chat-1", 1).unwrap();
     }
     let choose = |run: &str, body: Value| {
         let client = f.client.clone();

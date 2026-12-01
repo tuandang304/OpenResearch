@@ -1,6 +1,6 @@
 ---
 name: orx-deep-research
-description: "Coordinate multi-source research and a substantial cited report with independent researchers, cross-harness review, and a report writer. Use for deep research, broad comparisons, or literature synthesis requiring a durable report; use orx-lit-review for focused scientific explanations and quick lookups."
+description: "Write a substantial cited research report with independent researchers, cross-harness review and a report writer. Use for deep research or broad synthesis; use orx-lit-review for quick lookups."
 ---
 
 # Coordinating deep research

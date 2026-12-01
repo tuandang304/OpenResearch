@@ -27,17 +27,18 @@ const run = (id, extra = {}) => ({
 const item = (value) => ({ sessionId: "s", run: value, experimentName: value.id, experimentSlug: `lr-${value.id}`, runNo: 1, runCount: 1 });
 
 /** Serves today's server for one chat's runs; every request is kept. */
-function backend({ uiState = { onboardingCompleted: true }, monitors = { r1: running }, flagRefusal } = {}) {
+function backend({ uiState = { onboardingCompleted: true }, monitors = { r1: running }, hosts = [], flagRefusal, retryRefusal } = {}) {
   const requests = [];
   serve((path, init) => {
     const request = `${init.method ?? "GET"} ${path}`;
     requests.push({ request, body: init.body ? JSON.parse(init.body) : undefined });
     if (request === "GET /api/settings/ui-state") return uiState;
     if (request === "POST /api/settings/ui-state") return { ...uiState };
-    if (request === "GET /api/compute/hosts") return [];
+    if (request === "GET /api/compute/hosts") return hosts;
     const monitor = /^GET \/api\/runs\/([^/]+)\/monitor$/.exec(request);
     if (monitor) return monitors[monitor[1]];
     if (/^POST \/api\/runs\/[^/]+\/cancel$/.test(request)) return { ok: true };
+    if (retryRefusal && /^POST \/api\/compute\/hosts\/[^/]+\/retry$/.test(request)) return Response.json({ error: retryRefusal }, { status: 409 });
     if (/^POST \/api\/runs\/[^/]+\/flag$/.test(request)) {
       const refusal = flagRefusal?.();
       return refusal ? Response.json({ error: refusal }, { status: 409 }) : { flag: { ...flagged.flags[0], state: "kept" }, run: run("r1") };
@@ -100,7 +101,7 @@ test("the remembered level opens the line, and a run waiting for a choice opens 
   await settle();
   assert.ok(button(m.run_show_more()));
   monitors.r1 = flagged;
-  await view.update([run("r1", { monitor: summary({ tone: "flag", sentence: flagged.sentence, bindings: { loss: "NaN" }, flag: { id: "f1", state: "waiting", mode: "copilot" }, rev: flagged.rev }) })]);
+  await view.update([run("r1", { monitor: summary({ tone: "flag", sentence: flagged.sentence, bindings: { loss: "NaN" }, flag: { id: "f1", state: "waiting" }, rev: flagged.rev }) })]);
   await settle();
   assert.ok(button(m.run_show_less()), "the strip opened by itself");
   await act(async () => workspace.queryClient.refetchQueries({ queryKey: workspace.queries.getRunMonitorQuery("r1").queryKey }));
@@ -423,7 +424,7 @@ test("an ended run is dismissed for every window, and Keep going answers the fla
   assert.equal(requests.filter((r) => r.request === "POST /api/chat/sessions/s/shown-runs/r2/dismiss").length, 1);
   assert.deepEqual(workspace.queryClient.getQueryData(shown.queryKey).runs, []);
 
-  const waiting = run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting", mode: "copilot" } }) });
+  const waiting = run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting" } }) });
   await banner([waiting]);
   await settle();
   await click(find("button", m.run_flag_keep_going()));
@@ -434,7 +435,7 @@ test("an ended run is dismissed for every window, and Keep going answers the fla
 test("a flag's Stop run asks first and keeps the dialog open when the server refuses", async () => {
   let refusal = "The run's machine is offline.";
   const requests = backend({ monitors: { r1: flagged }, flagRefusal: () => refusal });
-  await banner([run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting", mode: "copilot" } }) })]);
+  await banner([run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting" } }) })]);
   await settle();
   const answers = () => requests.filter((r) => r.request === "POST /api/runs/r1/flag").map((r) => r.body.choice);
   const strip = () => [...document.querySelectorAll("button")].find((element) => element.textContent.includes(m.experiments_stop_run()) && !element.closest('[role="dialog"]'));
@@ -455,34 +456,90 @@ test("a flag's Stop run asks first and keeps the dialog open when the server ref
   assert.equal(document.querySelector('[role="dialog"]'), null);
 });
 
-test("lost contact puts the contact words on the line, Connect beside them, and the notice's actions in the strip", async () => {
+test("the reporting error appears once with the run strip open", async () => {
+  backend({ uiState: { onboardingCompleted: true, runBanner: "line" } });
+  const error = "The run's log directory cannot be read.";
+  const { container } = await banner([run("r1", { backend: { kind: "ssh_job", monitoringError: error } })]);
+  await settle();
+  const occurrences = () => plain(container.querySelector('[role="group"]').textContent).split(error).length - 1;
+  assert.equal(occurrences(), 1);
+  await click(button(m.run_show_more()));
+  assert.equal(occurrences(), 1);
+});
+
+test("an SSH contact problem shows its message and retry time once, with Retry and Abandon in the header", async () => {
+  const since = now - 60_000;
+  const nextRetryMs = now + 60_000;
+  const host = { alias: "lab-a40", status: "backoff", class: "key", sinceMs: since, nextRetryMs };
+  backend({
+    uiState: { onboardingCompleted: true, runBanner: "line" },
+    hosts: [host],
+  });
+  const away = run("r1", { host: "lab-a40", backend: { kind: "ssh_job" }, contact: { type: "unreachable", since, cause: "timed out" } });
+  const { container, workspace } = await banner([away]);
+  await settle();
+  const said = () => plain(container.querySelector('[role="group"]').textContent);
+  const lead = plain(m.run_notice_unreachable({ host: "lab-a40", time: fmtClock(since) }));
+  const retry = plain(m.run_notice_retry_at({ time: fmtClock(nextRetryMs) }));
+  for (const message of [lead, retry]) assert.equal(said().split(message).length - 1, 1);
+  assert.ok(find("button", m.app_retry()));
+  await click(button(m.run_show_more()));
+  for (const message of [lead, retry]) assert.equal(said().split(message).length - 1, 1);
+  assert.ok(!said().includes("timed out"), "the header already says the host is out of reach");
+  await click(document.querySelector(`[aria-label="${m.run_more_actions()}"]`));
+  await settle();
+  const abandon = [...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent === m.run_abandon());
+  assert.ok(abandon, "Abandon waits in Retry's menu");
+
+  const later = nextRetryMs + 60_000;
+  await act(async () => workspace.queries.setEngineHost({ ...host, nextRetryMs: later }));
+  await settle();
+  const rescheduled = plain(m.run_notice_retry_at({ time: fmtClock(later) }));
+  assert.equal(said().split(rescheduled).length - 1, 1);
+  assert.equal(plain(status()).split(rescheduled).length - 1, 1);
+});
+
+test("a Retry that fails from the closed strip says why under its header", async () => {
+  const since = now - 60_000;
+  const host = { alias: "lab-a40", status: "backoff", class: "key", sinceMs: since, nextRetryMs: now + 60_000 };
+  backend({ uiState: { onboardingCompleted: true, runBanner: "line" }, hosts: [host], retryRefusal: "lab-a40's host key changed." });
+  const away = (at) => run("r1", { host: "lab-a40", backend: { kind: "ssh_job" }, contact: { type: "unreachable", since: at, cause: "timed out" } });
+  const view = await banner([away(since)]);
+  await settle();
+  assert.ok(button(m.run_show_more()), "the strip stays closed");
+  await click(find("button", m.app_retry()));
+  assert.ok(document.querySelector('[role="alert"]')?.textContent.includes("lab-a40's host key changed."));
+
+  await view.update([away(now)]);
+  await settle();
+  assert.ok(!document.querySelector('[role="alert"]'), "a later outage starts without the old refusal");
+});
+
+test("a host that needs authentication offers one Connect action with the strip closed or open", async () => {
   backend({ uiState: { onboardingCompleted: true, runBanner: "line" } });
   const workspace = createWorkspace("test");
   const since = now - 60_000;
   const auth = run("r1", { host: "lab-a40", backend: { kind: "slurm_job" }, contact: { type: "needs_auth", since, cause: "Duo approval required" } });
-  const { container, unmount } = await banner([auth], { workspace });
+  const { container } = await banner([auth], { workspace });
   await settle();
   const line = container.querySelector('[role="group"]').textContent.replace(/[⁦-⁩]/g, "");
   assert.ok(line.includes(m.run_notice_needs_auth({ host: "lab-a40" })), line);
   assert.ok(container.querySelector('[role="progressbar"] .bg-subtext'), "the bar freezes in grey");
   const asked = [];
   workspace.events.onHostConnectRequest(() => asked.push(workspace.events.pendingHostConnect()));
-  await click([...container.querySelectorAll("button")].find((element) => element.textContent === m.settings_connect()));
-  assert.deepEqual(asked, ["lab-a40"]);
-  await unmount();
-
-  const away = run("r2", { host: "lab-a40", backend: { kind: "ssh_job" }, contact: { type: "unreachable", since, cause: "timed out" } });
-  await banner([away]);
-  await settle();
+  const connect = () => [...container.querySelectorAll("button")].filter((element) => element.textContent === m.settings_connect());
+  assert.equal(connect().length, 1);
   await click(button(m.run_show_more()));
-  assert.ok(find("button", m.run_abandon()), "the strip offers the notice's way out");
-  assert.ok(find("p", "timed out"));
+  assert.equal(connect().length, 1);
+  assert.ok(!container.textContent.includes(auth.contact.cause), "Connect already says the host needs signing in to");
+  await click(connect()[0]);
+  assert.deepEqual(asked, ["lab-a40"]);
 });
 
 test("a flag's detail pluralizes the count from its own look", async () => {
   const counted = { ...flagged, counts: { "ERR 429": 43 }, flags: [{ ...flagged.flags[0], bindings: { 'count:"ERR 429"': 1 }, detail: '**{count:"ERR 429"}** lines like "ERR 429" so far.' }] };
   backend({ monitors: { r1: counted } });
-  await banner([run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting", mode: "copilot" } }) })]);
+  await banner([run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting" } }) })]);
   await settle();
   assert.ok([...document.querySelectorAll("[role=group] span")].some((p) => p.textContent.replace(/[⁦-⁩]/g, "").startsWith('1 line like "ERR 429" so far.')));
 });
@@ -513,7 +570,7 @@ test("the expanded flag renders the full warning in one place", async () => {
 
 const plain = (text) => text.replace(/[⁦-⁩]/g, "");
 const named = (label) => [...document.querySelectorAll("button")].find((element) => plain(element.textContent) === plain(label)) ?? null;
-const waitingRun = () => run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting", mode: "copilot" } }) });
+const waitingRun = () => run("r1", { monitor: summary({ tone: "flag", flag: { id: "f1", state: "waiting" } }) });
 
 test("a follower's flag does not name the current chat's agent as the Ask recipient", async () => {
   backend({ monitors: { r1: flagged } });
@@ -955,9 +1012,9 @@ test("a shown active run without a summary ignores cached monitor data and draws
 });
 
 test("an unresolved flag stays visible after completion and announces that the run ended", async () => {
-  const ended = { ...flagged, flags: [{ ...flagged.flags[0], state: "waiting", mode: "copilot" }] };
+  const ended = { ...flagged, flags: [{ ...flagged.flags[0], state: "waiting" }] };
   const requests = backend({ monitors: { r1: ended } });
-  const done = run("r1", { status: "done", endedAt: now, monitor: summary({ tone: "flag", sentence: flagged.sentence, flag: { id: "f1", state: "waiting", mode: "copilot" }, rev: flagged.rev }) });
+  const done = run("r1", { status: "done", endedAt: now, monitor: summary({ tone: "flag", sentence: flagged.sentence, flag: { id: "f1", state: "waiting" }, rev: flagged.rev }) });
   const view = await banner([{ ...done, status: "running", endedAt: null }]);
   await settle();
   await view.update([done]);
@@ -1055,7 +1112,7 @@ test("cancellation is said once while a failed stop retains its explanation", as
   assert.equal(view.container.textContent.split(m.status_cancelling()).length - 1, 1);
   await view.update([run("r1", { cancelling: true, cancelError: "The scheduler refused this stop" })]);
   await settle();
-  assert.ok(view.container.querySelector('.run-contact-notice').textContent.includes("The scheduler refused this stop"));
+  assert.ok(view.container.textContent.includes("The scheduler refused this stop"));
 });
 
 test("a chart can open on its own while its headline is pending", async () => {

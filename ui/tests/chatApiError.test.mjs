@@ -174,6 +174,32 @@ test("only the last turn in a row offers recovery", async () => {
   assert.ok([...afterApproval.container.querySelectorAll("button")].some((button) => button.textContent === m.chat_continue()), "a resolved approval takes no turn's place");
 });
 
+const openCodeFreeLimit = "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.";
+
+test("a usage-limited OpenCode turn offers Try again outside the raw error", async () => {
+  const { container, button, recovered } = await renderFailure(
+    { errorKind: "opencode_terminal", cause: "usage_limit", recoveryAction: "continue" },
+    undefined,
+    openCodeFreeLimit,
+  );
+  assert.ok(container.textContent.includes(m.chat_session_limit_reached()));
+  const tryAgain = button(m.chat_try_again());
+  assert.ok(tryAgain && !tryAgain.closest("details"), "Try again sits outside the raw error");
+  tryAgain.click();
+  assert.deepEqual(recovered, [["turn-2", "continue"]]);
+});
+
+test("a usage limit recorded before the cause existed still reads as one and recovers", async () => {
+  const { container, button, recovered } = await renderFailure(
+    { errorKind: "opencode_terminal", recoveryAction: "continue" },
+    undefined,
+    openCodeFreeLimit,
+  );
+  assert.ok(container.textContent.includes(m.chat_session_limit_reached()));
+  button(m.chat_try_again()).click();
+  assert.deepEqual(recovered, [["turn-2", "continue"]]);
+});
+
 test("each cause the server names reads as itself", async () => {
   for (const [cause, label] of [
     ["usage_limit", m.chat_session_limit_reached()],

@@ -8,12 +8,17 @@
 //! normalized parts into the per-turn assistant message; every flush persists
 //! the message and broadcasts it as a `chat.message` SSE event.
 
+mod adoption;
 pub mod delegation;
 pub mod env_request;
 pub(crate) mod handoff;
+pub mod instructions;
 pub mod news;
 pub mod project_move;
 pub(crate) mod subagent;
+mod usage_hold;
+
+pub use adoption::{adopt_kept_work, stop_kept};
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -28,7 +33,6 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 use crate::error::{anyhow, Result};
-use crate::local::autonomy::Autonomy;
 use crate::local::harness::ResumeAction;
 use crate::local::model::LocalProject;
 use crate::local::opencode::AgentHost;
@@ -695,9 +699,10 @@ pub fn upsert_preserving_children(parts: &mut Vec<WirePart>, mut part: WirePart)
             }
             if let (Some(incoming), Some(previous)) = (part.state.as_mut(), existing.state.as_ref())
             {
-                if let (Some(incoming_input), Some(previous_input)) =
-                    (incoming.input.as_mut(), previous.input.as_ref())
-                {
+                if let (Some(incoming_input), Some(previous_input)) = (
+                    incoming.input.as_mut().and_then(Value::as_object_mut),
+                    previous.input.as_ref(),
+                ) {
                     for key in [
                         "runTargetIds",
                         "runTargetIdsAuthoritative",
@@ -705,9 +710,9 @@ pub fn upsert_preserving_children(parts: &mut Vec<WirePart>, mut part: WirePart)
                         "experimentTargetIdsAuthoritative",
                         "targetIds",
                     ] {
-                        if incoming_input.get(key).is_none() {
+                        if !incoming_input.contains_key(key) {
                             if let Some(value) = previous_input.get(key) {
-                                incoming_input[key] = value.clone();
+                                incoming_input.insert(key.into(), value.clone());
                             }
                         }
                     }
@@ -806,7 +811,7 @@ pub struct WireQuestionOption {
 pub struct WirePrompt {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_choices: Vec<NativePermissionChoice>,
-    /// `plan` | `permission` | `question` | `env`.
+    /// `plan` | `permission` | `question` | `env` | `instructions`.
     pub kind: String,
     /// Whether this prompt has been answered (resolved permission cards
     /// vanish; resolved plan/question cards collapse to a one-line row).
@@ -866,6 +871,15 @@ pub struct WirePrompt {
     /// env: the variables the agent asks the user to set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<env_request::EnvRequestVar>,
+    /// instructions: the whole file the agent proposes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// instructions: the version of the file the proposal replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_version: Option<String>,
+    /// instructions: the proposal as a unified diff against that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1163,13 +1177,39 @@ fn safe_attachment_name(original: Option<&str>, ext: &str) -> String {
     }
 }
 
-/// Matches the `att-<uuid>__<name>[.<ext>]` names `save_images` mints.
+const ATTACHMENT_ID_LEN: usize = 12;
+
+/// Whether `name` stays inside the attachments dir: one or two parts of ASCII
+/// alphanumerics, `_`, `-` and `.`, none empty or starting with a dot.
+pub(crate) fn stays_in_attachments_dir(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('/').collect();
+    parts.len() <= 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+}
+
+/// Matches the `<id>/<name>[.<ext>]` names `save_images` mints, and the
+/// `att-<uuid>__<name>[.<ext>]` names earlier versions did.
 pub(crate) fn is_attachment_name(name: &str) -> bool {
-    name.starts_with("att-")
-        && !name.contains("..")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    if !stays_in_attachments_dir(name) {
+        return false;
+    }
+    match name.split_once('/') {
+        None => name.starts_with("att-"),
+        Some((id, _)) => id.len() == ATTACHMENT_ID_LEN && id.bytes().all(|b| b.is_ascii_hexdigit()),
+    }
+}
+
+/// The path of an attachment `file_name` in `dir`, with this platform's separators.
+pub(crate) fn attachment_path(dir: &std::path::Path, file_name: &str) -> std::path::PathBuf {
+    file_name
+        .split('/')
+        .fold(dir.to_path_buf(), |path, part| path.join(part))
 }
 
 #[cfg(test)]
@@ -1207,7 +1247,110 @@ mod attachment_name_tests {
             );
             assert_eq!(std::fs::read(&attachment.path).unwrap(), b"# Notes\n");
         }
-        assert!(saved[0].file_name.ends_with("__notes.md"));
+        assert!(saved[0].file_name.ends_with("/notes.md"));
+        assert_ne!(saved[0].file_name, saved[1].file_name);
+    }
+
+    #[test]
+    fn a_saved_attachment_sits_in_a_short_folder_under_its_own_name() {
+        let upload = ImageAttachment {
+            media_type: "image/png".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(b"png"),
+            name: Some("image.png".into()),
+        };
+        let saved = save_images(&[upload.clone(), upload]).unwrap();
+        for attachment in &saved {
+            let folder = attachment.path.parent().unwrap();
+            assert_eq!(attachment.path.file_name().unwrap(), "image.png");
+            assert_eq!(folder.parent().unwrap(), super::attachments_dir().unwrap());
+            assert_eq!(folder.file_name().unwrap().len(), super::ATTACHMENT_ID_LEN);
+            assert_eq!(
+                super::attachment_path(&super::attachments_dir().unwrap(), &attachment.file_name),
+                attachment.path
+            );
+        }
+        assert_ne!(saved[0].path, saved[1].path);
+    }
+
+    #[test]
+    fn a_retried_turn_finds_attachments_under_either_name() {
+        let dir = super::attachments_dir().unwrap();
+        std::fs::write(dir.join("att-1__old.png"), b"old").unwrap();
+        std::fs::create_dir_all(dir.join("3f8fc1977462")).unwrap();
+        std::fs::write(dir.join("3f8fc1977462/my__new.png"), b"new").unwrap();
+        let part = |name: &str| super::WirePart::image(name, name);
+        let parts = [
+            part("att-1__old.png"),
+            part("3f8fc1977462/my__new.png"),
+            part("3f8fc1977462/missing.png"),
+            part("../att-1__old.png"),
+            part("/att-1__old.png"),
+        ];
+
+        let saved = super::replayed_attachments(&parts).unwrap();
+
+        let found: Vec<_> = saved
+            .iter()
+            .map(|attachment| {
+                (
+                    attachment.file_name.as_str(),
+                    attachment.display_name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("att-1__old.png", "old.png"),
+                ("3f8fc1977462/my__new.png", "my__new.png")
+            ]
+        );
+    }
+
+    #[test]
+    fn minted_and_earlier_names_are_attachment_names() {
+        assert!(is_attachment_name("3f8fc1977462/image.png"));
+        assert!(is_attachment_name("att-6f1c__image.png"));
+        for name in [
+            "",
+            "image.png",
+            "3f8fc1977462",
+            "3f8fc1977462/",
+            "3f8fc197746/image.png",
+            "3f8fc19774zz/image.png",
+            "att-6f1c/image.png",
+            "3f8fc1977462/a/b.png",
+            "3f8fc1977462/.hidden",
+            "../3f8fc1977462/image.png",
+            "/3f8fc1977462/image.png",
+            "3f8fc1977462//image.png",
+            "3f8fc1977462/..",
+            "3f8fc1977462/a b.png",
+        ] {
+            assert!(!is_attachment_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_served_name_cannot_leave_the_attachments_dir() {
+        for name in ["notes.txt", "att-1__a.png", "3f8fc1977462/image.png"] {
+            assert!(super::stays_in_attachments_dir(name), "{name}");
+        }
+        for name in [
+            "",
+            "/",
+            "/etc/passwd",
+            "../x",
+            "a/../x",
+            "a/b/c",
+            "a//b",
+            "a/",
+            ".",
+            "a/.",
+            "a\\b",
+        ] {
+            assert!(!super::stays_in_attachments_dir(name), "{name:?}");
+        }
     }
 
     fn saved_name(media_type: &str, original: &str) -> String {
@@ -1230,15 +1373,15 @@ mod attachment_name_tests {
         assert_eq!(saved_name("", "evil.m d"), "evil");
         assert_eq!(saved_name("", "../../x.%2e"), "x");
         for name in ["notes v2.md", "../../x.%2e", "résumé.pdf", "a.b.c.d"] {
-            let saved = format!("att-00__{}", saved_name("", name));
+            let saved = format!("000000000000/{}", saved_name("", name));
             assert!(is_attachment_name(&saved), "{saved}");
         }
     }
 }
 
-/// Decode pasted/uploaded attachments to the attachments dir. The original file
-/// name (when present) is preserved after a `__` marker so the transcript and the
-/// agent see a meaningful name; the uuid prefix keeps names collision-free.
+/// Decode pasted/uploaded attachments to the attachments dir, each in a folder
+/// of its own so the file keeps its original name (when present) and the agent
+/// sees a short, meaningful path: `<id>/<name>`.
 fn save_images(images: &[ImageAttachment]) -> Result<Vec<SavedAttachment>> {
     if images.is_empty() {
         return Ok(Vec::new());
@@ -1251,10 +1394,17 @@ fn save_images(images: &[ImageAttachment]) -> Result<Vec<SavedAttachment>> {
             .decode(img.data_base64.as_bytes())
             .map_err(|e| anyhow!("bad attachment data: {e}"))?;
         let safe = safe_attachment_name(img.name.as_deref(), &ext);
-        let file_name = format!("att-{}__{safe}", uuid::Uuid::new_v4());
-        let path = dir.join(&file_name);
-        std::fs::write(&path, bytes)
-            .map_err(|e| anyhow!("Could not write {}: {}", path.display(), e))?;
+        let id = uuid::Uuid::new_v4().simple().to_string()[..ATTACHMENT_ID_LEN].to_string();
+        let folder = dir.join(&id);
+        // Not `create_dir_all`: an id already in use is an error, not a shared folder.
+        std::fs::create_dir(&folder)
+            .map_err(|e| anyhow!("Could not create {}: {}", folder.display(), e))?;
+        let path = folder.join(&safe);
+        if let Err(e) = std::fs::write(&path, bytes) {
+            let _ = std::fs::remove_dir(&folder);
+            return Err(anyhow!("Could not write {}: {}", path.display(), e));
+        }
+        let file_name = format!("{id}/{safe}");
         // Original basename, minus control chars so it can't break out of the
         // <attached-files> block it's injected into; falls back to the safe name.
         let display_name = img
@@ -1289,6 +1439,14 @@ pub struct ContextUsage {
     /// say or has auto-compaction off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_at: Option<u64>,
+    /// How long the provider keeps this chat's prompt cache, as the harness
+    /// last reported it; absent when the harness doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_secs: Option<u64>,
+    /// Unix-ms timestamp of the latest model response that warmed or refreshed
+    /// the prompt cache; absent when the harness doesn't track cache lifetime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warmed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1403,7 +1561,6 @@ pub fn import_native_chat(
         context_usage_json: None,
         bootstrap_context: None,
         goal: None,
-        autonomy: None,
         active_leaf_id: None,
         side_parent_session_id: None,
         side_parent_leaf_id: None,
@@ -1483,6 +1640,13 @@ pub fn session_json_with(store: Option<&Store>, s: &StoredChatSession, busy: boo
                 "requestedAt": waiting.requested_at,
             })
         });
+    // Null when unknown.
+    let limit_timer_stopped = store.and_then(|store| {
+        store
+            .chat_limit_timer_stopped(&s.id)
+            .map_err(|error| eprintln!("orx up: limit timer of {}: {error}", s.id))
+            .ok()
+    });
     json!({
         "id": s.id,
         "projectId": s.project_id,
@@ -1514,7 +1678,7 @@ pub fn session_json_with(store: Option<&Store>, s: &StoredChatSession, busy: boo
         "sideParentSessionId": s.side_parent_session_id,
         "delegate": delegate,
         "goal": s.goal,
-        "autonomy": Autonomy::from_stored(s.autonomy.as_deref()).id(),
+        "limitTimerStopped": limit_timer_stopped,
     })
 }
 
@@ -1582,7 +1746,6 @@ fn is_initial_chat_message(transcript_text: Option<&str>, has_messages: bool) ->
 #[cfg(test)]
 fn with_turn_context(
     goal: Option<&str>,
-    autonomy: Option<&str>,
     demo_evidence_context: Option<&str>,
     shell_context: Option<&str>,
     text: String,
@@ -1591,7 +1754,6 @@ fn with_turn_context(
         &Delivered::none(),
         None,
         goal,
-        autonomy,
         demo_evidence_context,
         shell_context,
         text,
@@ -1605,7 +1767,6 @@ fn with_turn_context_once(
     delivered: &Delivered,
     reply_language: Option<&str>,
     goal: Option<&str>,
-    autonomy: Option<&str>,
     demo_evidence_context: Option<&str>,
     shell_context: Option<&str>,
     text: String,
@@ -1616,7 +1777,7 @@ fn with_turn_context_once(
     // repeated only when the native session no longer holds it.
     let goal = goal.map(|goal| {
         format!(
-            "<orx-goal>\nKeep working toward this goal until it is met, across every turn.\n{}\n</orx-goal>",
+            "<orx-goal>\nKeep working toward this goal until it is met, across every turn:\n\n{}\n</orx-goal>",
             delivered.once("goal", goal)
         )
     });
@@ -1627,9 +1788,6 @@ fn with_turn_context_once(
         reply_language.map(|language| super::turn_context::language_block(delivered, language));
     if let Some(language) = language.as_deref() {
         contexts.push(language);
-    }
-    if let Some(autonomy) = autonomy {
-        contexts.push(autonomy);
     }
     if let Some(context) = demo_evidence_context {
         contexts.push(context);
@@ -1692,7 +1850,7 @@ fn fail_running_compaction(parts: &mut [WirePart]) {
 /// A compaction summary is a whole transcript, not a title — it needs room.
 const COMPACT_SUMMARY_TIMEOUT: Duration = Duration::from_secs(180);
 
-const COMPACT_SYSTEM_PROMPT: &str = "You are compacting a coding chat so it can continue in a fresh session. \
+pub(super) const COMPACT_SYSTEM_PROMPT: &str = "You are compacting a coding chat so it can continue in a fresh session. \
 Summarize the transcript below: what the user is trying to do, the decisions taken and why, the files and commands that matter, \
 what is done, and what is still open. Keep specifics — paths, ids, names, numbers. Write the summary only.";
 
@@ -2200,22 +2358,41 @@ const BASH_HINT: &str = " — install Git for Windows to run shell commands.";
 #[cfg(not(windows))]
 const BASH_HINT: &str = "";
 
+/// Refuses `harness` for a chat that already ran another ACP agent.
+pub(crate) fn refuse_acp_switch(store: &Store, session_id: &str, harness: &str) -> Result<()> {
+    if harness.starts_with("acp:")
+        && store
+            .acp_session_state(session_id)?
+            .is_some_and(|state| state.launch.id != harness)
+    {
+        return Err(anyhow!(
+            "This chat already uses another ACP agent. Start a new chat for this agent."
+        ));
+    }
+    Ok(())
+}
+
 impl ChatHost {
     pub async fn set_agent(
         self: &Arc<Self>,
         session_id: &str,
-        mut agent: crate::store::StoredAgentSelection,
-        context_window: Option<u64>,
+        agent: crate::store::StoredAgentSelection,
     ) -> Result<StoredChatSession> {
         let mut guard = TurnGuard::claim_idle(self, session_id, TurnState::Switching)
             .await
             .ok_or_else(|| {
                 anyhow!("Remove queued messages and stop the turn before switching agents.")
             })?;
-        let store = Store::open()?;
-        let session = store
-            .get_chat_session(session_id)?
-            .ok_or_else(|| anyhow!("chat session not found"))?;
+        let (session, queued) = {
+            let store = Store::open()?;
+            let session = store
+                .get_chat_session(session_id)?
+                .ok_or_else(|| anyhow!("chat session not found"))?;
+            let queued = !store
+                .list_queued_chat_messages_for_session(session_id)?
+                .is_empty();
+            (session, queued)
+        };
         if session.harness == agent.harness && session.profile_id == agent.profile {
             if session.model == agent.model {
                 guard.release().await;
@@ -2223,23 +2400,42 @@ impl ChatHost {
             }
             return Err(anyhow!("Change this agent's model in the model picker."));
         }
-        if agent.harness.starts_with("acp:")
-            && store
-                .acp_session_state(session_id)?
-                .is_some_and(|state| state.launch.id != agent.harness)
-        {
-            return Err(anyhow!(
-                "This chat already uses another ACP agent. Start a new chat for this agent."
-            ));
-        }
-        if !store
-            .list_queued_chat_messages_for_session(session_id)?
-            .is_empty()
-        {
+        if queued {
             return Err(anyhow!(
                 "Send or remove queued messages before switching agents."
             ));
         }
+        let session = self.switch_agent(session, agent).await?;
+        guard.release().await;
+        self.emit_session(Some(session.clone())).await;
+        Ok(session)
+    }
+
+    /// Moves `session` to `agent` while the caller holds its turn slot.
+    async fn switch_agent(
+        self: &Arc<Self>,
+        session: StoredChatSession,
+        mut agent: crate::store::StoredAgentSelection,
+    ) -> Result<StoredChatSession> {
+        let session_id = session.id.as_str();
+        let context_window = self
+            .harnesses
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|(_, catalog)| {
+                crate::local::harness::catalog_entry(
+                    catalog,
+                    &agent.harness,
+                    agent.profile.as_deref(),
+                )?["models"]
+                    .as_array()?
+                    .iter()
+                    .find(|model| model["id"].as_str() == agent.model.as_deref())?["contextWindow"]
+                    .as_u64()
+            });
+        let store = Store::open()?;
+        refuse_acp_switch(&store, session_id, &agent.harness)?;
         let target = crate::local::harness::chat_harness(&agent.harness)
             .ok_or_else(|| anyhow!("unknown harness `{}`", agent.harness))?;
         let plan_mode =
@@ -2311,20 +2507,15 @@ impl ChatHost {
             &marker,
             command_plan,
         )?;
-        self.claude.kill_session(session_id).await;
-        self.codex.kill_session(session_id).await;
-        self.opencode.kill_session(session_id).await;
-        self.acp.stop(session_id).await;
+        drop(store);
+        self.end_agents(session_id).await;
         self.emit(
             "chat.message",
             message_json(&stored_to_wire(&marker), session_id),
         );
-        let session = store
+        Store::open()?
             .get_chat_session(session_id)?
-            .ok_or_else(|| anyhow!("chat session not found"))?;
-        guard.release().await;
-        self.emit_session(Some(session.clone())).await;
-        Ok(session)
+            .ok_or_else(|| anyhow!("chat session not found"))
     }
 
     /// Compact a session's context: the harness does it natively where it can,
@@ -2500,68 +2691,163 @@ impl ChatHost {
             store.set_chat_session_native_id(session_id, None)?;
         }
         store.clear_chat_session_context_usage(session_id)?;
-        // Live clients keep the last usage they saw until told otherwise, which
-        // would leave the meter pinned at the pre-compaction fill.
         self.emit(
             "chat.usage",
-            json!({ "sessionId": session_id, "usage": { "usedTokens": 0 } }),
+            json!({ "sessionId": session_id, "usage": serde_json::Value::Null }),
         );
         Ok(())
     }
 
-    /// Compacts the chat before a flag wakes its agent, when its context is past
-    /// [`WAKE_COMPACT_SHARE`] of its window, in the turn slot the wake has already claimed, so no
-    /// queued message runs between the two. A failure shows on the compaction's row and the wake
-    /// goes ahead with the history intact. Unknown usage compacts nothing.
-    async fn compact_before_wake(self: &Arc<Self>, session_id: &str) {
-        let Ok(store) = Store::open() else { return };
-        let Ok(Some(session)) = store.get_chat_session(session_id) else {
-            return;
-        };
+    /// Decides synchronously whether `session_id` should be compacted before orx
+    /// resumes it on its own: once its prompt cache has gone cold on a large
+    /// chat, and before a flag's wake once its context is past
+    /// [`WAKE_COMPACT_SHARE`] of its window. Unknown usage compacts nothing.
+    pub(super) fn plan_resume_compaction(
+        &self,
+        store: &Store,
+        session_id: &str,
+        flag_wake: bool,
+    ) -> Option<ResumeCompaction> {
+        let session = store.get_chat_session(session_id).ok()??;
         if session.archived {
-            return;
+            return None;
         }
         let usage = session
             .context_usage_json
             .as_deref()
-            .and_then(|json| serde_json::from_str::<ContextUsage>(json).ok());
-        let Some((used, window)) = usage
-            .and_then(|usage| Some((usage.used_tokens, usage.context_window.filter(|w| *w > 0)?)))
-        else {
-            return;
-        };
-        if (used as f64) < WAKE_COMPACT_SHARE * window as f64 {
-            return;
+            .and_then(|json| serde_json::from_str::<ContextUsage>(json).ok())?;
+        let crowded = flag_wake
+            && usage
+                .context_window
+                .filter(|window| *window > 0)
+                .is_some_and(|window| {
+                    usage.used_tokens as f64 >= WAKE_COMPACT_SHARE * window as f64
+                });
+        let cold = usage.used_tokens >= COLD_COMPACT_MIN_TOKENS
+            && usage
+                .cache_warmed_at
+                .zip(usage.cache_ttl_secs)
+                .is_some_and(|(at, ttl)| at + ttl as i64 * 1000 <= now_ms());
+        if !crowded && !cold {
+            return None;
         }
         let supported = crate::local::harness::session_harness(&session.harness, session_id)
             .is_some_and(|harness| harness.supports_compaction());
         let snapshot = crate::local::harness::compaction_snapshot(session_id).unwrap_or_default();
         if !supported || snapshot.trim().is_empty() {
-            return;
+            return None;
         }
-        let Ok(marker) = self.publish_compaction_marker(&store, session_id, None, "running", None)
-        else {
-            return;
+        Some(ResumeCompaction {
+            session_id: session_id.to_string(),
+            session,
+            snapshot,
+        })
+    }
+
+    /// Compacts `plan` in a background task that owns `guard`'s turn slot, then
+    /// hands that same slot straight to `resume` so no queued message runs
+    /// between the two — without blocking the watcher loop, turn-lease
+    /// heartbeats, or `data_dir_gate`. A compaction failure shows on its row
+    /// and `resume` still goes ahead with history intact. Returns `Err(guard)`
+    /// if the progress row could not be recorded so the caller can resume now.
+    pub(super) async fn spawn_resume_compaction<F, Fut>(
+        self: &Arc<Self>,
+        plan: ResumeCompaction,
+        guard: TurnGuard,
+        resume: F,
+    ) -> std::result::Result<(), TurnGuard>
+    where
+        F: FnOnce(Arc<Self>, TurnGuard) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (marker, delegator) = {
+            let Ok(store) = Store::open() else {
+                return Err(guard);
+            };
+            let Ok(marker) =
+                self.publish_compaction_marker(&store, &plan.session_id, None, "running", None)
+            else {
+                return Err(guard);
+            };
+            (marker, Self::delegator(&store, &plan.session_id))
         };
-        let settled = match self
-            .compaction_outcome(session_id, &session, &snapshot)
-            .await
-        {
-            Ok(reseed) => self.apply_compaction(&store, session_id, reseed).err(),
-            Err(error) => Some(error),
-        };
-        if let Some(error) = &settled {
-            eprintln!("orx up: compacting chat {session_id} before a flag's wake: {error:#}");
+        let mut turns = self.turns.lock().await;
+        if !matches!(
+            turns.get(&plan.session_id),
+            Some(TurnState::Reserved { .. })
+        ) {
+            drop(turns);
+            if let Ok(store) = Store::open() {
+                let _ = self.publish_compaction_marker(
+                    &store,
+                    &plan.session_id,
+                    Some(&marker),
+                    "error",
+                    Some("Compaction stopped".into()),
+                );
+            }
+            guard.defuse();
+            return Ok(());
         }
-        let (status, detail) = match settled {
-            Some(error) => ("error", Some(error.to_string())),
-            None => ("completed", None),
-        };
-        if let Err(error) =
-            self.publish_compaction_marker(&store, session_id, Some(&marker), status, detail)
-        {
-            eprintln!("orx up: recording chat {session_id}'s compaction: {error:#}");
-        }
+        let host = self.clone();
+        let session_id = plan.session_id.clone();
+        let owned_marker = marker.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = host
+                .compaction_outcome(&session_id, &plan.session, &plan.snapshot)
+                .await;
+            if !host.owns_compaction(&session_id, &owned_marker.id).await {
+                return;
+            }
+            if let Ok(store) = Store::open() {
+                let settled = match outcome {
+                    Ok(reseed) => host.apply_compaction(&store, &session_id, reseed).err(),
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = &settled {
+                    eprintln!("orx up: compacting chat {session_id} before resuming it: {error:#}");
+                }
+                let (status, detail) = match settled {
+                    Some(error) => ("error", Some(error.to_string())),
+                    None => ("completed", None),
+                };
+                if host.owns_compaction(&session_id, &owned_marker.id).await {
+                    if let Err(error) = host.publish_compaction_marker(
+                        &store,
+                        &session_id,
+                        Some(&owned_marker),
+                        status,
+                        detail,
+                    ) {
+                        eprintln!("orx up: recording chat {session_id}'s compaction: {error:#}");
+                    }
+                }
+            }
+            let guard = {
+                let mut turns = host.turns.lock().await;
+                if !matches!(
+                    turns.get(&session_id),
+                    Some(TurnState::Active(active)) if active.message_id == owned_marker.id
+                ) {
+                    return;
+                }
+                turns.insert(session_id.clone(), TurnState::Reserved { turn_id: None });
+                TurnGuard::adopt(&host, &session_id)
+            };
+            resume(host, guard).await;
+        });
+        turns.insert(
+            plan.session_id.clone(),
+            TurnState::Active(ActiveTurn {
+                handle,
+                message_id: marker.id.clone(),
+                turn_id: format!("compact_{}", marker.id),
+            }),
+        );
+        self.emit_busy(&plan.session_id, true, delegator);
+        drop(turns);
+        guard.defuse();
+        Ok(())
     }
 
     async fn owns_compaction(&self, session_id: &str, message_id: &str) -> bool {
@@ -2893,7 +3179,7 @@ mod shell_command_tests {
         assert!(context.contains("status=\"exit 1\">\ncat missing\n</command>"));
         assert!(context.contains("<stderr>\nboom\n</stderr>"));
         assert!(context.find("ls\n</command>").unwrap() < context.find("cat missing").unwrap());
-        let turn = with_turn_context(None, None, None, Some(&context), "why?".into());
+        let turn = with_turn_context(None, None, Some(&context), "why?".into());
         assert!(turn.starts_with("<user-shell-commands>"));
         assert!(turn.ends_with("<current-user-message>\nwhy?\n</current-user-message>"));
         assert!(shell_context(&[]).is_none());
@@ -2907,7 +3193,6 @@ mod initial_message_tests {
         contextualize_messages, is_initial_chat_message, with_selected_chat_context,
         with_turn_context, AnnotatedText, TextAnnotation,
     };
-    use crate::local::autonomy::Autonomy;
     use serde_json::{json, Value};
 
     #[test]
@@ -2919,42 +3204,26 @@ mod initial_message_tests {
 
     #[test]
     fn the_goal_rides_every_turn() {
-        let seeded = with_turn_context(Some("ship the sweep"), None, None, None, "continue".into());
+        let seeded = with_turn_context(Some("ship the sweep"), None, None, "continue".into());
         assert!(seeded.contains("ship the sweep"));
         assert!(seeded.contains("<current-user-message>\ncontinue"));
         assert_eq!(
-            with_turn_context(None, None, None, None, "continue".into()),
+            with_turn_context(None, None, None, "continue".into()),
             "continue"
         );
     }
 
     #[test]
-    fn autonomy_rides_every_turn_after_the_goal() {
-        let turn = with_turn_context(
-            Some("ship the sweep"),
-            Autonomy::Copilot.turn_context().as_deref(),
-            None,
-            None,
-            "continue".into(),
-        );
-        let goal = turn.find("<orx-goal>").unwrap();
-        let autonomy = turn.find("<orx-autonomy level=\"copilot\">").unwrap();
-        assert!(goal < autonomy);
-        assert!(turn.ends_with("<current-user-message>\ncontinue\n</current-user-message>"));
-    }
-
-    #[test]
     fn demo_evidence_context_is_injected_without_rewrapping_the_user_message() {
-        let first = with_turn_context(None, None, Some("demo evidence"), None, "first".into());
-        let follow_up =
-            with_turn_context(None, None, Some("demo evidence"), None, "follow up".into());
+        let first = with_turn_context(None, Some("demo evidence"), None, "first".into());
+        let follow_up = with_turn_context(None, Some("demo evidence"), None, "follow up".into());
         assert!(first.contains("demo evidence"));
         assert!(first.contains("<current-user-message>\nfirst"));
         assert!(follow_up.contains("demo evidence"));
         assert!(follow_up.contains("<current-user-message>\nfollow up"));
         assert_eq!(first.matches("<current-user-message>").count(), 1);
         assert_eq!(
-            with_turn_context(None, None, None, None, "ordinary".into()),
+            with_turn_context(None, None, None, "ordinary".into()),
             "ordinary"
         );
     }
@@ -3063,6 +3332,8 @@ struct PendingPermission {
     session_id: String,
     // A save takes the sender before writing and keeps its place until it records the result.
     tx: Option<tokio::sync::oneshot::Sender<PermissionDecision>>,
+    /// Which request holds the card, so a re-posted one takes it over.
+    held: u64,
 }
 
 /// The card-less tier of plan-mode permission policy: `Some(decision)` where
@@ -3111,18 +3382,28 @@ struct PendingGuard {
     host: Arc<ChatHost>,
     session_id: String,
     prompt_id: String,
+    held: u64,
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        let saving = self
-            .host
-            .pending_permissions
-            .lock()
-            .unwrap()
-            .remove(&self.prompt_id)
-            .is_some_and(|pending| pending.tx.is_none());
-        if saving {
+        {
+            let mut pending = self.host.pending_permissions.lock().unwrap();
+            if pending
+                .get(&self.prompt_id)
+                .is_some_and(|entry| entry.held != self.held)
+            {
+                return;
+            }
+            let saving = pending
+                .remove(&self.prompt_id)
+                .is_some_and(|entry| entry.tx.is_none());
+            if saving {
+                return;
+            }
+        }
+        // The next server shows this card again when the agent posts its request again.
+        if crate::keep::handing_off() {
             return;
         }
         if let Ok(Some(msg)) = mark_prompt_resolved(
@@ -3138,6 +3419,15 @@ impl Drop for PendingGuard {
 }
 
 const TURN_ENDED: &str = "the turn this approval belonged to has already ended";
+
+/// How long a bridge request waits for the turn it belongs to while a starting server resumes it.
+const RESUMING_TURN_WAIT: Duration = Duration::from_secs(30);
+
+/// A card for a held tool call, or why the call gets none.
+enum Posted {
+    Held(HeldPermission),
+    Refused(PermissionDecision),
+}
 
 /// A bridge card on screen, waiting for the user.
 struct HeldPermission {
@@ -3181,6 +3471,9 @@ impl HeldPermission {
 // --- host --------------------------------------------------------------------
 
 /// Owns turn tasks and the chat event stream. One per `orx up` process.
+pub type SessionTeardown =
+    Box<dyn Fn(&str) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 pub struct ChatHost {
     pub(crate) harnesses: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
     /// Lazy opencode serve manager (only the opencode adapter spawns it).
@@ -3267,13 +3560,20 @@ pub struct ChatHost {
     /// Holds a project against every other change to it, and against a
     /// data-directory move, until dropped; refuses while either is under way.
     project_change: std::sync::OnceLock<project_move::ProjectChangeGuard>,
+    /// What `orx up` ends with a chat that is being deleted, besides its agent: its terminals.
+    session_teardown: std::sync::OnceLock<SessionTeardown>,
     queue_dispatch_cancelled: std::sync::Mutex<HashSet<String>>,
     /// Sink for mid-turn steering text, present only while a capable harness is running.
     steering: std::sync::Mutex<HashMap<String, SteerSink>>,
     /// Steers handed toward the agent that it has not read yet, oldest first;
     /// each also has a queued row, held out of `queued` until released.
     pending_steers: std::sync::Mutex<HashMap<String, Vec<SteerMessage>>>,
+    /// When each chat last got a steer, read or not: an agent can read one before `wait` looks.
+    last_steered_at: std::sync::Mutex<HashMap<String, i64>>,
     queue_dispatch_in_flight: std::sync::Mutex<HashMap<String, String>>,
+    /// Running turns a previous server left whose kept agent was taken back to resume them,
+    /// by session; each resumes once its predecessor's lease is gone.
+    resumable: std::sync::Mutex<HashMap<String, adoption::Resumable>>,
     /// Chats a stop left idle. Run notices and chat news wait until the chat's next turn
     /// starts, so they don't restart work the user just stopped.
     pub(crate) stopped: std::sync::Mutex<HashSet<String>>,
@@ -3419,6 +3719,9 @@ struct QueuedMessage {
     dispatch_error: Option<String>,
     #[serde(default)]
     next_retry_at: Option<i64>,
+    /// The agent a takeover switches the chat to before this message runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<crate::store::StoredAgentSelection>,
 }
 
 pub(crate) fn legacy_opening_message(
@@ -3458,6 +3761,7 @@ pub(crate) fn legacy_opening_message(
         dispatch_attempts: 0,
         dispatch_error: None,
         next_retry_at: None,
+        agent: None,
     };
     Ok(crate::store::StoredQueuedChatMessage {
         id: id.clone(),
@@ -3475,11 +3779,30 @@ pub struct SteerReceiver {
     rx: mpsc::UnboundedReceiver<SteerMessage>,
     host: Arc<ChatHost>,
     session_id: String,
+    _route: Option<SteerRoute>,
 }
 
 impl SteerReceiver {
     pub async fn recv(&mut self) -> Option<SteerMessage> {
         self.rx.recv().await
+    }
+}
+
+#[cfg(test)]
+impl SteerReceiver {
+    /// A turn's steering channel without the route a running turn registers.
+    pub(crate) fn for_test(
+        host: Arc<ChatHost>,
+        session_id: &str,
+    ) -> (mpsc::UnboundedSender<SteerMessage>, Self) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let receiver = Self {
+            rx,
+            host,
+            session_id: session_id.into(),
+            _route: None,
+        };
+        (tx, receiver)
     }
 }
 
@@ -3504,7 +3827,7 @@ struct SteerSink {
 
 /// The composer selections a turn started with, in the wire vocabulary a send
 /// carries.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TurnSettings {
     model: Option<String>,
     service_tier: Option<String>,
@@ -3544,19 +3867,77 @@ impl TurnSettings {
                 overrides.permission_mode.as_deref(),
                 self.permission_mode.as_deref(),
             )
+            // A turn with no level runs on the agent's default, which a send names.
             && matches(
                 overrides.reasoning_level.as_deref(),
-                self.reasoning_level.as_deref(),
+                Some(
+                    self.reasoning_level
+                        .as_deref()
+                        .unwrap_or(crate::local::harness::REASONING_DEFAULT_ID),
+                ),
             )
             && overrides
                 .plan_mode
                 .is_none_or(|mode| mode == self.plan_mode)
     }
+
+    /// Whether a queued message would run under the same settings as this live
+    /// turn. Queuing strips `plan_mode` and `permission_mode` onto the session
+    /// row, so compare the effective settings (queued overrides over session).
+    fn accept_queued(&self, session: &StoredChatSession, overrides: &TurnOverrides) -> bool {
+        let effective = TurnOverrides {
+            model: if overrides.clear_model {
+                None
+            } else {
+                overrides
+                    .model
+                    .clone()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| session.model.clone().filter(|value| !value.is_empty()))
+            },
+            clear_model: overrides.clear_model,
+            service_tier: overrides
+                .service_tier
+                .clone()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    session
+                        .service_tier
+                        .clone()
+                        .filter(|value| !value.is_empty())
+                }),
+            permission_mode: overrides
+                .permission_mode
+                .clone()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    session
+                        .permission_mode
+                        .clone()
+                        .filter(|value| !value.is_empty())
+                }),
+            permission_revision: overrides.permission_revision,
+            plan_mode: Some(overrides.plan_mode.unwrap_or(session.plan_mode)),
+            plan_revision: overrides.plan_revision,
+            reasoning_level: overrides
+                .reasoning_level
+                .clone()
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    session
+                        .reasoning_level
+                        .clone()
+                        .filter(|value| !value.is_empty())
+                }),
+        };
+        self.accept(&effective)
+    }
 }
 
 /// A message handed to a turn already in flight: what the transcript shows,
 /// and the expanded text the harness receives.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SteerMessage {
     /// Also the id of its queued row.
     pub id: String,
@@ -3678,7 +4059,8 @@ pub struct SendMessageResult {
     pub existing: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
     NotSent,
     Rejected,
@@ -3770,7 +4152,12 @@ fn slash_skill_name(token: &str) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
-async fn prepare_project_slash_worktree(project: &LocalProject, text: &str, session_id: &str) {
+async fn prepare_project_slash_worktree(
+    project: &LocalProject,
+    text: &str,
+    session_id: &str,
+    worktree: &std::path::Path,
+) {
     let has_project_skill = text
         .split_whitespace()
         .filter_map(slash_skill_name)
@@ -3780,15 +4167,13 @@ async fn prepare_project_slash_worktree(project: &LocalProject, text: &str, sess
                 Some((_, crate::local::user_skills::SkillSelection::Project))
             )
         });
-    if !has_project_skill
-        || crate::local::git::existing_session_worktree_path(project, session_id).exists()
-    {
+    if !has_project_skill || worktree.exists() {
         return;
     }
     let project = project.clone();
     let session_id = session_id.to_string();
     let _ = tokio::task::spawn_blocking(move || {
-        crate::local::git::ensure_session_worktree(&project, &session_id)
+        crate::local::git::ensure_session_worktree(&Store::open()?, &project, &session_id)
     })
     .await;
 }
@@ -3797,7 +4182,7 @@ fn selected_slash_skills(
     project: &LocalProject,
     text: &str,
     harness: Option<&str>,
-    session_id: Option<&str>,
+    worktree: Option<&std::path::Path>,
 ) -> (Vec<SelectedSlashSkill>, bool) {
     let has_request = text
         .split_whitespace()
@@ -3830,9 +4215,7 @@ fn selected_slash_skills(
         } else if let Some(instructions) = crate::local::user_skills::instructions(
             &name,
             harness,
-            session_id
-                .map(|id| crate::local::git::existing_session_worktree_path(project, id))
-                .as_deref(),
+            worktree,
             Some(std::path::Path::new(&project.repo_path)),
         ) {
             seen.insert(name);
@@ -3860,9 +4243,9 @@ fn expand_slash_skills(
     project: &LocalProject,
     text: &str,
     harness: Option<&str>,
-    session_id: Option<&str>,
+    worktree: Option<&std::path::Path>,
 ) -> String {
-    let (selected, has_request) = selected_slash_skills(project, text, harness, session_id);
+    let (selected, has_request) = selected_slash_skills(project, text, harness, worktree);
     if selected.is_empty() {
         return text.to_string();
     }
@@ -3971,6 +4354,40 @@ fn queued_label(m: &QueuedMessage) -> String {
     format!("{n} attachment{}", if n == 1 { "" } else { "s" })
 }
 
+fn queued_steer_ineligible_reason(
+    m: &QueuedMessage,
+    session: Option<&StoredChatSession>,
+    settings: Option<&TurnSettings>,
+) -> Option<&'static str> {
+    if m.dispatch_error.is_some() {
+        return Some("This queued message must be retried or removed.");
+    }
+    if !m.images.is_empty() || !m.annotations.is_empty() {
+        return Some("Messages with attachments wait for the next turn.");
+    }
+    if m.agent.is_some() {
+        return Some("Messages that switch agents wait for the next turn.");
+    }
+    if m.text.trim().is_empty() || m.orx.len() > 1 || m.transcript_text.as_deref() == Some("") {
+        return Some("This queued message cannot steer the current turn.");
+    }
+    let Some(settings) = settings else {
+        return Some("No running turn can be steered right now.");
+    };
+    let Some(session) = session else {
+        return Some("Could not verify this chat's current settings.");
+    };
+    if !settings.accept_queued(session, &m.overrides) {
+        return Some("This queued message changes turn settings and waits for the next turn.");
+    }
+    None
+}
+
+pub enum SteerQueuedOutcome {
+    Steered,
+    Conflict(&'static str),
+}
+
 fn reset_exhausted_queued_message(message: &QueuedMessage) -> Option<QueuedMessage> {
     if !queued_delivery_exhausted(message) {
         return None;
@@ -4008,6 +4425,13 @@ mod persisted_queue_delay_tests {
             Duration::from_millis(500)
         );
     }
+}
+
+/// A planned compaction to run in the background before an automatic resume.
+pub(super) struct ResumeCompaction {
+    session_id: String,
+    session: StoredChatSession,
+    snapshot: String,
 }
 
 /// Reserves a session's turn slot for the duration of `send_message`'s setup.
@@ -4179,12 +4603,28 @@ struct SteerRoute {
 
 impl Drop for SteerRoute {
     fn drop(&mut self) {
-        let mut steering = self.host.steering.lock().unwrap();
-        if steering
-            .get(&self.session_id)
-            .is_some_and(|sink| sink.tx.same_channel(&self.tx))
+        let removed = {
+            let mut steering = self.host.steering.lock().unwrap();
+            if steering
+                .get(&self.session_id)
+                .is_some_and(|sink| sink.tx.same_channel(&self.tx))
+            {
+                steering.remove(&self.session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed
+            && self
+                .host
+                .queued
+                .lock()
+                .unwrap()
+                .get(&self.session_id)
+                .is_some_and(|q| !q.is_empty())
         {
-            steering.remove(&self.session_id);
+            self.host.emit_queued(&self.session_id);
         }
     }
 }
@@ -4241,10 +4681,13 @@ impl ChatHost {
             // Until the first pass reads the store, a move from before a restart may wait.
             project_moves_waiting: std::sync::atomic::AtomicBool::new(true),
             project_change: std::sync::OnceLock::new(),
+            session_teardown: std::sync::OnceLock::new(),
             queue_dispatch_cancelled: std::sync::Mutex::new(HashSet::new()),
             steering: std::sync::Mutex::new(HashMap::new()),
             pending_steers: std::sync::Mutex::new(HashMap::new()),
+            last_steered_at: std::sync::Mutex::new(HashMap::new()),
             queue_dispatch_in_flight: std::sync::Mutex::new(HashMap::new()),
+            resumable: std::sync::Mutex::new(HashMap::new()),
             stopped: std::sync::Mutex::new(HashSet::new()),
         }
     }
@@ -4261,6 +4704,14 @@ impl ChatHost {
     /// Record how `orx up` holds a project while a chat becomes a project of its own.
     pub fn set_project_change_guard(&self, guard: project_move::ProjectChangeGuard) {
         let _ = self.project_change.set(guard);
+    }
+
+    pub fn set_session_teardown(&self, teardown: SessionTeardown) {
+        let _ = self.session_teardown.set(teardown);
+    }
+
+    pub fn is_deleting(&self, session_id: &str) -> bool {
+        self.deleting_sessions.lock().unwrap().contains(session_id)
     }
 
     /// The bound `orx up` port, if this host runs under a server (None in
@@ -4291,6 +4742,24 @@ impl ChatHost {
         token
     }
 
+    /// Reinstates the token of a child a previous server spawned, which its bridge still
+    /// presents.
+    pub fn restore_gate_token(&self, session_id: &str, token: &str, plan_mode: bool, bypass: bool) {
+        self.gate_tokens.lock().unwrap().insert(
+            session_id.to_string(),
+            GateToken {
+                value: token.to_string(),
+                plan_mode,
+                bypass,
+            },
+        );
+    }
+
+    /// Whether this session's running turn surfaced a bridge card, leaving the flag set.
+    pub fn bridge_prompted(&self, session_id: &str) -> bool {
+        self.bridge_prompted.lock().unwrap().contains(session_id)
+    }
+
     /// Whether this session's running turn surfaced a bridge card — and clear
     /// the flag. Consulted by the synthesized-plan-card fallback at turn end.
     pub fn take_bridge_prompted(&self, session_id: &str) -> bool {
@@ -4301,13 +4770,15 @@ impl ChatHost {
     /// blocked tool call from a bridged Claude turn. Plan auto-decides where
     /// the answer is unambiguous; otherwise this surfaces a card and **blocks until
     /// the user answers** (or the timeout denies) — the held HTTP response is
-    /// what pauses the claude turn mid-flight.
+    /// what pauses the claude turn mid-flight. A call posted again with its
+    /// `tool_use_id`, after a restart cut the first, takes over the card it showed.
     pub async fn request_permission(
         self: &Arc<Self>,
         session_id: &str,
         token: &str,
         tool_name: &str,
         tool_input: Value,
+        tool_use_id: Option<&str>,
     ) -> Result<PermissionDecision> {
         // The endpoint grants tool permissions, so unlike the rest of the
         // localhost API it authenticates: the bridge must echo the token its
@@ -4317,10 +4788,8 @@ impl ChatHost {
             _ => return Err(anyhow!("unknown or stale gate token")),
         };
         // A bridge child that outlived its turn has nothing left to approve.
-        if !self.is_busy(session_id).await {
-            return Ok(PermissionDecision::deny(
-                "the turn this approval belonged to has already ended",
-            ));
+        if !self.is_busy(session_id).await && !self.turn_resuming(session_id).await? {
+            return Ok(PermissionDecision::deny(TURN_ENDED));
         }
 
         // Tier 1 — Plan has a small automatic read/deny policy. Manual and
@@ -4349,14 +4818,15 @@ impl ChatHost {
                 // Every card is up before any is answered, so the user can
                 // move between the questions of one batch.
                 let mut cards = Vec::with_capacity(questions.len());
-                for question in questions {
+                for (index, question) in questions.iter().enumerate() {
                     let input = json!({ "questions": [question] });
+                    let prompt_id = tool_use_id.map(|id| format!("perm_{id}_{index}"));
                     match self
-                        .post_permission(session_id, token, tool_name, input)
+                        .post_permission(session_id, token, tool_name, input, prompt_id)
                         .await?
                     {
-                        Some(card) => cards.push(card),
-                        None => return Ok(PermissionDecision::deny(TURN_ENDED)),
+                        Posted::Held(card) => cards.push(card),
+                        Posted::Refused(decision) => return Ok(decision),
                     }
                 }
                 let mut answers = serde_json::Map::new();
@@ -4386,25 +4856,50 @@ impl ChatHost {
                 });
             }
         }
+        let prompt_id = tool_use_id.map(|id| format!("perm_{id}"));
         Ok(
             match self
-                .post_permission(session_id, token, tool_name, tool_input)
+                .post_permission(session_id, token, tool_name, tool_input, prompt_id)
                 .await?
             {
-                Some(card) => card.decision().await,
-                None => PermissionDecision::deny(TURN_ENDED),
+                Posted::Held(card) => card.decision().await,
+                Posted::Refused(decision) => decision,
             },
         )
     }
 
-    /// Shows the card for a held tool call; `None` when its turn has ended.
+    /// Whether the session's turn is one a starting server is about to resume, waiting
+    /// [`RESUMING_TURN_WAIT`] for it to start.
+    async fn turn_resuming(&self, session_id: &str) -> Result<bool> {
+        let deadline = tokio::time::Instant::now() + RESUMING_TURN_WAIT;
+        loop {
+            if self.is_busy(session_id).await {
+                return Ok(true);
+            }
+            let store = Store::open()?;
+            let resumable = match store.latest_chat_turn(session_id)? {
+                Some(turn) if turn.state == "running" => {
+                    store.chat_turn_checkpoint(&turn.id)?.is_some()
+                }
+                _ => false,
+            };
+            if !resumable || tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Shows the card for a held tool call under `prompt_id`, or takes over the one already
+    /// shown there; a fresh id without one.
     async fn post_permission(
         self: &Arc<Self>,
         session_id: &str,
         token: &str,
         tool_name: &str,
         tool_input: Value,
-    ) -> Result<Option<HeldPermission>> {
+        prompt_id: Option<String>,
+    ) -> Result<Posted> {
         // Revalidate after queued approvals.
         let gate_is_current = self
             .gate_tokens
@@ -4413,10 +4908,13 @@ impl ChatHost {
             .get(session_id)
             .is_some_and(|gate| gate.value == token);
         if !gate_is_current || !self.is_busy(session_id).await {
-            return Ok(None);
+            return Ok(Posted::Refused(PermissionDecision::deny(TURN_ENDED)));
         }
 
-        let prompt_id = format!("perm_{}", uuid::Uuid::new_v4());
+        let prompt_id = prompt_id.unwrap_or_else(|| format!("perm_{}", uuid::Uuid::new_v4()));
+        if let Some(shown) = Store::open()?.get_chat_message(&format!("msg_{prompt_id}"))? {
+            return self.take_over_card(session_id, &prompt_id, shown);
+        }
         let prompt = if tool_name == "ExitPlanMode" {
             WirePrompt {
                 kind: "plan".into(),
@@ -4465,7 +4963,7 @@ impl ChatHost {
                 .unwrap()
                 .insert(session_id.to_string());
         }
-        Ok(Some(held))
+        Ok(Posted::Held(held))
     }
 
     /// Shows a card the caller holds a request open on until the user answers it.
@@ -4475,13 +4973,25 @@ impl ChatHost {
         prompt_id: String,
         prompt: WirePrompt,
     ) -> Result<HeldPermission> {
+        // Held before the card shows, so an answer can't arrive with no one waiting for it.
+        let held = self.hold_card(session_id, prompt_id.clone());
+        self.post_card(session_id, &prompt_id, prompt).await?;
+        Ok(held)
+    }
+
+    async fn post_card(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt_id: &str,
+        prompt: WirePrompt,
+    ) -> Result<()> {
         // The card rides its own assistant message: the running turn owns its
         // in-flight message's parts (a foreign part appended there would be
         // clobbered by the turn's next flush).
         let mut msg = WireMessage {
             id: format!("msg_{prompt_id}"),
             role: "assistant".into(),
-            parts: vec![WirePart::prompt(prompt_id.clone(), prompt)],
+            parts: vec![WirePart::prompt(prompt_id.to_string(), prompt)],
             created_at: now_ms(),
             completed_at: None,
             parent_id: None,
@@ -4499,26 +5009,66 @@ impl ChatHost {
             result_native_message_id: None,
             native_harness: None,
         })?;
+        self.emit("chat.message", message_json(&msg, session_id));
+        self.emit_session(Store::open()?.get_chat_session(session_id)?)
+            .await;
+        Ok(())
+    }
+
+    /// A request posted again finds the card it showed before: still open, it waits on it
+    /// once more; answered, the answer went to the request a restart cut off.
+    fn take_over_card(
+        self: &Arc<Self>,
+        session_id: &str,
+        prompt_id: &str,
+        shown: StoredChatMessage,
+    ) -> Result<Posted> {
+        if shown.session_id != session_id {
+            return Err(anyhow!("approval {prompt_id} belongs to another chat"));
+        }
+        let parts: Vec<WirePart> = serde_json::from_str(&shown.parts_json)?;
+        let Some(prompt) = parts.iter().find_map(|part| part.prompt.as_ref()) else {
+            return Err(anyhow!("message msg_{prompt_id} holds no approval"));
+        };
+        if prompt.resolved {
+            return Ok(Posted::Refused(PermissionDecision::deny(
+                "The user answered this request while orx restarted, and the answer was lost. \
+                 Ask for it again.",
+            )));
+        }
+        if prompt.kind != "question" {
+            self.bridge_prompted
+                .lock()
+                .unwrap()
+                .insert(session_id.to_string());
+        }
+        Ok(Posted::Held(
+            self.hold_card(session_id, prompt_id.to_string()),
+        ))
+    }
+
+    /// Waits on the shown card `prompt_id` for the user's answer.
+    fn hold_card(self: &Arc<Self>, session_id: &str, prompt_id: String) -> HeldPermission {
+        static NEXT_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let held = NEXT_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending_permissions.lock().unwrap().insert(
             prompt_id.clone(),
             PendingPermission {
                 session_id: session_id.to_string(),
                 tx: Some(tx),
+                held,
             },
         );
-        let held = HeldPermission {
+        HeldPermission {
             rx,
             _guard: PendingGuard {
                 host: self.clone(),
                 session_id: session_id.to_string(),
                 prompt_id,
+                held,
             },
-        };
-        self.emit("chat.message", message_json(&msg, session_id));
-        self.emit_session(Store::open()?.get_chat_session(session_id)?)
-            .await;
-        Ok(held)
+        }
     }
 
     fn take_pending_permission(
@@ -4769,17 +5319,26 @@ impl ChatHost {
         futures::future::join_all(stops).await;
     }
 
-    /// Resume each turn the last quit stopped, then run the queues waiting behind them.
+    /// Resume each turn the last server left to resume on its own, then run the queues waiting
+    /// behind them.
     pub async fn resume_quit_turns(self: &Arc<Self>) {
         self.resuming_quit_turns
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let turns = match Store::open().and_then(|store| store.chat_turns_to_resume()) {
             Ok(turns) => turns,
             Err(error) => {
-                eprintln!("orx up: could not read the turns the last quit stopped: {error:#}");
+                eprintln!("orx up: could not read the turns the last server stopped: {error:#}");
                 Vec::new()
             }
         };
+        self.resume_turns_on_their_own(turns).await;
+        self.resuming_quit_turns
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.resume_persisted_queues();
+        self.arm_usage_limits();
+    }
+
+    async fn resume_turns_on_their_own(self: &Arc<Self>, turns: Vec<StoredChatTurn>) {
         for turn in turns {
             let Some(action) = turn.recovery_action.as_deref() else {
                 continue;
@@ -4799,13 +5358,23 @@ impl ChatHost {
                 );
             }
         }
-        self.resuming_quit_turns
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.resume_persisted_queues();
     }
 
     pub async fn is_busy(&self, session_id: &str) -> bool {
         self.turns.lock().await.contains_key(session_id)
+    }
+
+    /// Holds `session_id` busy with a turn that never ends.
+    #[cfg(test)]
+    pub(crate) async fn hold_turn(&self, session_id: &str) {
+        self.turns.lock().await.insert(
+            session_id.into(),
+            TurnState::Active(ActiveTurn {
+                handle: tokio::spawn(std::future::pending()),
+                message_id: format!("{session_id}_answer"),
+                turn_id: format!("{session_id}_turn"),
+            }),
+        );
     }
 
     /// Run `f` only if none of `session_ids` has a turn, holding the turn map so none can start
@@ -4826,16 +5395,89 @@ impl ChatHost {
         f()
     }
 
-    /// Stop admitting turns if none is running, queued, or awaiting an answer. Every
-    /// admission claims under the turn map's lock, so none can slip in after this check.
-    pub async fn stop_admitting_if_idle(&self) -> bool {
+    /// Stop admitting turns for a restart into an update unless it would stop work
+    /// ([`Self::stopped_by_restart`]). Every admission claims under the turn map's lock, so
+    /// none can slip in after this check.
+    pub async fn stop_admitting_unless_restart_stops(&self) -> bool {
         let turns = self.turns.lock().await;
-        let idle =
-            turns.is_empty() && self.queued_count() == 0 && self.pending_permission_count() == 0;
+        let idle = self.restart_stops(&turns).is_empty();
         if idle {
             self.stop_admitting();
         }
         idle
+    }
+
+    /// The chats whose work a restart into an update would cut short.
+    pub async fn stopped_by_restart(&self) -> HashSet<String> {
+        let turns = self.turns.lock().await;
+        self.restart_stops(&turns)
+    }
+
+    /// Chats with a turn, a queued message or an approval, save those whose work the next
+    /// server resumes on their kept agent.
+    fn restart_stops(&self, turns: &HashMap<String, TurnState>) -> HashSet<String> {
+        let mut sessions: HashSet<String> = turns.keys().cloned().collect();
+        sessions.extend(
+            self.queued
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, queue)| !queue.is_empty())
+                .map(|(session_id, _)| session_id.clone()),
+        );
+        sessions.extend(
+            self.pending_permissions
+                .lock()
+                .unwrap()
+                .values()
+                .map(|pending| pending.session_id.clone()),
+        );
+        let survivors = adoption::Survivors::now();
+        sessions.retain(|session_id| !survivors.resume(session_id, turns.get(session_id)));
+        sessions
+    }
+
+    /// Leaves the turns that resume to the next server, which goes on from each one's last
+    /// checkpoint, so nothing more is recorded about them; the rest stop as for a quit, agents
+    /// included. No other kept child stops from here on.
+    pub async fn hand_off(self: &Arc<Self>) {
+        self.stop_admitting();
+        let stopped = self.stopped_by_restart().await;
+
+        let stops = stopped.iter().map(|session_id| async move {
+            if let Err(error) = self.stop_turn(session_id, StopMode::Shutdown).await {
+                eprintln!("orx up: failed to stop turn {session_id} for a restart: {error}");
+            }
+            self.end_agents(session_id).await;
+        });
+        futures::future::join_all(stops).await;
+        // The next server would adopt an agent still doing the work its turn gave up.
+        adoption::stop_kept(
+            |owner| match owner {
+                Some(
+                    crate::keep::Owner::Agent { session_id, .. }
+                    | crate::keep::Owner::AgentCommand { session_id, .. },
+                ) => stopped.contains(session_id),
+                _ => false,
+            },
+            "a restart stopped its turn",
+        )
+        .await;
+
+        crate::keep::hand_off();
+        for state in self.turns.lock().await.drain().map(|(_, state)| state) {
+            if let TurnState::Active(active) = state {
+                active.handle.abort();
+            }
+        }
+    }
+
+    /// Ends the chat's agent, whichever harness runs it.
+    async fn end_agents(&self, session_id: &str) {
+        self.claude.kill_session(session_id).await;
+        self.codex.kill_session(session_id).await;
+        self.opencode.kill_session(session_id).await;
+        self.acp.stop(session_id).await;
     }
 
     /// Stop admitting turns, including the next queued message of a turn that ends from here on.
@@ -4876,7 +5518,7 @@ impl ChatHost {
             .unwrap()
             .get(session_id)
             .is_some_and(|queue| !queue.is_empty());
-        !cancelled && !suppressed && queued
+        !cancelled && !suppressed && queued && !self.holds_queue(session_id)
     }
 
     fn claim_durable_turn(&self, session_id: &str) -> bool {
@@ -4935,6 +5577,25 @@ impl ChatHost {
     /// Parked messages in run order, then steers the running turn's agent has
     /// not read yet (`dispatchState: "steering"`).
     pub fn queued_items(&self, session_id: &str) -> Vec<Value> {
+        let settings = self
+            .steering
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|sink| sink.settings.clone());
+        let has_queued = self
+            .queued
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|q| !q.is_empty());
+        let session = if settings.is_some() && has_queued {
+            Store::open()
+                .ok()
+                .and_then(|store| store.get_chat_session(session_id).ok().flatten())
+        } else {
+            None
+        };
         let mut items: Vec<Value> = self
             .queued
             .lock()
@@ -4951,6 +5612,7 @@ impl ChatHost {
                             "id": m.id,
                             "text": queued_label(m),
                             "planMode": m.overrides.plan_mode,
+                            "canSteer": queued_steer_ineligible_reason(m, session.as_ref(), settings.as_ref()).is_none(),
                             "dispatchState": if error.is_some() {
                                 if m.next_retry_at.is_some() { "retrying" } else { "blocked" }
                             } else { "queued" },
@@ -5072,28 +5734,33 @@ impl ChatHost {
             })
             .collect::<Vec<_>>();
         for (session_id, delay) in pending {
-            let host = self.clone();
-            tokio::spawn(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                let should_drain = {
-                    let mut turns = host.turns.lock().await;
-                    if host.deleting_sessions.lock().unwrap().contains(&session_id)
-                        || turns.contains_key(&session_id)
-                        || !host.claim_durable_turn(&session_id)
-                    {
-                        false
-                    } else {
-                        turns.insert(session_id.clone(), TurnState::Draining);
-                        true
-                    }
-                };
-                if should_drain {
-                    host.drain_queue(&session_id).await;
-                }
-            });
+            self.kick_queue(session_id, delay);
         }
+    }
+
+    /// Dispatches the session's queue after `delay` if the chat is idle then.
+    fn kick_queue(self: &Arc<Self>, session_id: String, delay: Duration) {
+        let host = self.clone();
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let should_drain = {
+                let mut turns = host.turns.lock().await;
+                if host.deleting_sessions.lock().unwrap().contains(&session_id)
+                    || turns.contains_key(&session_id)
+                    || !host.claim_durable_turn(&session_id)
+                {
+                    false
+                } else {
+                    turns.insert(session_id.clone(), TurnState::Draining);
+                    true
+                }
+            };
+            if should_drain {
+                host.drain_queue(&session_id).await;
+            }
+        });
     }
 
     /// Claim tokens of this process's running turns, whose leases its own expiry must spare.
@@ -5106,12 +5773,14 @@ impl ChatHost {
             .collect()
     }
 
-    pub fn reconcile_expired_turn_leases(self: &Arc<Self>) -> Result<()> {
-        let store = Store::open()?;
-        let turns = store.reconcile_expired_unfinished_chat_turns(&self.held_turn_leases())?;
-        for (session_id, message) in materialize_unfinished_turns(&store, turns)? {
-            self.emit("chat.message", message_json(&message, &session_id));
+    /// Resumes or recovers the turns whose server is gone, once their lease expires. A
+    /// handing-off server leaves them to its successor.
+    pub async fn reconcile_expired_turn_leases(self: &Arc<Self>) -> Result<()> {
+        if crate::keep::handing_off() {
+            return Ok(());
         }
+        let turns = adoption::resume_turns(self, false).await?;
+        self.resume_turns_on_their_own(turns).await;
         self.resume_persisted_queues();
         Ok(())
     }
@@ -5132,6 +5801,15 @@ impl ChatHost {
                 settings,
             },
         );
+        if self
+            .queued
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|q| !q.is_empty())
+        {
+            self.emit_queued(session_id);
+        }
         SteerRoute {
             host: self.clone(),
             session_id: session_id.to_string(),
@@ -5143,7 +5821,7 @@ impl ChatHost {
     /// held out of dispatch while it is pending. The agent reading it
     /// ([`Self::forget_steer`]) removes the row; anything else that loses it
     /// ([`Self::release_steer`]) lets it run as an ordinary queued message, as
-    /// does a restart, since the child that held it died with orx.
+    /// does a restart, unless the turn resumes and holds it again ([`Self::hold_steers`]).
     pub(crate) fn queue_steer(
         &self,
         session_id: &str,
@@ -5204,6 +5882,7 @@ impl ChatHost {
             dispatch_attempts: 0,
             dispatch_error: None,
             next_retry_at: None,
+            agent: None,
         };
         let payload_json = serde_json::to_string(&queued)?;
         store.insert_queued_chat_message(&StoredQueuedChatMessage {
@@ -5220,6 +5899,10 @@ impl ChatHost {
             .entry(session_id.to_string())
             .or_default()
             .push(message.clone());
+        self.last_steered_at
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), crate::store::now_ms());
         // The row is saved; a failed reload only delays its bubble until the next one.
         if let Err(error) = self.refresh_persisted_queue_locked(session_id, store) {
             eprintln!("orx up: could not reload the queue of chat {session_id}: {error}");
@@ -5244,15 +5927,44 @@ impl ChatHost {
             .is_some_and(|pending| pending.iter().any(|steer| steer.id == steer_id))
     }
 
-    /// The oldest pending steer the agent was sent as `text`.
-    pub fn pending_steer_sent_as(&self, session_id: &str, text: &str) -> Option<SteerMessage> {
+    /// Holds again the steers a kept agent was handed before a restart, so its reading one
+    /// records it rather than the queue running it. A steer whose row is gone was read.
+    pub(crate) fn hold_steers(
+        &self,
+        session_id: &str,
+        steers: Vec<SteerMessage>,
+    ) -> Result<Vec<SteerMessage>> {
+        let _mutation = self.queue_persistence.lock().unwrap();
+        let store = Store::open()?;
+        let rows: HashSet<String> = store
+            .list_queued_chat_messages_for_session(session_id)?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let held: Vec<SteerMessage> = steers
+            .into_iter()
+            .filter(|steer| rows.contains(&steer.id) && !self.steer_pending(session_id, &steer.id))
+            .collect();
+        if held.is_empty() {
+            return Ok(held);
+        }
         self.pending_steers
             .lock()
             .unwrap()
-            .get(session_id)?
-            .iter()
-            .find(|steer| steer.text == text)
-            .cloned()
+            .entry(session_id.to_string())
+            .or_default()
+            .extend(held.iter().cloned());
+        self.refresh_persisted_queue_locked(session_id, &store)?;
+        Ok(held)
+    }
+
+    /// Whether the chat got a steer sent at or after `since` (ms).
+    pub fn steered_since(&self, session_id: &str, since: i64) -> bool {
+        self.last_steered_at
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|at| *at >= since)
     }
 
     /// The agent read the steer and the transcript holds it, so its queued row
@@ -5263,7 +5975,7 @@ impl ChatHost {
             return true;
         }
         if let Err(error) =
-            Store::open().and_then(|store| store.delete_queued_chat_message(steer_id))
+            Store::open().and_then(|store| store.consume_queued_steer_message(steer_id))
         {
             eprintln!(
                 "orx up: could not remove read steer {steer_id} in chat {session_id}: {error}"
@@ -5279,6 +5991,27 @@ impl ChatHost {
     pub fn release_steer(self: &Arc<Self>, session_id: &str, steer_id: &str) {
         if self.take_pending_steer(session_id, steer_id) {
             self.requeue_released_steers(session_id);
+        }
+    }
+
+    /// Releases every pending steer of `session_id` whose id is not in `keep`.
+    pub(crate) fn release_steers_except(
+        self: &Arc<Self>,
+        session_id: &str,
+        keep: &HashSet<String>,
+    ) {
+        let to_release: Vec<String> = self
+            .pending_steers
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .into_iter()
+            .flatten()
+            .filter(|steer| !keep.contains(&steer.id))
+            .map(|steer| steer.id.clone())
+            .collect();
+        for id in to_release {
+            self.release_steer(session_id, &id);
         }
     }
 
@@ -5345,6 +6078,7 @@ impl ChatHost {
             }
             return Err(error);
         }
+        self.last_steered_at.lock().unwrap().remove(session_id);
         let had_steers = self
             .pending_steers
             .lock()
@@ -5488,6 +6222,178 @@ impl ChatHost {
         Ok(true)
     }
 
+    /// Promote a parked queued message into the running turn as a live steer.
+    pub async fn steer_queued(
+        self: &Arc<Self>,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<SteerQueuedOutcome> {
+        let lock = self
+            .submission_locks
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .clone();
+        let _submission = lock.lock().await;
+        if self.steer_pending(session_id, item_id) {
+            return Ok(SteerQueuedOutcome::Steered);
+        }
+        let item = {
+            let queued = self.queued.lock().unwrap();
+            let Some(item) = queued
+                .get(session_id)
+                .and_then(|q| q.iter().find(|m| m.id == item_id))
+                .cloned()
+            else {
+                return Ok(SteerQueuedOutcome::Conflict(
+                    "This queued message is no longer waiting.",
+                ));
+            };
+            item
+        };
+        let store = Store::open()?;
+        let session = store
+            .get_chat_session(session_id)?
+            .ok_or_else(|| anyhow!("chat session not found"))?;
+        let settings = self
+            .steering
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|sink| sink.settings.clone());
+        if let Some(reason) =
+            queued_steer_ineligible_reason(&item, Some(&session), settings.as_ref())
+        {
+            return Ok(SteerQueuedOutcome::Conflict(reason));
+        }
+        let project = store.get_local_project(&session.project_id)?;
+        let worktree = project
+            .as_ref()
+            .map(|project| {
+                crate::local::git::existing_session_worktree_path(&store, project, session_id)
+            })
+            .transpose()?;
+        let orx = item.orx.first().cloned();
+        if orx.is_none() {
+            if let (Some(project), Some(worktree)) = (&project, &worktree) {
+                prepare_project_slash_worktree(project, &item.text, session_id, worktree).await;
+            }
+        }
+        let expanded_text = if orx.is_some() {
+            item.text.clone()
+        } else {
+            project
+                .map(|project| {
+                    let text = expand_slash_skills(
+                        &project,
+                        &item.text,
+                        Some(&session.harness),
+                        worktree.as_deref(),
+                    );
+                    delegation::expand_refs(&store, &text).unwrap_or(text)
+                })
+                .unwrap_or_else(|| item.text.clone())
+        };
+        let display = orx.as_ref().map_or_else(
+            || {
+                item.transcript_text
+                    .clone()
+                    .unwrap_or_else(|| item.text.clone())
+            },
+            |orx| orx.text.clone(),
+        );
+        let message = SteerMessage {
+            id: item.id.clone(),
+            text: expanded_text,
+            display,
+            client_turn_id: Some(item.client_turn_id.clone()),
+            orx: orx.map(|orx| orx.source),
+            sent_at: now_ms(),
+        };
+
+        let sink_tx = {
+            let _mutation = self.queue_persistence.lock().unwrap();
+            if self.steer_pending(session_id, item_id) {
+                return Ok(SteerQueuedOutcome::Steered);
+            }
+            if self
+                .queue_dispatch_in_flight
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .map(String::as_str)
+                == Some(item_id)
+            {
+                return Ok(SteerQueuedOutcome::Conflict(
+                    "This queued message is already starting.",
+                ));
+            }
+            if self
+                .queue_dispatch_cancelled
+                .lock()
+                .unwrap()
+                .contains(session_id)
+                || self.deleting_sessions.lock().unwrap().contains(session_id)
+            {
+                return Ok(SteerQueuedOutcome::Conflict(
+                    "This queued message is no longer waiting.",
+                ));
+            }
+            let sink = {
+                let steering = self.steering.lock().unwrap();
+                steering
+                    .get(session_id)
+                    .map(|sink| (sink.tx.clone(), sink.settings.clone()))
+            };
+            let current_session = Store::open()?.get_chat_session(session_id)?;
+            let mut queued = self.queued.lock().unwrap();
+            let Some(q) = queued.get_mut(session_id) else {
+                return Ok(SteerQueuedOutcome::Conflict(
+                    "This queued message is no longer waiting.",
+                ));
+            };
+            let Some(pos) = q.iter().position(|m| m.id == item_id) else {
+                return Ok(SteerQueuedOutcome::Conflict(
+                    "This queued message is no longer waiting.",
+                ));
+            };
+            if let Some(reason) = queued_steer_ineligible_reason(
+                &q[pos],
+                current_session.as_ref(),
+                sink.as_ref().map(|(_, settings)| settings),
+            ) {
+                return Ok(SteerQueuedOutcome::Conflict(reason));
+            }
+            let (tx, _) = sink.expect("checked in queued_steer_ineligible_reason");
+            q.remove(pos);
+            if q.is_empty() {
+                queued.remove(session_id);
+            }
+            drop(queued);
+            self.pending_steers
+                .lock()
+                .unwrap()
+                .entry(session_id.to_string())
+                .or_default()
+                .push(message.clone());
+            self.last_steered_at
+                .lock()
+                .unwrap()
+                .insert(session_id.to_string(), now_ms());
+            self.emit_queued(session_id);
+            tx
+        };
+
+        if sink_tx.send(message).is_err() {
+            self.release_steer(session_id, item_id);
+            return Ok(SteerQueuedOutcome::Conflict(
+                "No running turn can be steered right now.",
+            ));
+        }
+        Ok(SteerQueuedOutcome::Steered)
+    }
+
     /// Dispatch the oldest parked message into a slot its releaser left
     /// `Draining`. An idle slot is left alone: claiming it just to look would
     /// refuse a fork or send that lands in between. Each queued request keeps
@@ -5496,6 +6402,145 @@ impl ChatHost {
     /// `send_message_showing` → (spawned) `drain_queue` is an async recursion
     /// cycle the auto-`Send` solver can't close on its own, so we assert the
     /// boxed future is `Send` to break it.
+    /// Stops the running turn and runs this message next on `agent`, ahead of
+    /// anything already queued, which follows on `agent` too.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn take_over(
+        self: &Arc<Self>,
+        session_id: &str,
+        agent: crate::store::StoredAgentSelection,
+        text: String,
+        overrides: TurnOverrides,
+        images: Vec<ImageAttachment>,
+        annotations: Vec<TextAnnotation>,
+        client_turn_id: Option<String>,
+    ) -> Result<SendMessageResult> {
+        let lock = self
+            .submission_locks
+            .lock()
+            .await
+            .entry(session_id.to_string())
+            .or_default()
+            .clone();
+        let _submission = lock.lock().await;
+        let client_turn_id = client_turn_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| format!("ct_{}", uuid::Uuid::new_v4()));
+        let request_hash = message_request_hash(&text, &overrides, &images, &annotations)?;
+        let running = match self.turns.lock().await.get(session_id) {
+            Some(TurnState::Active(active)) => Some(active.turn_id.clone()),
+            Some(TurnState::Reserved { turn_id }) => turn_id.clone(),
+            _ => None,
+        };
+        {
+            let _mutation = self.queue_persistence.lock().unwrap();
+            let store = Store::open()?;
+            if let Some(turn) = store.get_chat_turn_by_client_id(session_id, &client_turn_id)? {
+                return Ok(SendMessageResult {
+                    turn_id: turn.id,
+                    queued: false,
+                    existing: true,
+                });
+            }
+            let queue = store.list_queued_chat_messages_for_session(session_id)?;
+            if let Some(row) = queue
+                .iter()
+                .find(|row| row.client_turn_id == client_turn_id)
+            {
+                if row.request_hash != request_hash {
+                    return Err(client_turn_conflict());
+                }
+                return Ok(SendMessageResult {
+                    turn_id: client_turn_id,
+                    queued: true,
+                    existing: true,
+                });
+            }
+            let transcript_text = message_transcript(&text, &annotations).text;
+            let message = QueuedMessage {
+                id: new_queued_id(),
+                client_turn_id: client_turn_id.clone(),
+                request_hash: request_hash.clone(),
+                text,
+                transcript_text,
+                orx: Vec::new(),
+                overrides,
+                images,
+                annotations,
+                dispatch_attempts: 0,
+                dispatch_error: None,
+                next_retry_at: None,
+                agent: Some(agent),
+            };
+            let ahead_of_queue = queue.first().map_or_else(now_ms, |row| row.created_at - 1);
+            store.insert_queued_chat_message(&StoredQueuedChatMessage {
+                id: message.id.clone(),
+                session_id: session_id.to_string(),
+                client_turn_id: client_turn_id.clone(),
+                request_hash,
+                payload_json: serde_json::to_string(&message)?,
+                created_at: ahead_of_queue,
+            })?;
+            self.refresh_persisted_queue_locked(session_id, &store)?;
+        }
+        // Ending the turn hands the slot to the queue, now led by this message.
+        let stopped = match running {
+            Some(turn_id) => {
+                self.stop_turn(session_id, StopMode::TakeOver(turn_id))
+                    .await?
+            }
+            None => false,
+        };
+        if !stopped {
+            self.resume_persisted_queues();
+        }
+        Ok(SendMessageResult {
+            turn_id: client_turn_id,
+            queued: true,
+            existing: false,
+        })
+    }
+
+    /// Switches agents for the takeover `item_id` in the slot the queue holds.
+    /// Messages queued behind it were written for the old agent, so they drop
+    /// their settings and run on the new agent's.
+    async fn take_over_agent(
+        self: &Arc<Self>,
+        session_id: &str,
+        item_id: &str,
+        agent: crate::store::StoredAgentSelection,
+    ) -> Result<()> {
+        let session = Store::open()?
+            .get_chat_session(session_id)?
+            .ok_or_else(|| anyhow!("chat session not found"))?;
+        // A retry after a restart finds the switch done and still rewrites the queue.
+        let switched = if session.harness == agent.harness && session.profile_id == agent.profile {
+            None
+        } else {
+            Some(self.switch_agent(session, agent).await?)
+        };
+        {
+            let store = Store::open()?;
+            let _mutation = self.queue_persistence.lock().unwrap();
+            for row in store.list_queued_chat_messages_for_session(session_id)? {
+                let Ok(mut message) = serde_json::from_str::<QueuedMessage>(&row.payload_json)
+                else {
+                    continue;
+                };
+                if row.id == item_id || message.agent.is_some() {
+                    continue;
+                }
+                message.overrides = TurnOverrides::default();
+                store.update_queued_chat_message(&row.id, &serde_json::to_string(&message)?)?;
+            }
+            self.refresh_persisted_queue_locked(session_id, &store)?;
+        }
+        if let Some(session) = switched {
+            self.emit_session(Some(session)).await;
+        }
+        Ok(())
+    }
+
     fn drain_queue<'a>(
         self: &'a Arc<Self>,
         session_id: &'a str,
@@ -5529,7 +6574,10 @@ impl ChatHost {
                     .lock()
                     .unwrap()
                     .contains(session_id);
-                if cancelled || suppressed || self.exiting.load(std::sync::atomic::Ordering::SeqCst)
+                if cancelled
+                    || suppressed
+                    || self.exiting.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.holds_queue(session_id)
                 {
                     (None, None)
                 } else {
@@ -5579,28 +6627,42 @@ impl ChatHost {
                 text: item.text.clone(),
                 annotations: item.annotations.clone(),
             }];
-            let send_result = self
-                .send_message_showing(
-                    session_id,
-                    SendTurnRequest {
-                        messages,
-                        prepared_input: None,
-                        replace_settings: false,
-                        transcript: TranscriptDisplay {
-                            text: item.transcript_text.clone(),
-                            annotations: None,
-                            orx: item.orx.clone(),
-                            record_user_message: true,
+            let switched = match item.agent.clone() {
+                Some(agent) => self.take_over_agent(session_id, &item.id, agent).await,
+                None => Ok(()),
+            };
+            if let Err(error) = &switched {
+                eprintln!("orx up: chat {session_id} could not switch agents: {error:#}");
+            }
+            let send_result = match switched {
+                Err(error) => {
+                    guard.release().await;
+                    Err(error)
+                }
+                Ok(()) => {
+                    self.send_message_showing(
+                        session_id,
+                        SendTurnRequest {
+                            messages,
+                            prepared_input: None,
+                            replace_settings: false,
+                            transcript: TranscriptDisplay {
+                                text: item.transcript_text.clone(),
+                                annotations: None,
+                                orx: item.orx.clone(),
+                                record_user_message: true,
+                            },
+                            overrides,
+                            images: TurnAttachments::Uploaded(item.images.clone()),
+                            admission: TurnAdmission::Preclaimed(guard),
+                            client_turn_id: Some(item.client_turn_id.clone()),
+                            request_hash: Some(item.request_hash.clone()),
+                            continuation: false,
                         },
-                        overrides,
-                        images: TurnAttachments::Uploaded(item.images.clone()),
-                        admission: TurnAdmission::Preclaimed(guard),
-                        client_turn_id: Some(item.client_turn_id.clone()),
-                        request_hash: Some(item.request_hash.clone()),
-                        continuation: false,
-                    },
-                )
-                .await;
+                    )
+                    .await
+                }
+            };
             match send_result {
                 Ok(TurnSubmission::NotStarted) => {
                     let requeued = {
@@ -5816,8 +6878,16 @@ impl ChatHost {
                     .get_chat_session(session_id)?
                     .ok_or_else(|| anyhow!("chat session not found"))?;
                 let project = store.get_local_project(&session.project_id)?;
-                if let Some(project) = &project {
-                    prepare_project_slash_worktree(project, &text, session_id).await;
+                let worktree = project
+                    .as_ref()
+                    .map(|project| {
+                        crate::local::git::existing_session_worktree_path(
+                            &store, project, session_id,
+                        )
+                    })
+                    .transpose()?;
+                if let (Some(project), Some(worktree)) = (&project, &worktree) {
+                    prepare_project_slash_worktree(project, &text, session_id, worktree).await;
                 }
                 let message = SteerMessage {
                     id: new_queued_id(),
@@ -5828,7 +6898,7 @@ impl ChatHost {
                                 &project,
                                 &text,
                                 Some(&session.harness),
-                                Some(session_id),
+                                worktree.as_deref(),
                             );
                             delegation::expand_refs(&store, &text).unwrap_or(text)
                         })
@@ -5902,9 +6972,16 @@ impl ChatHost {
         orx: Option<OrxDisplay>,
     ) -> Result<SendMessageResult> {
         if let Some(id) = client_turn_id.as_deref().filter(|id| !id.trim().is_empty()) {
-            if let Some((hash, _)) = Store::open()?.steer_receipt(session_id, id)? {
+            if let Some((hash, delivered)) = Store::open()?.steer_receipt(session_id, id)? {
                 if hash != message_request_hash(&text, &overrides, &images, &annotations)? {
                     return Err(client_turn_conflict());
+                }
+                if delivered {
+                    return Ok(SendMessageResult {
+                        turn_id: id.to_string(),
+                        queued: false,
+                        existing: true,
+                    });
                 }
                 return Err(anyhow!(
                     "This message was submitted as steering; delivery could not be confirmed"
@@ -5915,23 +6992,43 @@ impl ChatHost {
             orx: orx.into_iter().collect(),
             ..message_transcript(&text, &annotations)
         };
-        self.send_message_showing(
-            session_id,
-            SendTurnRequest {
-                messages: vec![AnnotatedText { text, annotations }],
-                prepared_input: None,
-                replace_settings: false,
-                transcript,
-                overrides,
-                images: TurnAttachments::Uploaded(images),
-                admission: TurnAdmission::QueueIfBusy,
-                client_turn_id,
-                request_hash: None,
-                continuation: false,
-            },
-        )
-        .await
-        .and_then(|submission| match submission {
+        // Sending once the account is back starts the chat's stopped timer again.
+        let restarts_timer = {
+            let store = Store::open()?;
+            match store.get_chat_session(session_id)? {
+                Some(session) => {
+                    store.chat_limit_timer_stopped(session_id)?
+                        && store
+                            .usage_limit(&session.harness, session.profile_id.as_deref())?
+                            .is_none()
+                }
+                None => false,
+            }
+        };
+        if restarts_timer {
+            Store::open()?.set_chat_limit_timer_stopped(session_id, false)?;
+        }
+        let submission = self
+            .send_message_showing(
+                session_id,
+                SendTurnRequest {
+                    messages: vec![AnnotatedText { text, annotations }],
+                    prepared_input: None,
+                    replace_settings: false,
+                    transcript,
+                    overrides,
+                    images: TurnAttachments::Uploaded(images),
+                    admission: TurnAdmission::QueueIfBusy,
+                    client_turn_id,
+                    request_hash: None,
+                    continuation: false,
+                },
+            )
+            .await;
+        if restarts_timer {
+            self.kick_queue(session_id.to_string(), Duration::ZERO);
+        }
+        submission.and_then(|submission| match submission {
             TurnSubmission::Started(turn_id) => Ok(SendMessageResult {
                 turn_id,
                 queued: false,
@@ -6744,7 +7841,12 @@ impl ChatHost {
                     .unwrap()
                     .get(session_id)
                     .is_some_and(|queue| !queue.is_empty());
-                if turns.contains_key(session_id) || has_queued {
+                // A re-sampled turn can't wait in the queue, so it tries the account anyway.
+                let limited = matches!(images, TurnAttachments::Uploaded(_))
+                    && store
+                        .usage_limit(&session.harness, session.profile_id.as_deref())?
+                        .is_some();
+                if turns.contains_key(session_id) || has_queued || limited {
                     if matches!(turns.get(session_id), Some(TurnState::Switching)) {
                         return Err(anyhow!("This chat is switching its agent or moving to a new project. Send again once it finishes."));
                     }
@@ -6813,6 +7915,7 @@ impl ChatHost {
                         dispatch_attempts: 0,
                         dispatch_error: None,
                         next_retry_at: None,
+                        agent: None,
                     };
                     store.insert_queued_chat_message(&StoredQueuedChatMessage {
                         id: queued_message.id.clone(),
@@ -6829,12 +7932,13 @@ impl ChatHost {
                     drop(queued);
                     drop(permission_changes);
                     drop(plan_changes);
+                    let busy = turns.contains_key(session_id);
                     drop(turns);
                     self.emit_queued(session_id);
                     if let Some(session) = store.get_chat_session(session_id)? {
                         self.emit(
                             "chat.session",
-                            json!({ "session": session_json(&session, true) }),
+                            json!({ "session": session_json(&session, busy) }),
                         );
                     }
                     return Ok(TurnSubmission::Queued(client_turn_id));
@@ -7109,14 +8213,15 @@ impl ChatHost {
         )?);
         // Slash-skills: the transcript keeps the `/name` the user typed; the
         // harness gets the expanded prompt. What orx writes is never a command.
+        let worktree =
+            crate::local::git::existing_session_worktree_path(&store, &project, &session.id)?;
         if prepared_input.is_none() && orx.is_empty() {
             for message in &messages {
-                prepare_project_slash_worktree(&project, &message.text, &session.id).await;
+                prepare_project_slash_worktree(&project, &message.text, &session.id, &worktree)
+                    .await;
             }
         }
         let delivered = Delivered::load(&store, &session);
-        let autonomy_context =
-            Autonomy::from_stored(session.autonomy.as_deref()).turn_context_once(&delivered);
         // A command keeps its leading `/`, and what orx writes keeps its
         // leading `[orx]`; any other message carries the ref an agent cites it by.
         let message_ref = user_msg
@@ -7135,7 +8240,7 @@ impl ChatHost {
                         &project,
                         text,
                         Some(&session.harness),
-                        Some(&session.id),
+                        Some(&worktree),
                     );
                     delegation::expand_refs(&store, &text).unwrap_or(text)
                 } else {
@@ -7149,7 +8254,6 @@ impl ChatHost {
                 &delivered,
                 super::turn_context::reply_language(),
                 session.goal.as_deref(),
-                autonomy_context.as_deref(),
                 super::demo::turn_context(&project.id),
                 shell_context.as_deref(),
                 expanded,
@@ -7372,27 +8476,48 @@ impl ChatHost {
         let harness = ctx.harness.clone();
         let model = ctx.model.clone();
         let profile = ctx.profile.clone();
-        let (target_path, target_event_offset) = target_event_start(&sid, &ctx.assistant.id);
-        ctx.target_event_path = Some(target_path);
-        ctx.target_event_offset = target_event_offset;
+        // A resumed turn goes on with its execution, attempt and target events from its checkpoint.
+        let resumed = ctx.resume.is_some();
+        if resumed {
+            let path = target_event_path(&sid, &ctx.assistant.id);
+            if let Err(error) = std::fs::write(
+                target_event_pointer(&sid),
+                path.to_string_lossy().as_bytes(),
+            ) {
+                eprintln!(
+                    "orx up: could not point chat {sid}'s tools at {}: {error}",
+                    path.display()
+                );
+            }
+            ctx.target_event_path = Some(path);
+        } else {
+            let (target_path, target_event_offset) = target_event_start(&sid, &ctx.assistant.id);
+            ctx.target_event_path = Some(target_path);
+            ctx.target_event_offset = target_event_offset;
+        }
         let message_id = ctx.assistant.id.clone();
         let active_turn_id = turn_id.clone();
-        let steer_route = crate::local::harness::supports_steering(&ctx.harness).then(|| {
+        if crate::local::harness::supports_steering(&ctx.harness) {
             let (tx, rx) = mpsc::unbounded_channel();
+            let route = self.register_steering(&sid, tx, TurnSettings::of(&ctx));
             ctx.steering = Some(SteerReceiver {
                 rx,
                 host: self.clone(),
                 session_id: sid.clone(),
+                _route: Some(route),
             });
-            self.register_steering(&sid, tx, TurnSettings::of(&ctx))
-        });
-        Store::open()?.begin_usage_execution(
-            &ctx.usage_execution_id,
-            &ctx.turn_id,
-            &ctx.harness,
-        )?;
+        }
+        if !resumed {
+            Store::open()?.begin_usage_execution(
+                &ctx.usage_execution_id,
+                &ctx.turn_id,
+                &ctx.harness,
+            )?;
+        }
         let task = tokio::spawn(async move {
-            ctx.attempt_count = 1;
+            if !resumed {
+                ctx.attempt_count = 1;
+            }
             let _ = Store::open().and_then(|store| {
                 store.update_chat_turn_progress(
                     &ctx.turn_id,
@@ -7409,7 +8534,6 @@ impl ChatHost {
             ctx.record_account_attempt(&result);
             let mut tried = vec![ctx.harness.clone()];
             let mut tried_accounts = Vec::new();
-            let mut steer_route = steer_route;
             while let Some(step) = ctx
                 .host
                 .clone()
@@ -7420,7 +8544,7 @@ impl ChatHost {
                     FailoverStep::Harness(next, reason, permission) => {
                         ctx.fail_over(&next, &reason, permission, &base_text);
                         ctx.select_account();
-                        steer_route = ctx.host.clone().refresh_steering(&mut ctx, steer_route);
+                        ctx.host.clone().refresh_steering(&mut ctx);
                     }
                     FailoverStep::Account {
                         account,
@@ -7431,7 +8555,6 @@ impl ChatHost {
                 result = run_harness_turn(&mut ctx).await;
                 ctx.record_account_attempt(&result);
             }
-            drop(steer_route);
             drop(ctx.steering.take());
             let failure = match result {
                 Err(error) => {
@@ -7445,6 +8568,7 @@ impl ChatHost {
                 Ok(crate::local::harness::TurnOutcome::Completed) => ctx.terminal_error.take(),
             };
             let usage_outcome = if failure.is_some() { "failed" } else { "done" };
+            let mut limited_until = None;
             let _terminal_won = if let Some((kind, message)) = failure {
                 let action = ctx.delivery_state.recovery_action();
                 let retry_owner = ctx
@@ -7458,6 +8582,7 @@ impl ChatHost {
                         }
                     })
                     .to_string();
+                let failed_at = now_ms();
                 let changed = Store::open()
                     .and_then(|store| {
                         store.fail_chat_turn(
@@ -7471,6 +8596,21 @@ impl ChatHost {
                     .unwrap_or(false);
                 if changed {
                     ctx.push_turn_failure(&kind, message.clone(), action);
+                    if crate::local::harness::failure_cause(&kind, &message)
+                        == Some(crate::local::harness::FailureCause::UsageLimit)
+                    {
+                        // A reset already past is unknown: holding until it would retry at once.
+                        limited_until = ctx
+                            .usage_reset_at
+                            .or_else(|| {
+                                crate::local::usage::exhausted_until(
+                                    &ctx.harness,
+                                    ctx.profile.as_deref(),
+                                )
+                            })
+                            .filter(|reset_at| *reset_at > now_ms())
+                            .map(|reset_at| (reset_at, failed_at));
+                    }
                     if let Some(properties) = ctx.exhausted_retry_properties(&retry_owner, &kind) {
                         crate::telemetry::capture("chat_retry_exhausted", properties);
                     }
@@ -7497,6 +8637,14 @@ impl ChatHost {
                 if let (Ok(store), Ok(json)) = (Store::open(), serde_json::to_string(usage)) {
                     let _ = store.set_chat_session_context_usage(&ctx.session_id, &json);
                 }
+            }
+            let account = (ctx.harness.as_str(), ctx.profile.as_deref());
+            match limited_until {
+                Some((reset_at, since)) => ctx.host.hold_for_usage_limit(account, reset_at, since),
+                None if _terminal_won && usage_outcome == "done" => {
+                    ctx.host.lift_usage_limit(account)
+                }
+                None => {}
             }
             ctx.host
                 .finish_turn(&ctx.session_id, Some(&ctx.assistant.id), true)
@@ -7626,38 +8774,30 @@ impl ChatHost {
     /// open a channel if the new harness steers and the old one did not, close
     /// it (queueing what was sent) if the reverse, and match sends against the
     /// settings the turn now runs under.
-    fn refresh_steering(
-        self: Arc<Self>,
-        ctx: &mut TurnCtx,
-        route: Option<SteerRoute>,
-    ) -> Option<SteerRoute> {
-        let steers = crate::local::harness::supports_steering(&ctx.harness);
-        match route {
-            Some(route) if steers => {
+    fn refresh_steering(self: Arc<Self>, ctx: &mut TurnCtx) {
+        if !crate::local::harness::supports_steering(&ctx.harness) {
+            // Dropping the receiver runs every steer it never delivered as a queued message.
+            drop(ctx.steering.take());
+            return;
+        }
+        if let Some(receiver) = &ctx.steering {
+            if let Some(route) = &receiver._route {
                 if let Some(sink) = self.steering.lock().unwrap().get_mut(&ctx.session_id) {
                     if sink.tx.same_channel(&route.tx) {
                         sink.settings = TurnSettings::of(ctx);
                     }
                 }
-                Some(route)
             }
-            Some(route) => {
-                drop(route);
-                // Dropping the receiver runs every steer it never delivered as a queued message.
-                drop(ctx.steering.take());
-                None
-            }
-            None if steers => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                ctx.steering = Some(SteerReceiver {
-                    rx,
-                    host: self.clone(),
-                    session_id: ctx.session_id.clone(),
-                });
-                Some(self.register_steering(&ctx.session_id, tx, TurnSettings::of(ctx)))
-            }
-            None => None,
+            return;
         }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let route = self.register_steering(&ctx.session_id, tx, TurnSettings::of(ctx));
+        ctx.steering = Some(SteerReceiver {
+            rx,
+            host: self.clone(),
+            session_id: ctx.session_id.clone(),
+            _route: Some(route),
+        });
     }
 
     /// Carry queued messages onto the harness the session failed over to:
@@ -7909,11 +9049,22 @@ impl ChatHost {
     }
 
     async fn stop_turn(self: &Arc<Self>, session_id: &str, mode: StopMode) -> Result<bool> {
-        let cancel = matches!(mode, StopMode::Cancel | StopMode::Hold | StopMode::User);
+        let user = matches!(mode, StopMode::User | StopMode::TakeOver(_));
+        let cancel = user || matches!(mode, StopMode::Cancel | StopMode::Hold);
         let active = {
             let mut turns = self.turns.lock().await;
+            if let StopMode::TakeOver(turn_id) = &mode {
+                let running = match turns.get(session_id) {
+                    Some(TurnState::Active(active)) => Some(&active.turn_id),
+                    Some(TurnState::Reserved { turn_id }) => turn_id.as_ref(),
+                    _ => None,
+                };
+                if running != Some(turn_id) {
+                    return Ok(false);
+                }
+            }
             // Under `turns`, so a turn starting now cannot clear the hold this Stop sets.
-            if matches!(mode, StopMode::Hold | StopMode::User) {
+            if user || mode == StopMode::Hold {
                 self.stopped.lock().unwrap().insert(session_id.to_string());
             }
             if let StopMode::LeaseLost(token) = &mode {
@@ -7985,25 +9136,94 @@ impl ChatHost {
         let session_id = session_id.to_string();
         let settlement = tokio::spawn(async move {
             host.cancel_pending_permissions(&session_id);
+            let mut read_steers = Vec::new();
+            let mut retained_steers = Vec::new();
+            let mut unknown_steers = Vec::new();
+            let mut unknown_reason = None;
             let native_shutdown = async {
                 if let Ok(store) = Store::open() {
                     if let Ok(Some(session)) = store.get_chat_session(&session_id) {
                         if session.harness == "opencode" {
                             if let Some(nid) = &session.native_session_id {
-                                let _ = host.opencode.interrupt(&session_id, nid).await;
+                                let steers: Vec<String> = host
+                                    .pending_steers
+                                    .lock()
+                                    .unwrap()
+                                    .get(&session_id)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|steer| steer.id.clone())
+                                    .collect();
+                                match host.opencode.interrupt(&session_id, nid, &steers).await {
+                                    Ok(outcome) => {
+                                        let pending: Vec<SteerMessage> = host
+                                            .pending_steers
+                                            .lock()
+                                            .unwrap()
+                                            .get(&session_id)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        read_steers = pending
+                                            .iter()
+                                            .filter(|steer| outcome.read.contains(&steer.id))
+                                            .cloned()
+                                            .collect();
+                                        retained_steers = pending
+                                            .iter()
+                                            .filter(|steer| outcome.retained.contains(&steer.id))
+                                            .cloned()
+                                            .collect();
+                                        unknown_steers = pending
+                                            .into_iter()
+                                            .filter(|steer| outcome.unknown.contains(&steer.id))
+                                            .collect();
+                                        unknown_reason = outcome.unknown_reason;
+                                    }
+                                    Err(error) => eprintln!(
+                                        "orx up: stopping OpenCode in chat {session_id}: {error:#}"
+                                    ),
+                                }
                             }
                         } else if session.harness == "codex" {
                             return host.codex.interrupt_session(&session_id).await;
                         } else if session.harness == "claude-code" {
                             host.claude.interrupt_session(&session_id).await;
                         } else if crate::local::harness::runs_on_acp_host(&session.harness) {
-                            host.acp.stop(&session_id).await;
+                            let steers: Vec<String> = host
+                                .pending_steers
+                                .lock()
+                                .unwrap()
+                                .get(&session_id)
+                                .into_iter()
+                                .flatten()
+                                .map(|steer| steer.id.clone())
+                                .collect();
+                            let outcome =
+                                host.acp.stop_and_settle_steers(&session_id, &steers).await;
+                            let pending: Vec<SteerMessage> = host
+                                .pending_steers
+                                .lock()
+                                .unwrap()
+                                .get(&session_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            read_steers = pending
+                                .iter()
+                                .filter(|steer| outcome.read.contains(&steer.id))
+                                .cloned()
+                                .collect();
+                            unknown_steers = pending
+                                .into_iter()
+                                .filter(|steer| outcome.unknown.contains(&steer.id))
+                                .collect();
+                            unknown_reason = outcome.unknown_reason;
                         }
                     }
                 }
                 None
             };
             let interrupted_items = if mode == StopMode::Shutdown {
+                drop(native_shutdown);
                 None
             } else {
                 tokio::time::timeout(Duration::from_secs(10), native_shutdown)
@@ -8023,8 +9243,6 @@ impl ChatHost {
                         );
                     }
                 }
-                // A steer the aborted turn was still handing over runs next instead.
-                host.release_steers(&session_id);
                 let _ = Store::open().and_then(|store| {
                     store.finalize_turn_usage(
                         &active.turn_id,
@@ -8044,12 +9262,87 @@ impl ChatHost {
                 if let Some(message) = message {
                     host.emit("chat.message", message_json(&message, &session_id));
                 }
+                let recorded_notices = if !read_steers.is_empty()
+                    || !retained_steers.is_empty()
+                    || !unknown_steers.is_empty()
+                {
+                    host.record_stop_steers(
+                        &session_id,
+                        &active.message_id,
+                        &read_steers,
+                        &retained_steers,
+                        &unknown_steers,
+                        unknown_reason.as_deref(),
+                    )
+                } else {
+                    true
+                };
+                // Surface retained/unknown steers on the stopped turn before removing their
+                // queued copies so nothing vanishes silently and OpenCode cannot run them twice.
+                for steer in &read_steers {
+                    host.forget_steer(&session_id, &steer.id);
+                }
+                if recorded_notices {
+                    for steer in retained_steers.iter().chain(&unknown_steers) {
+                        host.forget_steer(&session_id, &steer.id);
+                    }
+                    // A steer the aborted turn was still handing over runs next instead.
+                    host.release_steers(&session_id);
+                } else {
+                    // Recording the stop notice failed: durably mark retained/unknown rows as
+                    // blocked so a restart cannot reload them as dispatchable queue entries.
+                    let mut still_held = HashSet::new();
+                    for steer in &retained_steers {
+                        let reason = format!(
+                            "OpenCode kept this steered message in its inbox after stop; do not resend unless you confirm it did not run: \"{}\"",
+                            steer.display
+                        );
+                        if !host.block_stop_steer(&session_id, &steer.id, &reason) {
+                            still_held.insert(steer.id.clone());
+                        }
+                    }
+                    for steer in &unknown_steers {
+                        let detail = unknown_reason
+                            .as_deref()
+                            .map(|reason| format!(" ({reason})"))
+                            .unwrap_or_default();
+                        let reason = format!(
+                            "Could not confirm whether the agent received or cancelled this steered message after stop{detail}: \"{}\"",
+                            steer.display
+                        );
+                        if !host.block_stop_steer(&session_id, &steer.id, &reason) {
+                            still_held.insert(steer.id.clone());
+                        }
+                    }
+                    host.release_steers_except(&session_id, &still_held);
+                }
                 let _ = std::fs::remove_file(target_event_path(&session_id, &active.message_id));
                 remove_target_pointer_if_matches(&session_id, &active.message_id);
+            } else {
+                for steer in &read_steers {
+                    host.forget_steer(&session_id, &steer.id);
+                }
+                for steer in &retained_steers {
+                    let reason = format!(
+                        "OpenCode kept this steered message in its inbox after stop; do not resend unless you confirm it did not run: \"{}\"",
+                        steer.display
+                    );
+                    let _ = host.block_stop_steer(&session_id, &steer.id, &reason);
+                }
+                for steer in &unknown_steers {
+                    let detail = unknown_reason
+                        .as_deref()
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
+                    let reason = format!(
+                        "Could not confirm whether the agent received or cancelled this steered message after stop{detail}: \"{}\"",
+                        steer.display
+                    );
+                    let _ = host.block_stop_steer(&session_id, &steer.id, &reason);
+                }
             }
             // Settle dead native requests after the final flush, before a new turn can start.
             let _ = host.resolve_stale_prompts(&session_id, true);
-            let user = mode == StopMode::User;
             if user {
                 host.record_interruption(&session_id);
                 // Before the queue takes the slot, so cleanup can't cut the next turn's delegations.
@@ -8101,6 +9394,128 @@ impl ChatHost {
                 eprintln!("orx up: delegates of {session_id} not stopped: {error}");
             }
         })
+    }
+
+    /// Adds steers the agent read just before a stop to the stopped turn's reply, where the
+    /// turn itself would have shown them.
+    /// Durably marks a pending steer's persisted queue row as blocked (non-dispatchable)
+    /// when a stop notice could not be written to the transcript, so a restart cannot reload
+    /// it as a dispatchable entry.
+    pub(crate) fn block_stop_steer(&self, session_id: &str, steer_id: &str, reason: &str) -> bool {
+        let _mutation = self.queue_persistence.lock().unwrap();
+        let blocked = Store::open().and_then(|store| {
+            let Some(row) = store
+                .list_queued_chat_messages_for_session(session_id)?
+                .into_iter()
+                .find(|row| row.id == steer_id)
+            else {
+                return Ok(());
+            };
+            let mut item: QueuedMessage = serde_json::from_str(&row.payload_json)?;
+            item.dispatch_error = Some(reason.to_string());
+            item.next_retry_at = None;
+            store.update_queued_chat_message(&row.id, &serde_json::to_string(&item)?)?;
+            Ok(())
+        });
+        match blocked {
+            Ok(()) => {
+                self.take_pending_steer(session_id, steer_id);
+                let _ = Store::open()
+                    .and_then(|store| self.refresh_persisted_queue_locked(session_id, &store));
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "orx up: could not block unsettled steer {steer_id} in chat {session_id}: {error:#}"
+                );
+                false
+            }
+        }
+    }
+
+    fn record_stop_steers(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        read: &[SteerMessage],
+        retained: &[SteerMessage],
+        unknown: &[SteerMessage],
+        unknown_reason: Option<&str>,
+    ) -> bool {
+        let recorded = Store::open().and_then(|store| {
+            let _write = self.msg_write.lock().unwrap();
+            let (stored, existed) = match store.get_chat_message(message_id)? {
+                Some(stored) => (stored, true),
+                None => (
+                    StoredChatMessage {
+                        id: message_id.to_string(),
+                        session_id: session_id.to_string(),
+                        role: "assistant".into(),
+                        parts_json: "[]".into(),
+                        created_at: now_ms(),
+                        completed_at: Some(now_ms()),
+                        parent_id: None,
+                        base_native_session_id: None,
+                        result_native_session_id: None,
+                        result_native_message_id: None,
+                        native_harness: None,
+                    },
+                    false,
+                ),
+            };
+            let mut message = stored_to_wire(&stored);
+            message.parts.extend(read.iter().map(|steer| WirePart {
+                orx: steer.orx.clone(),
+                ..WirePart::steer(format!("steer-{}", uuid::Uuid::new_v4()), &steer.display)
+            }));
+            for steer in retained {
+                message.parts.push(WirePart::tool(
+                    format!("steer-retained-{}", uuid::Uuid::new_v4()),
+                    "error",
+                    "error",
+                    Some(format!(
+                        "OpenCode kept a steered message in its inbox after stop; it will run on the next turn: \"{}\"",
+                        steer.display
+                    )),
+                ));
+            }
+            for steer in unknown {
+                let detail = unknown_reason
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default();
+                message.parts.push(WirePart::tool(
+                    format!("steer-unknown-{}", uuid::Uuid::new_v4()),
+                    "error",
+                    "error",
+                    Some(format!(
+                        "Could not confirm whether the agent received or cancelled a steered message after stop{detail}: \"{}\"",
+                        steer.display
+                    )),
+                ));
+            }
+            let updated = StoredChatMessage {
+                parts_json: serde_json::to_string(&message.parts)?,
+                ..stored
+            };
+            if existed {
+                store.upsert_chat_message(&updated)?;
+            } else {
+                message.parent_id = store.upsert_chat_message_on_branch(&updated)?;
+            }
+            Ok(message)
+        });
+        match recorded {
+            Ok(message) => {
+                self.emit("chat.message", message_json(&message, session_id));
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "orx up: could not show the steers settled before chat {session_id} stopped: {error:#}"
+                );
+                false
+            }
+        }
     }
 
     /// The marker a user Stop leaves in the transcript. The dashboard hides the
@@ -8191,6 +9606,9 @@ impl ChatHost {
         };
         if prompt.kind == "env" {
             return self.answer_env_request(session, prompt, req).await;
+        }
+        if prompt.kind == "instructions" {
+            return self.answer_instructions(session, prompt, req).await;
         }
         if prompt.kind == "permission"
             && first_unresolved_permission_id(&req.session_id)?.as_deref()
@@ -8421,12 +9839,26 @@ impl ChatHost {
             "chat.session",
             json!({ "session": self.session_json(&session, busy).await }),
         );
+        if self.steering.lock().unwrap().contains_key(&session.id)
+            && self
+                .queued
+                .lock()
+                .unwrap()
+                .get(&session.id)
+                .is_some_and(|q| !q.is_empty())
+        {
+            self.emit_queued(&session.id);
+        }
         Some(session)
     }
 
     /// Branch a side chat off `parent`, seeded with a snapshot of the parent's
-    /// live branch as it is right now.
-    pub async fn open_side_chat(&self, parent: &StoredChatSession) -> Result<StoredChatSession> {
+    /// live branch as it is right now, on `agent` or else the parent's agent.
+    pub async fn open_side_chat(
+        &self,
+        parent: &StoredChatSession,
+        agent: Option<crate::store::StoredAgentSelection>,
+    ) -> Result<StoredChatSession> {
         let catalog = self.harnesses.lock().await.clone();
         let store = Store::open()?;
         let transaction = store.begin_immediate()?;
@@ -8435,6 +9867,14 @@ impl ChatHost {
             .ok_or_else(|| anyhow!("chat session is gone"))?;
         let messages = store.list_chat_messages(&parent.id)?;
         let mut session = side_chat_session(&parent, &messages);
+        if let Some(agent) = agent {
+            session.harness = agent.harness;
+            session.profile_id = agent.profile;
+            session.model = agent.model;
+            session.service_tier = agent.service_tier;
+            session.permission_mode = agent.permission_mode;
+            session.reasoning_level = agent.reasoning_level;
+        }
         if let Some((_, payload)) = catalog.as_ref() {
             session.model = crate::local::harness::selected_model(
                 payload,
@@ -8505,16 +9945,6 @@ impl ChatHost {
     ) -> Result<Option<StoredChatSession>> {
         let store = Store::open()?;
         store.set_chat_session_goal(session_id, goal)?;
-        Ok(self.emit_session(store.get_chat_session(session_id)?).await)
-    }
-
-    pub async fn set_autonomy(
-        &self,
-        session_id: &str,
-        autonomy: Autonomy,
-    ) -> Result<Option<StoredChatSession>> {
-        let store = Store::open()?;
-        store.set_chat_session_autonomy(session_id, autonomy)?;
         Ok(self.emit_session(store.get_chat_session(session_id)?).await)
     }
 
@@ -8688,15 +10118,15 @@ impl ChatHost {
         for side_chat in Store::open()?.side_chats_of(session_id)? {
             Box::pin(self.delete_session(&side_chat)).await?;
         }
+        if let Some(teardown) = self.session_teardown.get() {
+            teardown(session_id).await;
+        }
         self.clear_queue(session_id)?;
         let _ = self.interrupt(session_id).await;
         // A live opencode serve child would keep running in (and lock) the
         // session's worktree; the resident claude child's cwd is that worktree
         // too, so reap it before `cleanup_session_worktree` below.
-        self.opencode.kill_session(session_id).await;
-        self.codex.kill_session(session_id).await;
-        self.claude.kill_session(session_id).await;
-        self.acp.stop(session_id).await;
+        self.end_agents(session_id).await;
         self.respond_locks.lock().await.remove(session_id);
         self.recovery_locks.lock().await.remove(session_id);
         self.submission_locks.lock().await.remove(session_id);
@@ -9328,9 +10758,11 @@ pub struct TurnCtx {
     retry_started_emitted: bool,
     retry_exhausted: bool,
     setup_failure_reason: Option<&'static str>,
-    orx_retry_started: Option<Instant>,
+    pub(crate) orx_retry_started: Option<Instant>,
     orx_retry_count: u32,
     pub(crate) terminal_error: Option<(String, String)>,
+    /// Epoch ms when the account's usage limit resets, when the agent said.
+    pub(crate) usage_reset_at: Option<i64>,
     pub session_id: String,
     pub harness: String,
     /// The harness account this turn runs on (`default` is the harness's own
@@ -9378,6 +10810,43 @@ pub struct TurnCtx {
     target_event_bindings: HashMap<String, Vec<String>>,
     /// The turn records output the agent produced on its own; there is no prompt to send.
     pub continuation: bool,
+    /// Set when this turn continues one a previous server left running: the harness attaches
+    /// to the kept agent and goes on from the checkpoint, sending nothing it already sent.
+    pub resume: Option<Resume>,
+    /// Whether the store holds a checkpoint that this turn's transcript still matches.
+    checkpointed: bool,
+}
+
+/// Where a harness goes on from in a resumed turn: its kept agent, the output offset its last
+/// checkpoint had applied through, and the state it recorded there.
+#[derive(Debug, Clone)]
+pub struct Resume {
+    pub keep_id: String,
+    pub offset: u64,
+    pub state: Value,
+}
+
+/// The turn's own progress a resumed turn restores; the harness's state rides beside it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct CtxCheckpoint {
+    delivery_state: Option<DeliveryState>,
+    attempt_count: i64,
+    usage_execution_id: String,
+    native_message_models: HashMap<String, crate::store::InvocationIdentity>,
+    native_usage_scopes: HashSet<String>,
+    retry_owner: Option<String>,
+    retry_started_emitted: bool,
+    retry_exhausted: bool,
+    orx_retry_count: u32,
+    terminal_error: Option<(String, String)>,
+    native_session_id: Option<String>,
+    native_message_id: Option<String>,
+    context_usage: Option<ContextUsage>,
+    target_event_offset: u64,
+    pending_target_events: Vec<(String, String, String, String, String)>,
+    target_event_bindings: HashMap<String, Vec<String>>,
+    continuation: bool,
 }
 
 fn turn_ctx_from_stored(
@@ -9435,6 +10904,7 @@ fn turn_ctx_from_stored(
         orx_retry_started: None,
         orx_retry_count: 0,
         terminal_error: None,
+        usage_reset_at: None,
         session_id: session.id.clone(),
         harness: session.harness.clone(),
         account: None,
@@ -9470,6 +10940,8 @@ fn turn_ctx_from_stored(
         pending_target_events: Vec::new(),
         target_event_bindings: HashMap::new(),
         continuation: false,
+        resume: None,
+        checkpointed: false,
     })
 }
 
@@ -9541,10 +11013,13 @@ fn rebase_prepared_attachment_paths(input: &str) -> String {
             let Some((_, file_name)) = normalized.rsplit_once("/chat-attachments/") else {
                 return line.to_string();
             };
-            if file_name.is_empty() || file_name.contains('/') {
+            if !stays_in_attachments_dir(file_name) {
                 return line.to_string();
             }
-            format!("{label} — {}", current_dir.join(file_name).display())
+            format!(
+                "{label} — {}",
+                attachment_path(&current_dir, file_name).display()
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -9721,6 +11196,12 @@ impl TurnCtx {
         })
     }
 
+    /// When the account's usage limit resets (epoch ms), so a turn that fails on it holds the
+    /// account's chats until then.
+    pub fn mark_usage_reset_at(&mut self, reset_at: i64) {
+        self.usage_reset_at = Some(reset_at);
+    }
+
     pub fn schedule_orx_retry(&mut self, explicit: Option<Duration>) -> Option<(u32, Duration)> {
         let started = *self.orx_retry_started.get_or_insert_with(Instant::now);
         let retry_number = self.orx_retry_count + 1;
@@ -9856,13 +11337,18 @@ impl TurnCtx {
         self.clear_retry_status();
         let mut part = WirePart::tool("turn-recovery", "error", "error", Some(message));
         if let Some(state) = part.state.as_mut() {
-            state.input = Some(json!({
+            let mut input = json!({
                 "turnId": self.turn_id,
                 "errorKind": kind,
                 "recoveryAction": recovery_action,
                 "harness": self.harness,
                 "profile": self.profile,
-            }));
+            });
+            // Shipped apps count down to it beside Try again.
+            if let Some(reset_at) = self.usage_reset_at {
+                input["resetAt"] = json!(reset_at);
+            }
+            state.input = Some(input);
         }
         classify_turn_failure(&mut part);
         self.upsert_part_raw(part);
@@ -10166,6 +11652,7 @@ impl TurnCtx {
             orx_retry_started: None,
             orx_retry_count: 0,
             terminal_error: None,
+            usage_reset_at: None,
             session_id: "test-session".into(),
             harness: "test".into(),
             account: None,
@@ -10216,6 +11703,8 @@ impl TurnCtx {
             pending_target_events: Vec::new(),
             target_event_bindings: HashMap::new(),
             continuation: false,
+            resume: None,
+            checkpointed: false,
         }
     }
 
@@ -10347,10 +11836,10 @@ impl TurnCtx {
     }
 
     /// Record the latest context-window usage a harness reported and stream it
-    /// live over `chat.usage`. Merging: a report that omits `context_window`
-    /// or `compact_at` inherits the previously-known value (an `assistant`
-    /// event carries the token count but not the window; the `result` event
-    /// fills the window).
+    /// live over `chat.usage`. Merging: a report that omits `context_window`,
+    /// `compact_at`, `cache_ttl_secs` or `cache_warmed_at` inherits the
+    /// previously-known value (an `assistant` event carries the token count
+    /// but not the window; the `result` event fills the window).
     pub fn report_usage(&mut self, mut usage: ContextUsage) {
         if let Some(prev) = &self.context_usage {
             if usage.context_window.is_none() {
@@ -10358,6 +11847,12 @@ impl TurnCtx {
             }
             if usage.compact_at.is_none() {
                 usage.compact_at = prev.compact_at;
+            }
+            if usage.cache_ttl_secs.is_none() {
+                usage.cache_ttl_secs = prev.cache_ttl_secs;
+            }
+            if usage.cache_warmed_at.is_none() {
+                usage.cache_warmed_at = prev.cache_warmed_at;
             }
         }
         self.publish_usage(usage);
@@ -10404,12 +11899,37 @@ impl TurnCtx {
 
     /// Record a steer at the point the agent read it, without waiting for the
     /// flush interval. Its queued row goes once the reply is saved.
+    /// The oldest pending steer sent as `text` that this turn has not already recorded.
+    pub fn pending_steer_sent_as(&self, text: &str) -> Option<SteerMessage> {
+        self.host
+            .pending_steers
+            .lock()
+            .unwrap()
+            .get(&self.session_id)?
+            .iter()
+            .find(|steer| steer.text == text && !self.read_steers.contains(&steer.id))
+            .cloned()
+    }
+
     pub fn record_steer(&mut self, steer: &SteerMessage) {
-        self.upsert_part(WirePart {
+        self.record_steer_at(steer, self.assistant.parts.len());
+    }
+
+    pub fn record_steer_at(&mut self, steer: &SteerMessage, index: usize) {
+        self.clear_retry_status();
+        let part = WirePart {
             orx: steer.orx.clone(),
             ..WirePart::steer(format!("steer-{}", uuid::Uuid::new_v4()), &steer.display)
-        });
+        };
+        let pos = index.min(self.assistant.parts.len());
+        self.assistant.parts.insert(pos, part);
         self.read_steers.push(steer.id.clone());
+        // Read from output a checkpoint covers, so it commits with the next one.
+        if self.checkpointed {
+            self.last_flush = Instant::now() - FLUSH_INTERVAL;
+            self.deferred_flush = true;
+            return;
+        }
         if let Err(error) = self.flush() {
             eprintln!(
                 "orx up: could not save a read steer in chat {}: {error}",
@@ -10526,8 +12046,139 @@ impl TurnCtx {
         }
     }
 
+    /// [`Self::maybe_flush`] for a harness that can resume: the flush, when it happens,
+    /// commits a checkpoint at `offset` with `state`, then lets the keeper forget what it
+    /// covers.
+    pub fn maybe_flush_at(
+        &mut self,
+        keeper: &crate::keep::KeptHandle,
+        offset: u64,
+        state: &impl Serialize,
+    ) {
+        let tool_states = tool_state_signature(&self.assistant.parts);
+        let unattempted_state = tool_states != self.last_flushed_tool_states
+            && tool_states != self.last_attempted_tool_states;
+        if unattempted_state || self.last_flush.elapsed() >= FLUSH_INTERVAL {
+            self.last_attempted_tool_states = tool_states;
+            if let Err(error) = self.flush_at(keeper, offset, state) {
+                eprintln!("orx up: could not save turn {}: {error:#}", self.turn_id);
+            }
+        } else {
+            self.deferred_flush = true;
+        }
+    }
+
+    /// [`Self::flush`] with a checkpoint: the transcript and where the harness has applied
+    /// its agent's output through commit together, and only then is that output released.
+    pub fn flush_at(
+        &mut self,
+        keeper: &crate::keep::KeptHandle,
+        offset: u64,
+        state: &impl Serialize,
+    ) -> Result<()> {
+        let state_json = serde_json::to_string(&json!({
+            "ctx": self.ctx_checkpoint(),
+            "harness": state,
+        }))?;
+        self.flush_with(crate::store::TurnCheckpointWrite::Set {
+            turn_id: &self.turn_id.clone(),
+            keep_id: keeper.id(),
+            offset,
+            state_json: &state_json,
+        })?;
+        self.checkpointed = true;
+        keeper.ack(offset);
+        Ok(())
+    }
+
+    fn ctx_checkpoint(&self) -> CtxCheckpoint {
+        CtxCheckpoint {
+            delivery_state: Some(self.delivery_state),
+            attempt_count: self.attempt_count,
+            usage_execution_id: self.usage_execution_id.clone(),
+            native_message_models: self.native_message_models.clone(),
+            native_usage_scopes: self.native_usage_scopes.clone(),
+            retry_owner: self.retry_owner.clone(),
+            retry_started_emitted: self.retry_started_emitted,
+            retry_exhausted: self.retry_exhausted,
+            orx_retry_count: self.orx_retry_count,
+            terminal_error: self.terminal_error.clone(),
+            native_session_id: self.native_session_id.clone(),
+            native_message_id: self.native_message_id.clone(),
+            context_usage: self.context_usage.clone(),
+            target_event_offset: self.target_event_offset,
+            pending_target_events: self.pending_target_events.clone(),
+            target_event_bindings: self.target_event_bindings.clone(),
+            continuation: self.continuation,
+        }
+    }
+
+    /// Restores a checkpoint's turn progress and hands its harness state to the harness as
+    /// [`Self::resume`]. The transcript already matches it: it was committed with it.
+    pub(crate) fn restore_checkpoint(
+        &mut self,
+        checkpoint: &crate::store::StoredTurnCheckpoint,
+    ) -> Result<()> {
+        let mut state: Value = serde_json::from_str(&checkpoint.state_json).map_err(|error| {
+            anyhow!(
+                "turn {} has an unreadable checkpoint: {error}",
+                self.turn_id
+            )
+        })?;
+        let ctx: CtxCheckpoint = serde_json::from_value(state["ctx"].take()).map_err(|error| {
+            anyhow!(
+                "turn {} has an unreadable checkpoint: {error}",
+                self.turn_id
+            )
+        })?;
+        if let Some(delivery_state) = ctx.delivery_state {
+            self.delivery_state = delivery_state;
+        }
+        self.attempt_count = ctx.attempt_count;
+        if !ctx.usage_execution_id.is_empty() {
+            self.usage_execution_id = ctx.usage_execution_id;
+        }
+        self.native_message_models = ctx.native_message_models;
+        self.native_usage_scopes = ctx.native_usage_scopes;
+        self.retry_owner = ctx.retry_owner;
+        self.retry_started_emitted = ctx.retry_started_emitted;
+        self.retry_exhausted = ctx.retry_exhausted;
+        self.orx_retry_count = ctx.orx_retry_count;
+        self.terminal_error = ctx.terminal_error;
+        self.native_session_id = ctx.native_session_id.or(self.native_session_id.take());
+        self.native_message_id = ctx.native_message_id;
+        self.context_usage = ctx.context_usage.or(self.context_usage.take());
+        self.target_event_offset = ctx.target_event_offset;
+        self.pending_target_events = ctx.pending_target_events;
+        self.target_event_bindings = ctx.target_event_bindings;
+        self.continuation = ctx.continuation;
+        self.checkpointed = true;
+        self.resume = Some(Resume {
+            keep_id: checkpoint.keep_id.clone(),
+            offset: checkpoint.offset,
+            state: state["harness"].take(),
+        });
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> Result<()> {
-        self.save()?;
+        // Harness output held back since the last checkpoint would reach the transcript
+        // without one, and a resumed turn would apply it twice. Without any, the checkpoint
+        // still matches and only orx's own parts change.
+        let turn_id = self.turn_id.clone();
+        let stale = self.checkpointed && self.deferred_flush;
+        let checkpoint = if stale {
+            crate::store::TurnCheckpointWrite::Clear { turn_id: &turn_id }
+        } else {
+            crate::store::TurnCheckpointWrite::Keep
+        };
+        self.flush_with(checkpoint)?;
+        self.checkpointed &= !stale;
+        Ok(())
+    }
+
+    fn flush_with(&mut self, checkpoint: crate::store::TurnCheckpointWrite<'_>) -> Result<()> {
+        self.save(checkpoint)?;
         let host = self.host.clone();
         let session_id = self.session_id.clone();
         self.read_steers
@@ -10535,7 +12186,7 @@ impl TurnCtx {
         Ok(())
     }
 
-    fn save(&mut self) -> Result<()> {
+    fn save(&mut self, checkpoint: crate::store::TurnCheckpointWrite<'_>) -> Result<()> {
         self.last_flush = Instant::now();
         self.deferred_flush = false;
         if self
@@ -10545,7 +12196,7 @@ impl TurnCtx {
             self.mark_delivery(self.delivery_state);
         }
         if self.assistant.parts.is_empty() {
-            return Ok(());
+            return Store::open()?.write_chat_turn_checkpoint(checkpoint);
         }
         self.apply_target_events();
         cap_tool_parts(&mut self.assistant.parts);
@@ -10577,12 +12228,14 @@ impl TurnCtx {
                     && stored.result_native_message_id == self.native_message_id
                     && stored.native_harness.as_deref() == Some(self.harness.as_str())
             });
-            if !unchanged {
+            if unchanged {
+                store.write_chat_turn_checkpoint(checkpoint)?;
+            } else {
                 let mut wire_assistant = self.assistant.clone();
                 // Stamp the branch position onto the SSE copy (see the interrupt
                 // marker above for what an unparented broadcast does to a client).
-                wire_assistant.parent_id =
-                    store.upsert_chat_message_on_branch(&StoredChatMessage {
+                wire_assistant.parent_id = store.upsert_chat_message_with_checkpoint(
+                    &StoredChatMessage {
                         id: wire_assistant.id.clone(),
                         session_id: self.session_id.clone(),
                         role: wire_assistant.role.clone(),
@@ -10594,7 +12247,9 @@ impl TurnCtx {
                         result_native_session_id: self.native_session_id.clone(),
                         result_native_message_id: self.native_message_id.clone(),
                         native_harness: Some(self.harness.clone()),
-                    })?;
+                    },
+                    checkpoint,
+                )?;
                 self.host.emit(
                     "chat.message",
                     message_json(&wire_assistant, &self.session_id),
@@ -10888,7 +12543,6 @@ fn side_chat_session(
         context_usage_json: None,
         bootstrap_context,
         goal: None,
-        autonomy: parent.autonomy.clone(),
         active_leaf_id: None,
         side_parent_session_id: Some(parent.id.clone()),
         side_parent_leaf_id: leaf.cloned(),
@@ -10906,19 +12560,22 @@ fn replayed_attachments(parts: &[WirePart]) -> Result<Vec<SavedAttachment>> {
         let Some(file_name) = part.text.clone() else {
             continue;
         };
-        // Names are server-minted (`att-<uuid>__<name>`); anything with a path
-        // separator did not come from `save_images`.
-        if file_name.contains('/') || file_name.contains('\\') || file_name.contains("..") {
+        // Names are server-minted; anything that could leave the attachments
+        // dir did not come from `save_images`.
+        if !stays_in_attachments_dir(&file_name) {
             continue;
         }
-        let path = dir.join(&file_name);
+        let path = attachment_path(&dir, &file_name);
         if !path.exists() {
             continue;
         }
-        let display_name = file_name
-            .split_once("__")
-            .map(|(_, name)| name.to_string())
-            .unwrap_or_else(|| file_name.clone());
+        let display_name = match file_name.rsplit_once('/') {
+            Some((_, name)) => name,
+            None => file_name
+                .split_once("__")
+                .map_or(file_name.as_str(), |(_, name)| name),
+        }
+        .to_string();
         saved.push(SavedAttachment {
             file_name,
             path,
@@ -10952,10 +12609,6 @@ pub fn list_messages(session_id: &str) -> Result<Vec<WireMessage>> {
 
 /// Materialize restart recovery on the assistant message linked to every turn
 /// the store just converted from in-flight to failed. Nothing is replayed.
-pub fn reconcile_unfinished_turns(store: &Store) -> Result<()> {
-    materialize_unfinished_turns(store, store.reconcile_unfinished_chat_turns()?).map(|_| ())
-}
-
 fn materialize_unfinished_turns(
     store: &Store,
     turns: Vec<StoredChatTurn>,
@@ -10969,18 +12622,26 @@ fn materialize_unfinished_turns(
                 "continue"
             }
         });
-        let mut message = store
-            .get_chat_message(&turn.assistant_message_id)?
-            .as_ref()
-            .map(stored_to_wire)
-            .unwrap_or(WireMessage {
-                id: turn.assistant_message_id.clone(),
-                role: "assistant".into(),
-                parts: Vec::new(),
-                created_at: turn.created_at,
-                completed_at: None,
-                parent_id: turn.user_message_id.clone(),
-            });
+        let mut message = match store.get_chat_message(&turn.assistant_message_id)? {
+            Some(stored) => stored_to_wire(&stored),
+            None => {
+                // A turn orx started on its own, such as a run notice, follows the chat's leaf.
+                let parent_id = match &turn.user_message_id {
+                    Some(id) => Some(id.clone()),
+                    None => store
+                        .get_chat_session(&turn.session_id)?
+                        .and_then(|session| session.active_leaf_id),
+                };
+                WireMessage {
+                    id: turn.assistant_message_id.clone(),
+                    role: "assistant".into(),
+                    parts: Vec::new(),
+                    created_at: turn.created_at,
+                    completed_at: None,
+                    parent_id,
+                }
+            }
+        };
         message.parts.retain(|part| part.id != "turn-retry");
         let mut part = WirePart::tool(
             "turn-recovery",
@@ -11020,6 +12681,9 @@ fn materialize_unfinished_turns(
 
 /// The share of its context window past which a chat is compacted before a flag wakes it.
 const WAKE_COMPACT_SHARE: f64 = 0.70;
+/// Below this context, rereading a cold chat costs less than compacting it; Claude Code's own
+/// idle compaction uses the same floor. The composer's `COLD_COMPACT_MIN_TOKENS` matches it.
+const COLD_COMPACT_MIN_TOKENS: u64 = 200_000;
 
 #[derive(Debug)]
 struct PermanentRunNoticeError(String);
@@ -11192,11 +12856,91 @@ fn run_notice_request(
     Ok(request)
 }
 
+/// Delivers one claimed batch of run notices and records the outcome.
+/// Returns `true` when the caller should track `session_id` in its held set.
+async fn deliver_run_notice_batch(
+    chat: &Arc<ChatHost>,
+    session_id: &str,
+    notices: &[crate::store::RunNotice],
+    guard: TurnGuard,
+) -> Result<bool> {
+    let flagged = notices[0].is_flag_wake();
+    let result = send_run_notice_batch(chat, session_id, notices, guard).await;
+    let store = Store::open()?;
+    match result {
+        Ok(submission @ (TurnSubmission::Started(_) | TurnSubmission::Existing(_))) => {
+            if let Err(error) = crate::engine::watch::report::after_turn(&store, session_id) {
+                eprintln!("orx up: report: marking chat {session_id}'s results: {error:#}");
+            }
+            if let Some(turn) =
+                store.get_chat_turn_by_client_id(session_id, &notices[0].client_turn_id)?
+            {
+                if !flagged && turn.delivery_state == "accepted" {
+                    store.mark_run_notice_batch_delivered(
+                        session_id,
+                        &notices[0].client_turn_id,
+                        now_ms(),
+                    )?;
+                } else if (flagged && turn.delivery_state == "accepted")
+                    || turn.state == "interrupted"
+                    || (turn.state == "failed" && turn.delivery_state == "unknown")
+                {
+                    let reason = if flagged && turn.delivery_state == "accepted" {
+                        crate::store::FLAG_DELIVERY_UNCONFIRMED
+                    } else if turn.state == "interrupted" {
+                        "Notice delivery was interrupted before confirmation"
+                    } else {
+                        turn.error_message
+                            .as_deref()
+                            .unwrap_or("Notice delivery could not be confirmed")
+                    };
+                    store.record_run_notice_failure(
+                        session_id,
+                        &notices[0].client_turn_id,
+                        reason,
+                        true,
+                        now_ms(),
+                    )?;
+                } else {
+                    return Ok(false);
+                }
+                // Reconciling an existing reply releases a reservation without emitting busy.
+                if matches!(submission, TurnSubmission::Existing(_)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Ok(TurnSubmission::NotStarted) if flagged => Ok(true),
+        Ok(_) => Ok(false),
+        Err(err) => {
+            let permanent = is_client_turn_conflict(&err)
+                || err.downcast_ref::<PermanentRunNoticeError>().is_some();
+            if let Some(failures) = store.record_run_notice_failure(
+                session_id,
+                &notices[0].client_turn_id,
+                &err.to_string(),
+                permanent,
+                now_ms(),
+            )? {
+                if failures == 1 {
+                    eprintln!(
+                        "orx up: run notices: batch {}: {err}",
+                        notices[0].client_turn_id
+                    );
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+}
+
 /// Returns the chats whose turn slot was taken; whoever holds it reports `chat.busy` false on release.
 async fn process_run_notices(
     chat: &Arc<ChatHost>,
     store: Store,
-    data_dir_move_in_progress: &std::sync::atomic::AtomicBool,
+    data_dir_move_in_progress: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<String>> {
     let mut held = Vec::new();
     if data_dir_move_in_progress.load(std::sync::atomic::Ordering::SeqCst) {
@@ -11232,74 +12976,51 @@ async fn process_run_notices(
             continue;
         }
         let flagged = notices[0].is_flag_wake();
-        if flagged
-            && store
-                .get_chat_turn_by_client_id(&session_id, &notices[0].client_turn_id)?
-                .is_none()
+        if store
+            .get_chat_turn_by_client_id(&session_id, &notices[0].client_turn_id)?
+            .is_none()
         {
-            chat.compact_before_wake(&session_id).await;
-        }
-        match send_run_notice_batch(chat, &session_id, &notices, guard).await {
-            Ok(submission @ (TurnSubmission::Started(_) | TurnSubmission::Existing(_))) => {
-                if let Some(turn) =
-                    store.get_chat_turn_by_client_id(&session_id, &notices[0].client_turn_id)?
-                {
-                    if !flagged && turn.delivery_state == "accepted" {
-                        store.mark_run_notice_batch_delivered(
-                            &session_id,
-                            &notices[0].client_turn_id,
-                            now_ms(),
-                        )?;
-                    } else if (flagged && turn.delivery_state == "accepted")
-                        || turn.state == "interrupted"
-                        || (turn.state == "failed" && turn.delivery_state == "unknown")
-                    {
-                        let reason = if flagged && turn.delivery_state == "accepted" {
-                            crate::store::FLAG_DELIVERY_UNCONFIRMED
-                        } else if turn.state == "interrupted" {
-                            "Notice delivery was interrupted before confirmation"
-                        } else {
-                            turn.error_message
-                                .as_deref()
-                                .unwrap_or("Notice delivery could not be confirmed")
+            if let Some(plan) = chat.plan_resume_compaction(&store, &session_id, flagged) {
+                let session = session_id.clone();
+                let moving = data_dir_move_in_progress.clone();
+                match chat
+                    .spawn_resume_compaction(plan, guard, move |chat, mut guard| async move {
+                        if moving.load(std::sync::atomic::Ordering::SeqCst) {
+                            guard.release().await;
+                            return;
+                        }
+                        let notices = match Store::open()
+                            .and_then(|store| store.run_notice_batch(&session))
+                        {
+                            Ok(notices) if !notices.is_empty() => notices,
+                            Ok(_) => {
+                                guard.release().await;
+                                return;
+                            }
+                            Err(err) => {
+                                eprintln!("orx up: run notices: {err}");
+                                guard.release().await;
+                                return;
+                            }
                         };
-                        store.record_run_notice_failure(
-                            &session_id,
-                            &notices[0].client_turn_id,
-                            reason,
-                            true,
-                            now_ms(),
-                        )?;
-                    } else {
+                        if let Err(err) =
+                            deliver_run_notice_batch(&chat, &session, &notices, guard).await
+                        {
+                            eprintln!("orx up: run notices: {err}");
+                        }
+                    })
+                    .await
+                {
+                    Ok(()) => {
+                        held.push(session_id);
                         continue;
                     }
-                    // Reconciling an existing reply releases a reservation without emitting busy.
-                    if matches!(submission, TurnSubmission::Existing(_)) {
-                        held.push(session_id);
-                    }
+                    Err(returned_guard) => guard = returned_guard,
                 }
             }
-            Ok(TurnSubmission::NotStarted) if flagged => held.push(session_id),
-            Ok(_) => {}
-            Err(err) => {
-                let permanent = is_client_turn_conflict(&err)
-                    || err.downcast_ref::<PermanentRunNoticeError>().is_some();
-                if let Some(failures) = store.record_run_notice_failure(
-                    &session_id,
-                    &notices[0].client_turn_id,
-                    &err.to_string(),
-                    permanent,
-                    now_ms(),
-                )? {
-                    if failures == 1 {
-                        eprintln!(
-                            "orx up: run notices: batch {}: {err}",
-                            notices[0].client_turn_id
-                        );
-                    }
-                    held.push(session_id);
-                }
-            }
+        }
+        if deliver_run_notice_batch(chat, &session_id, &notices, guard).await? {
+            held.push(session_id);
         }
     }
     Ok(held)
@@ -11368,9 +13089,7 @@ pub async fn keep_turn_leases(
         }
         stop_turns_whose_lease_was_lost(&chat).await;
         let Ok(store) = Store::open() else { continue };
-        if let Err(err) =
-            news::deliver_news(&chat, store, Some(data_dir_move_in_progress.as_ref())).await
-        {
+        if let Err(err) = news::deliver_news(&chat, store, Some(&data_dir_move_in_progress)).await {
             eprintln!("orx up: news watcher: {err}");
         }
     }
@@ -11391,6 +13110,9 @@ enum StopMode {
     /// Cut short by a quit, without waiting on the agent: shutdown kills it next and the
     /// next start resumes the turn.
     Shutdown,
+    /// Stopped like `User`, and only while turn `.0` still holds the slot: a takeover queued
+    /// behind it must never stop the turn it starts itself.
+    TakeOver(String),
 }
 
 /// A turn whose lease another claim reaped stops here and is recorded as cut
@@ -11405,7 +13127,7 @@ async fn stop_turns_whose_lease_was_lost(chat: &Arc<ChatHost>) {
     if lost.is_empty() {
         return;
     }
-    if let Err(error) = chat.reconcile_expired_turn_leases() {
+    if let Err(error) = chat.reconcile_expired_turn_leases().await {
         eprintln!("orx up: could not reconcile chat turns whose lease was lost: {error}");
     }
 }
@@ -12210,7 +13932,6 @@ mod cap_tests {
                 context_usage_json: None,
                 bootstrap_context: None,
                 goal: None,
-                autonomy: None,
                 active_leaf_id: None,
                 side_parent_session_id: None,
                 side_parent_leaf_id: None,
@@ -12323,7 +14044,6 @@ mod cap_tests {
             context_usage_json: None,
             bootstrap_context: None,
             goal: None,
-            autonomy: None,
             active_leaf_id: None,
             side_parent_session_id: None,
             side_parent_leaf_id: None,
@@ -12401,7 +14121,6 @@ mod cap_tests {
             context_usage_json: Some("{\"usedTokens\":9000}".into()),
             bootstrap_context: None,
             goal: None,
-            autonomy: None,
             active_leaf_id: None,
             side_parent_session_id: None,
             side_parent_leaf_id: None,
@@ -12841,6 +14560,36 @@ mod cap_tests {
     }
 
     #[test]
+    fn tool_upsert_accepts_string_input_after_targets() {
+        let part = |input: Value| WirePart {
+            id: "status".into(),
+            kind: "tool".into(),
+            text: None,
+            tool: Some("shell".into()),
+            state: Some(WireToolState {
+                status: "running".into(),
+                input: Some(input),
+                output: None,
+                error: None,
+                title: None,
+            }),
+            prompt: None,
+            phase: None,
+            children: Vec::new(),
+            orx: None,
+        };
+        let mut parts = vec![part(json!({
+            "command": "orx exp status $id",
+            "experimentTargetIds": ["11111111-1111-1111-1111-111111111111"]
+        }))];
+
+        upsert_preserving_children(&mut parts, part(json!("{\"command\":\"orx exp")));
+
+        let input = parts[0].state.as_ref().unwrap().input.as_ref().unwrap();
+        assert_eq!(input, &json!("{\"command\":\"orx exp"));
+    }
+
+    #[test]
     fn later_marker_replaces_heuristic_targets() {
         let target = "11111111-1111-1111-1111-111111111111";
         let mentioned = "22222222-2222-2222-2222-222222222222";
@@ -12994,7 +14743,7 @@ mod bridge_tests {
         let session = format!("ses_{}", uuid::Uuid::new_v4());
         let input = || json!({"command": "rm -rf ~"});
         assert!(host
-            .request_permission(&session, "guess", "Bash", input())
+            .request_permission(&session, "guess", "Bash", input(), None)
             .await
             .is_err());
 
@@ -13002,13 +14751,13 @@ mod bridge_tests {
         let live = host.mint_gate_token(&session, false, false);
         for token in ["guess", stale.as_str()] {
             assert!(host
-                .request_permission(&session, token, "Bash", input())
+                .request_permission(&session, token, "Bash", input(), None)
                 .await
                 .is_err());
         }
 
         let ended = host
-            .request_permission(&session, &live, "Bash", input())
+            .request_permission(&session, &live, "Bash", input(), None)
             .await
             .unwrap();
         assert_eq!(serde_json::to_value(ended).unwrap()["behavior"], "deny");
@@ -13029,8 +14778,14 @@ mod bridge_tests {
                 let host = host.clone();
                 let session = session.clone();
                 async move {
-                    host.request_permission(&session, &token, "Bash", json!({"command": "ls"}))
-                        .await
+                    host.request_permission(
+                        &session,
+                        &token,
+                        "Bash",
+                        json!({"command": "ls"}),
+                        None,
+                    )
+                    .await
                 }
             });
             if turn_ends {
@@ -13060,7 +14815,7 @@ mod bridge_tests {
             let session = session.clone();
             let questions = json!({"questions": [question("First?"), question("Second?")]});
             async move {
-                host.request_permission(&session, &token, "AskUserQuestion", questions)
+                host.request_permission(&session, &token, "AskUserQuestion", questions, None)
                     .await
             }
         });
@@ -13097,6 +14852,212 @@ mod bridge_tests {
         assert!(!host.has_pending_permission(&session));
     }
 
+    /// Holds `tool_use`'s approval on `host` until `host` shows its card.
+    async fn post_held(
+        host: &Arc<ChatHost>,
+        session: &str,
+        token: &str,
+        tool_use: &str,
+    ) -> tokio::task::JoinHandle<Result<PermissionDecision>> {
+        let held = tokio::spawn({
+            let (host, session, token, tool_use) = (
+                host.clone(),
+                session.to_string(),
+                token.to_string(),
+                tool_use.to_string(),
+            );
+            async move {
+                host.request_permission(
+                    &session,
+                    &token,
+                    "Bash",
+                    json!({"command": "rm -r build"}),
+                    Some(&tool_use),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !host.has_pending_permission(session) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the card is shown");
+        held
+    }
+
+    fn cards(session: &str) -> Vec<WirePrompt> {
+        Store::open()
+            .unwrap()
+            .list_chat_messages(session)
+            .unwrap()
+            .into_iter()
+            .flat_map(|message| serde_json::from_str::<Vec<WirePart>>(&message.parts_json).unwrap())
+            .filter_map(|part| part.prompt)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_approval_posted_again_after_a_restart_is_answered_on_its_first_card() {
+        let session = format!("ses_{}", uuid::Uuid::new_v4());
+        let tool_use = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+        let before = Arc::new(test_host());
+        let token = before.mint_gate_token(&session, false, false);
+        before
+            .turns
+            .lock()
+            .await
+            .insert(session.clone(), TurnState::Reserved { turn_id: None });
+        // The first server goes away with the request held, as a restart leaves it.
+        let _cut = post_held(&before, &session, &token, &tool_use).await;
+
+        let after = Arc::new(test_host());
+        after.restore_gate_token(&session, &token, false, false);
+        after
+            .turns
+            .lock()
+            .await
+            .insert(session.clone(), TurnState::Reserved { turn_id: None });
+        let reposted = post_held(&after, &session, &token, &tool_use).await;
+        let shown = cards(&session);
+        assert_eq!(shown.len(), 1);
+        assert!(!shown[0].resolved);
+
+        let allowed = json!({"command": "rm -r build"});
+        after
+            .settle_permission(
+                shown[0].native_id.as_deref().unwrap(),
+                PermissionDecision::Allow {
+                    updated_input: Some(allowed.clone()),
+                },
+            )
+            .unwrap();
+        let decision = serde_json::to_value(reposted.await.unwrap().unwrap()).unwrap();
+        assert_eq!(decision["behavior"], "allow");
+        assert_eq!(decision["updatedInput"], allowed);
+    }
+
+    #[tokio::test]
+    async fn an_approval_answered_while_orx_restarted_is_reported_lost() {
+        let session = format!("ses_{}", uuid::Uuid::new_v4());
+        let tool_use = format!("toolu_{}", uuid::Uuid::new_v4().simple());
+        let host = Arc::new(test_host());
+        let token = host.mint_gate_token(&session, false, false);
+        host.turns
+            .lock()
+            .await
+            .insert(session.clone(), TurnState::Reserved { turn_id: None });
+        let first = post_held(&host, &session, &token, &tool_use).await;
+        let prompt_id = format!("perm_{tool_use}");
+        mark_prompt_resolved(
+            &host.msg_write,
+            &session,
+            &prompt_id,
+            Some(&answer(&[], true, None)),
+        )
+        .unwrap();
+        first.abort();
+
+        let decision = host
+            .request_permission(&session, &token, "Bash", json!({}), Some(&tool_use))
+            .await
+            .unwrap();
+        let decision = serde_json::to_value(decision).unwrap();
+        assert_eq!(decision["behavior"], "deny");
+        assert!(decision["message"].as_str().unwrap().contains("restarted"));
+        assert_eq!(cards(&session).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_approval_posted_before_its_turn_resumes_waits_for_it() {
+        let store = Store::open().unwrap();
+        let project = TurnCtx::test_stub().project;
+        let _ = store.create_local_project(&project);
+        let mut session = bare_session();
+        session.id = format!("ses_{}", uuid::Uuid::new_v4());
+        session.project_id = project.id;
+        store.create_chat_session(&session).unwrap();
+        let turn = crate::store::StoredChatTurn {
+            id: format!("turn-{}", session.id),
+            session_id: session.id.clone(),
+            user_message_id: None,
+            assistant_message_id: format!("answer-{}", session.id),
+            client_turn_id: format!("client-{}", session.id),
+            request_hash: "task".into(),
+            prepared_input: "task".into(),
+            flag_input: None,
+            settings_json: "{}".into(),
+            state: "running".into(),
+            delivery_state: "accepted".into(),
+            attempt_count: 1,
+            next_retry_at: None,
+            error_kind: None,
+            error_message: None,
+            recovery_action: None,
+            recovered_by_turn_id: None,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+        store.admit_chat_turn(None, &turn).unwrap();
+
+        let host = Arc::new(test_host());
+        let token = host.mint_gate_token(&session.id, false, false);
+        let ask = |tool_use: &str| {
+            let (host, session, token, tool_use) = (
+                host.clone(),
+                session.id.clone(),
+                token.clone(),
+                tool_use.to_string(),
+            );
+            tokio::spawn(async move {
+                host.request_permission(
+                    &session,
+                    &token,
+                    "Bash",
+                    json!({"command": "rm x"}),
+                    Some(&tool_use),
+                )
+                .await
+            })
+        };
+        // A running turn with no checkpoint will not resume: its approval ends at once.
+        let decision = ask("toolu_unresumable").await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(decision).unwrap()["behavior"], "deny");
+
+        store
+            .write_chat_turn_checkpoint(crate::store::TurnCheckpointWrite::Set {
+                turn_id: &turn.id,
+                keep_id: "keeper",
+                offset: 0,
+                state_json: "{}",
+            })
+            .unwrap();
+        let waiting = ask("toolu_resuming");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished());
+        host.turns
+            .lock()
+            .await
+            .insert(session.id.clone(), TurnState::Reserved { turn_id: None });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !host.has_pending_permission(&session.id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        host.settle_permission(
+            "perm_toolu_resuming",
+            PermissionDecision::Allow {
+                updated_input: None,
+            },
+        )
+        .unwrap();
+        let decision = serde_json::to_value(waiting.await.unwrap().unwrap()).unwrap();
+        assert_eq!(decision["behavior"], "allow");
+    }
+
     #[tokio::test]
     async fn while_idle_refuses_a_running_session_and_runs_otherwise() {
         let host = test_host();
@@ -13123,9 +15084,9 @@ mod bridge_tests {
             .lock()
             .await
             .insert("busy".into(), TurnState::Reserved { turn_id: None });
-        assert!(!host.stop_admitting_if_idle().await);
+        assert!(!host.stop_admitting_unless_restart_stops().await);
         host.turns.lock().await.clear();
-        assert!(host.stop_admitting_if_idle().await);
+        assert!(host.stop_admitting_unless_restart_stops().await);
         assert!(!host.claim_durable_turn("next"));
     }
 
@@ -13460,13 +15421,110 @@ mod bridge_tests {
             context_usage_json: None,
             bootstrap_context: None,
             goal: None,
-            autonomy: None,
             active_leaf_id: None,
             side_parent_session_id: None,
             side_parent_leaf_id: None,
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn orx_compacts_a_large_chat_it_resumes_only_once_its_cache_went_cold() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let host = Arc::new(test_host());
+        let store = Store::open().unwrap();
+        let compactions = |id: &str| {
+            store
+                .list_chat_messages(id)
+                .unwrap()
+                .iter()
+                .filter(|message| message.parts_json.contains(COMPACTED_TOOL))
+                .count()
+        };
+        for (id, used, warmed_ago_ms) in [
+            ("cold", 200_000, 301_000),
+            ("warm", 200_000, 1_000),
+            ("small", 199_999, 301_000),
+        ] {
+            let warmed_at = now_ms() - warmed_ago_ms;
+            let usage = format!(
+                r#"{{"usedTokens":{used},"cacheTtlSecs":300,"cacheWarmedAt":{warmed_at}}}"#
+            );
+            let mut session = bare_session();
+            session.id = id.into();
+            store.create_chat_session(&session).unwrap();
+            store.set_chat_session_context_usage(id, &usage).unwrap();
+            for (message, role, parent) in [("u", "user", None), ("a", "assistant", Some("u"))] {
+                store
+                    .upsert_chat_message_on_branch(&StoredChatMessage {
+                        id: format!("{id}-{message}"),
+                        session_id: id.into(),
+                        role: role.into(),
+                        parts_json: serde_json::to_string(&vec![WirePart::text("text", "hi")])
+                            .unwrap(),
+                        created_at: warmed_at,
+                        completed_at: Some(warmed_at),
+                        parent_id: parent.map(|parent| format!("{id}-{parent}")),
+                        base_native_session_id: None,
+                        result_native_session_id: None,
+                        result_native_message_id: None,
+                        native_harness: None,
+                    })
+                    .unwrap();
+            }
+        }
+        assert!(host.plan_resume_compaction(&store, "warm", false).is_none());
+        assert!(host
+            .plan_resume_compaction(&store, "small", false)
+            .is_none());
+        let plan = host
+            .plan_resume_compaction(&store, "cold", false)
+            .expect("cold large chat should plan compaction");
+        let guard = TurnGuard::claim_idle(&host, "cold", TurnState::Reserved { turn_id: None })
+            .await
+            .unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        host.spawn_resume_compaction(plan, guard, move |_host, mut guard| async move {
+            guard.release().await;
+            let _ = done_tx.send(());
+        })
+        .await
+        .ok()
+        .expect("compaction should spawn");
+        // The compaction runs in the background while keeping the turn slot busy.
+        assert!(host.is_busy("cold").await);
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("resume callback runs after compaction settles")
+            .unwrap();
+        assert_eq!(compactions("cold"), 1);
+        assert_eq!(compactions("warm"), 0);
+        assert_eq!(compactions("small"), 0);
+        // The compaction failed (project missing), writing a fresh assistant error row,
+        // yet the expired cache clock must stay cold rather than resetting to now.
+        let plan = host
+            .plan_resume_compaction(&store, "cold", false)
+            .expect("a failed compaction row must not reset the cache clock");
+        let guard = TurnGuard::claim_idle(&host, "cold", TurnState::Reserved { turn_id: None })
+            .await
+            .unwrap();
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+        host.spawn_resume_compaction(plan, guard, move |_host, mut guard| async move {
+            guard.release().await;
+            let _ = stopped_tx.send(());
+        })
+        .await
+        .ok()
+        .expect("second compaction should spawn");
+        assert!(host.interrupt("cold").await.unwrap());
+        assert!(!host.is_busy("cold").await);
+        assert!(
+            stopped_rx.await.is_err(),
+            "Stop cancels the resume callback when aborting compaction"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -13635,7 +15693,6 @@ mod bridge_tests {
                 permission_mode: None,
                 reasoning_level: None,
             },
-            None,
         )
         .await
         .unwrap();
@@ -13685,6 +15742,13 @@ mod bridge_tests {
                 let host = Arc::new(test_host());
                 let store = Store::open().unwrap();
                 let acp = crate::local::acp::presets().remove(0).launch;
+                let models = json!([{"id": "target-model", "contextWindow": 200_000}]);
+                let entries = ["claude-code", "codex", "opencode"]
+                    .map(|id| json!({"id": id, "models": models}));
+                *host.harnesses.lock().await = Some((
+                    std::time::Instant::now(),
+                    json!({ "harnesses": entries }),
+                ));
                 for source in ["claude-code", "codex", "opencode", acp.id.as_str()] {
                     for target in ["claude-code", "codex", "opencode"] {
                         if source == target {
@@ -13741,7 +15805,7 @@ mod bridge_tests {
                             reasoning_level: None,
                         };
                         let switched = host
-                            .set_agent(&session.id, agent.clone(), Some(200_000))
+                            .set_agent(&session.id, agent.clone())
                             .await
                             .unwrap();
                         assert_eq!(switched.harness, target);
@@ -13796,7 +15860,7 @@ mod bridge_tests {
                                 .contains("Preserve the parser API.")
                         );
                         let same = host
-                            .set_agent(&session.id, agent.clone(), None)
+                            .set_agent(&session.id, agent.clone())
                             .await
                             .unwrap();
                         assert_eq!(
@@ -13832,7 +15896,7 @@ mod bridge_tests {
                             reasoning_level: None,
                         };
                         let back = host
-                            .set_agent(&session.id, source_agent.clone(), Some(200_000))
+                            .set_agent(&session.id, source_agent.clone())
                             .await
                             .unwrap();
                         assert_eq!(back.native_session_id, session.native_session_id);
@@ -13947,12 +16011,12 @@ mod bridge_tests {
 
                         if source == "codex" && target == "claude-code" {
                             host.set_plan_mode(&session.id, true).await.unwrap();
-                            let claude = host.set_agent(&session.id, agent.clone(), None).await.unwrap();
+                            let claude = host.set_agent(&session.id, agent.clone()).await.unwrap();
                             assert_eq!(claude.permission_mode.as_deref(), Some("plan"));
                             assert!(!claude.plan_mode);
                             host.set_permission_mode(&session.id, "auto").await.unwrap();
                             let codex = host
-                                .set_agent(&session.id, source_agent, None)
+                                .set_agent(&session.id, source_agent)
                                 .await
                                 .unwrap();
                             assert!(!codex.plan_mode);
@@ -13962,7 +16026,7 @@ mod bridge_tests {
 
                         store.set_chat_session_active_leaf(&session.id, None).unwrap();
                         store.set_chat_session_native_id(&session.id, None).unwrap();
-                        let empty = host.set_agent(&session.id, agent, None).await.unwrap();
+                        let empty = host.set_agent(&session.id, agent).await.unwrap();
                         assert!(empty.native_session_id.is_none());
                         assert!(!handoff::context(&store, &empty, None, None, None).unwrap().contains("Original plan."));
                     }
@@ -14106,9 +16170,7 @@ mod bridge_tests {
                             permission_mode: None,
                             reasoning_level: None,
                         };
-                        host.set_agent(&session.id, agent.clone(), None)
-                            .await
-                            .unwrap();
+                        host.set_agent(&session.id, agent.clone()).await.unwrap();
                         if action.starts_with("recover") {
                             host.set_agent(
                                 &session.id,
@@ -14116,7 +16178,6 @@ mod bridge_tests {
                                     harness: session.harness.clone(),
                                     ..agent
                                 },
-                                None,
                             )
                             .await
                             .unwrap();
@@ -14613,7 +16674,6 @@ mod run_wakeup_tests {
                 context_usage_json: None,
                 bootstrap_context: None,
                 goal: None,
-                autonomy: None,
                 active_leaf_id: None,
                 side_parent_session_id: None,
                 side_parent_leaf_id: None,
@@ -14797,7 +16857,7 @@ mod run_wakeup_tests {
         };
         let (outbox, phase) = child.split_once(':').unwrap();
         let store = Store::open().unwrap();
-        let moving = std::sync::atomic::AtomicBool::new(false);
+        let moving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let insert = |dedupe: &str, body: &str| {
             if outbox == "flag_wakes" {
                 store
@@ -15087,7 +17147,7 @@ mod run_wakeup_tests {
 
     async fn settle_run_notices(
         chat: &Arc<ChatHost>,
-        moving: &std::sync::atomic::AtomicBool,
+        moving: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
         process_run_notices(chat, Store::open()?, moving).await?;
         if !chat.busy_sessions().await.is_empty() {
@@ -15112,6 +17172,7 @@ mod run_wakeup_tests {
             let output = crate::process::command(std::env::current_exe().unwrap())
                 .args(["--exact", "local::chat::run_wakeup_tests::outbox_wakes_on_idle_and_bus_and_retires_or_retries_delivery_failures", "--nocapture"])
                 .env(CHILD, "1").env("ORX_DATA_DIR", &dir).env("ORX_NO_TELEMETRY", "1")
+                .env("ORX_WATCH_WITH", "claude-code")
                 .output().unwrap();
             assert!(
                 output.status.success(),
@@ -15152,7 +17213,7 @@ mod run_wakeup_tests {
             .unwrap();
         store.upsert_run(&run("done")).unwrap();
         let restarted = notice_host();
-        let moving = std::sync::atomic::AtomicBool::new(false);
+        let moving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let count_turns = || {
             store
                 .begin()
@@ -15206,6 +17267,7 @@ for line in sys.stdin:
         custom.id = format!("acp:{}", uuid::Uuid::new_v4());
         crate::local::acp::save(custom, true).unwrap();
 
+        store.set_chat_report_enabled("other", true, 1).unwrap();
         let tx = store.begin().unwrap();
         tx.execute(
             "UPDATE chat_sessions SET harness = ?1, model = 'fixture-model' WHERE id = 'other'",
@@ -15228,7 +17290,7 @@ for line in sys.stdin:
         let watcher = tokio::spawn(watch_run_notices(
             restarted.clone(),
             bus.subscribe(),
-            Arc::new(moving),
+            moving,
             Arc::new(Mutex::new(())),
         ));
         tokio::task::yield_now().await;
@@ -15258,6 +17320,13 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(count_turns(), baseline + 1);
         assert!(store.run_notice_batch("other").unwrap().is_empty());
+        assert!(
+            store
+                .chat_report("other")
+                .unwrap()
+                .is_some_and(|report| report.turn_due_at.is_some()),
+            "delivered results make the chat's report due once its reaction ends"
+        );
         restarted.interrupt("other").await.unwrap();
         store
             .insert_run_notice("run_x", "other", "notify", "bus", "bus result", 1)
@@ -15317,7 +17386,7 @@ for line in sys.stdin:
         bus.publish(crate::engine::bus::RunEvent::Notices {
             chats: vec!["other".into()],
         });
-        let not_moving = std::sync::atomic::AtomicBool::new(false);
+        let not_moving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         process_run_notices(&restarted, Store::open().unwrap(), &not_moving)
             .await
             .unwrap();
@@ -15418,7 +17487,7 @@ for line in sys.stdin:
         assert_eq!(reused[0].id, old_id);
         assert_ne!(reused[0].client_turn_id, old_client);
         let before = count_turns();
-        let moving = std::sync::atomic::AtomicBool::new(false);
+        let moving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         settle_run_notices(&restarted, &moving).await.unwrap();
         assert_eq!(count_turns(), before + 1);
         assert!(store.run_notice_batch("other").unwrap().is_empty());
@@ -15771,7 +17840,7 @@ for line in sys.stdin:
         let store = Store::open().unwrap();
         let mut ctx = TurnCtx::test_stub();
         ctx.durable = true;
-        store.put_chat_session(&ctx.session_id, &ctx.harness, None);
+        store.put_chat_session(&ctx.session_id, &ctx.harness);
         store.put_chat_turn(&ctx.session_id, &ctx.turn_id, "running", now_ms());
         ctx.persist_delivery(DeliveryState::Unknown).unwrap();
 
@@ -15813,13 +17882,13 @@ for line in sys.stdin:
 
     #[test]
     fn prepared_attachment_paths_rebase_after_data_directory_moves() {
-        let input =
-            "<attached-files>\n- paper — /old/data/chat-attachments/file.pdf\n</attached-files>";
+        let input = "<attached-files>\n- paper — /old/data/chat-attachments/file.pdf\n- image.png — /old/data/chat-attachments/3f8fc1977462/image.png\n</attached-files>";
         let rebased = rebase_prepared_attachment_paths(input);
+        let dir = attachments_dir().unwrap();
+        assert!(rebased.contains(&dir.join("file.pdf").display().to_string()));
         assert!(rebased.contains(
-            &attachments_dir()
-                .unwrap()
-                .join("file.pdf")
+            &dir.join("3f8fc1977462")
+                .join("image.png")
                 .display()
                 .to_string()
         ));
@@ -15848,6 +17917,7 @@ for line in sys.stdin:
                 dispatch_attempts: 0,
                 dispatch_error: None,
                 next_retry_at: None,
+                agent: None,
             }]),
         );
 
@@ -16108,7 +18178,7 @@ for line in sys.stdin:
             idle().await;
             let (_route, mut rx) = claude.take_continuation("resumes").await.unwrap();
             let mut texts = Vec::new();
-            while let Ok(TurnEvent::Line(line)) = rx.try_recv() {
+            while let Ok(TurnEvent::Line(line, _)) = rx.try_recv() {
                 texts.extend(line["message"]["content"][0]["text"].as_str().map(str::to_string));
             }
             assert_eq!(texts, ["UNSTORED"]);
@@ -16280,6 +18350,8 @@ for line in sys.stdin:
         if !crate::config::in_test_child(&[]) {
             return;
         }
+        // The first kept child builds orx-host, which the turns' timeouts must not count.
+        orx_test_support::host_binaries();
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let store = Store::open().unwrap();
             let root = crate::store::data_dir();
@@ -16532,8 +18604,8 @@ done
                 permission_mode: None,
                 reasoning_level: None,
             };
-            chat.set_agent("chat", agent("codex"), None).await.unwrap();
-            let back = chat.set_agent("chat", agent("claude-code"), None).await.unwrap();
+            chat.set_agent("chat", agent("codex")).await.unwrap();
+            let back = chat.set_agent("chat", agent("claude-code")).await.unwrap();
             assert_eq!(back.native_session_id.as_deref(), Some("s10"));
             assert_eq!(back.native_fork_at.as_deref(), Some("s10-a1"));
 
@@ -16568,8 +18640,8 @@ done
                     forget_message(&id);
                 }
             }
-            chat.set_agent("chat", agent("codex"), None).await.unwrap();
-            let back = chat.set_agent("chat", agent("claude-code"), None).await.unwrap();
+            chat.set_agent("chat", agent("codex")).await.unwrap();
+            let back = chat.set_agent("chat", agent("claude-code")).await.unwrap();
             assert_eq!(back.native_session_id, None);
             assert_eq!(back.native_fork_at, None);
             send("turn eleven").await;
@@ -16646,6 +18718,61 @@ done
     }
 
     #[test]
+    fn a_hand_off_leaves_a_turn_without_a_checkpoint_for_the_next_start_to_resume() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let store = Store::open().unwrap();
+            let host = Arc::new(ChatHost::new(
+                Arc::new(crate::local::opencode::AgentHost::new(None)),
+                Arc::new(crate::local::codex::CodexHost::new()),
+                Arc::new(crate::local::claude::ClaudeHost::new()),
+            ));
+            let session_id = "handed-off-chat";
+            session(&store, session_id);
+            assert!(host.claim_durable_turn(session_id));
+            let turn = crate::store::StoredChatTurn {
+                id: "turn-unchecked".into(),
+                session_id: session_id.into(),
+                user_message_id: None,
+                assistant_message_id: "answer-unchecked".into(),
+                client_turn_id: "client-unchecked".into(),
+                request_hash: "task".into(),
+                prepared_input: "task".into(),
+                flag_input: None,
+                settings_json: "{}".into(),
+                state: "running".into(),
+                delivery_state: "not_sent".into(),
+                attempt_count: 1,
+                next_retry_at: None,
+                error_kind: None,
+                error_message: None,
+                recovery_action: None,
+                recovered_by_turn_id: None,
+                created_at: now_ms(),
+                updated_at: now_ms(),
+            };
+            store.admit_chat_turn(None, &turn).unwrap();
+            host.turns.lock().await.insert(
+                session_id.into(),
+                TurnState::Active(ActiveTurn {
+                    handle: tokio::spawn(std::future::pending()),
+                    message_id: turn.assistant_message_id.clone(),
+                    turn_id: turn.id.clone(),
+                }),
+            );
+
+            host.hand_off().await;
+
+            let resumable = store.chat_turns_to_resume().unwrap();
+            assert_eq!(resumable.len(), 1, "{resumable:?}");
+            assert_eq!(resumable[0].id, turn.id);
+            assert_eq!(resumable[0].recovery_action.as_deref(), Some("retry"));
+        });
+    }
+
+    #[test]
     fn stop_for_shutdown_stops_active_and_retrying_turns_while_preserving_continue_recovery() {
         if !crate::config::in_test_child(&[]) {
             return;
@@ -16717,7 +18844,7 @@ done
             assert!(!host.is_busy(session_id).await);
             assert!(!store.chat_turn_leased(session_id).unwrap());
 
-            reconcile_unfinished_turns(&store).unwrap();
+            adopt_kept_work(&host, true).await.unwrap();
             let stored = store.get_chat_turn(session_id, &turn.id).unwrap().unwrap();
             assert_eq!(stored.state, "failed");
             assert_eq!(stored.recovery_action.as_deref(), Some("continue"));
@@ -16847,7 +18974,7 @@ done
             assert!(host.renew_turn_leases().is_empty());
 
             stall();
-            host.reconcile_expired_turn_leases().unwrap();
+            host.reconcile_expired_turn_leases().await.unwrap();
             assert!(host.renew_turn_leases().is_empty());
 
             stall();
@@ -16886,6 +19013,7 @@ done
                 dispatch_attempts: 0,
                 dispatch_error: None,
                 next_retry_at: None,
+                agent: None,
                 orx: Vec::new(),
             };
             store
@@ -16941,6 +19069,7 @@ done
             dispatch_attempts: crate::local::harness::ORX_MAX_RETRIES + 1,
             dispatch_error: Some("connection refused".into()),
             next_retry_at: None,
+            agent: None,
         };
 
         let reset = reset_exhausted_queued_message(&message).unwrap();
@@ -16968,10 +19097,10 @@ done
             .collect()
     }
 
-    /// Chat `owner` at `autonomy` on an agent that ends every turn having done nothing, and a
+    /// Chat `owner` on an agent that ends every turn having done nothing, and a
     /// running run it launched with one flag raised.
-    fn quiet_agent_chat(store: &Store, autonomy: Option<&str>) -> StoredRun {
-        quiet_agent(store, autonomy);
+    fn quiet_agent_chat(store: &Store) -> StoredRun {
+        quiet_agent(store);
         let run = run("running");
         store.upsert_run(&run).unwrap();
         let body = json!({"id": "f1", "source": "tripwire", "kind": "error", "fingerprint": "error:boom",
@@ -16984,7 +19113,7 @@ done
         run
     }
 
-    fn quiet_agent(store: &Store, autonomy: Option<&str>) {
+    fn quiet_agent(store: &Store) {
         let repo = crate::store::data_dir().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         crate::local::git::initialize_own_repository(&repo).unwrap();
@@ -17043,8 +19172,8 @@ for line in sys.stdin:
         ];
         let tx = store.begin().unwrap();
         tx.execute(
-            "UPDATE chat_sessions SET harness = ?1, model = 'fixture-model', autonomy = ?2",
-            rusqlite::params![launch.id, autonomy],
+            "UPDATE chat_sessions SET harness = ?1, model = 'fixture-model'",
+            rusqlite::params![launch.id],
         )
         .unwrap();
         tx.execute(
@@ -17058,7 +19187,7 @@ for line in sys.stdin:
 
     /// Delivers what the outbox has until the chat goes quiet.
     async fn settle_all(host: &Arc<ChatHost>) {
-        let moving = std::sync::atomic::AtomicBool::new(false);
+        let moving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for _ in 0..6 {
             settle_run_notices(host, &moving).await.unwrap();
         }
@@ -17081,22 +19210,12 @@ for line in sys.stdin:
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn agentic_flag_wakes_explain_how_to_review_and_tune_each_source() {
-        if crate::config::in_test_child(&[]) {
-            check_flag_wake_advice(false).await;
+    async fn flag_wakes_explain_how_to_review_and_tune_each_source() {
+        if !crate::config::in_test_child(&[]) {
+            return;
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn copilot_flag_asks_explain_how_to_review_and_tune_each_source() {
-        if crate::config::in_test_child(&[]) {
-            check_flag_wake_advice(true).await;
-        }
-    }
-
-    async fn check_flag_wake_advice(copilot: bool) {
         let store = Store::open().unwrap();
-        quiet_agent(&store, copilot.then_some("copilot"));
+        quiet_agent(&store);
         let host = notice_host();
         for ended in [false, true] {
             for (source, details) in [
@@ -17123,11 +19242,6 @@ for line in sys.stdin:
                 );
 
                 let before = prompts().len();
-                if copilot {
-                    settle_all(&host).await;
-                    assert_eq!(prompts().len(), before);
-                    ask_about_flag(&store, &run);
-                }
                 if ended {
                     run.status = "done".into();
                     run.ended_at = Some(3);
@@ -17136,13 +19250,9 @@ for line in sys.stdin:
                 settle_all(&host).await;
                 let sent = prompts();
                 let review = &sent[before..];
-                assert_eq!(review.len(), if copilot { 1 } else { 2 }, "{review:#?}");
+                assert_eq!(review.len(), 2, "{review:#?}");
 
                 let wake = &review[0];
-                assert_eq!(
-                    wake.contains("The user asked you to look at a flag"),
-                    copilot
-                );
                 for prompt in review {
                     let choice = format!("orx exp flag {} --flag f1", run.id);
                     for text in [
@@ -17158,7 +19268,7 @@ for line in sys.stdin:
                         !ended
                     );
                     assert_eq!(
-                        prompt.contains("orx skill orx-experiment-runs"),
+                        prompt.contains("orx skill experiment-runs/watcher"),
                         source != "look" || !ended
                     );
                     match source {
@@ -17206,7 +19316,7 @@ for line in sys.stdin:
 
     async fn marking_done_withdraws_ask(ended: bool) {
         let store = Store::open().unwrap();
-        let mut run = quiet_agent_chat(&store, Some("copilot"));
+        let mut run = quiet_agent_chat(&store);
         if ended {
             run.status = "done".into();
             run.ended_at = Some(1);
@@ -17229,7 +19339,7 @@ for line in sys.stdin:
             return;
         }
         let store = Store::open().unwrap();
-        let run = quiet_agent_chat(&store, None);
+        let run = quiet_agent_chat(&store);
         let host = notice_host();
         let guard = TurnGuard::claim_idle(&host, "owner", TurnState::Reserved { turn_id: None })
             .await
@@ -17257,7 +19367,7 @@ for line in sys.stdin:
             return;
         }
         let store = Store::open().unwrap();
-        let run = quiet_agent_chat(&store, None);
+        let run = quiet_agent_chat(&store);
         settle_all(&notice_host()).await;
 
         let prompts = prompts();
@@ -17277,37 +19387,27 @@ for line in sys.stdin:
     #[tokio::test(flavor = "current_thread")]
     async fn a_continued_independent_flag_review_gets_its_reminder() {
         if crate::config::in_test_child(&[]) {
-            recover_flag_review("continue", false, false).await;
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_continued_copilot_ask_tracks_the_new_review_turn() {
-        if crate::config::in_test_child(&[]) {
-            recover_flag_review("continue", true, false).await;
+            recover_flag_review("continue", false).await;
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn retrying_a_flag_review_keeps_its_original_turn() {
         if crate::config::in_test_child(&[]) {
-            recover_flag_review("retry", false, false).await;
+            recover_flag_review("retry", false).await;
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn retrying_a_flag_review_after_switching_agents_tracks_the_new_turn() {
         if crate::config::in_test_child(&[]) {
-            recover_flag_review("retry", false, true).await;
+            recover_flag_review("retry", true).await;
         }
     }
 
-    async fn recover_flag_review(action: &str, copilot: bool, switched: bool) {
+    async fn recover_flag_review(action: &str, switched: bool) {
         let store = Store::open().unwrap();
-        let run = quiet_agent_chat(&store, copilot.then_some("copilot"));
-        if copilot {
-            ask_about_flag(&store, &run);
-        }
+        let run = quiet_agent_chat(&store);
         let batch = store.run_notice_batch("owner").unwrap();
         let notice = &batch[0];
         let client_turn = &notice.client_turn_id;
@@ -17373,7 +19473,7 @@ for line in sys.stdin:
         settle_all(&host).await;
 
         let sent = prompts();
-        assert_eq!(sent.len(), if copilot { 1 } else { 2 }, "{sent:#?}");
+        assert_eq!(sent.len(), 2, "{sent:#?}");
         assert_eq!(sent[0].matches(notice.body.as_str()).count(), 1);
         let continued = store
             .get_chat_turn("owner", &reply.turn_id)
@@ -17385,17 +19485,8 @@ for line in sys.stdin:
             store.flag_notice_runs_for_turn(&reply.turn_id).unwrap(),
             [run.id.as_str()]
         );
-        if copilot {
-            assert_eq!(flag(&store, &run)["state"], "waiting");
-            assert!(flag(&store, &run)["handback"].is_number());
-            assert_eq!(
-                store.run_flag_notices(&run.id).unwrap()[0].dedupe,
-                "ask:first"
-            );
-        } else {
-            assert!(sent[1].contains("Your last turn ended without settling flag f1"));
-            assert_eq!(flag(&store, &run)["state"], "kept");
-        }
+        assert!(sent[1].contains("Your last turn ended without settling flag f1"));
+        assert_eq!(flag(&store, &run)["state"], "kept");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -17404,7 +19495,7 @@ for line in sys.stdin:
             return;
         }
         let store = Store::open().unwrap();
-        let run = quiet_agent_chat(&store, None);
+        let run = quiet_agent_chat(&store);
         let carried = store.run_notice_batch("owner").unwrap();
         let tx = store.begin().unwrap();
         tx.execute(
@@ -17451,7 +19542,7 @@ for line in sys.stdin:
         }
 
         let store = Store::open().unwrap();
-        let run = quiet_agent_chat(&store, None);
+        let run = quiet_agent_chat(&store);
         let carried = store.run_notice_batch("owner").unwrap();
         store
             .record_run_notice_failure(
@@ -17501,7 +19592,7 @@ for line in sys.stdin:
         }
         if std::env::var_os(CRASH).is_some() {
             let store = Store::open().unwrap();
-            quiet_agent_chat(&store, None);
+            quiet_agent_chat(&store);
             let batch = store.run_notice_batch("owner").unwrap();
             store
                 .record_run_notice_failure(
@@ -17591,7 +19682,7 @@ for line in sys.stdin:
         let store = Store::open().unwrap();
         let run = store.get_run("run_x").unwrap().unwrap();
         let host = notice_host();
-        let moving = std::sync::atomic::AtomicBool::new(false);
+        let moving = Arc::new(std::sync::atomic::AtomicBool::new(false));
         process_run_notices(&host, Store::open().unwrap(), &moving)
             .await
             .unwrap();
@@ -17629,7 +19720,7 @@ for line in sys.stdin:
             return;
         }
         let store = Store::open().unwrap();
-        let mut run = quiet_agent_chat(&store, None);
+        let mut run = quiet_agent_chat(&store);
         run.status = "done".into();
         run.ended_at = Some(2);
         run.exit_code = Some(0);
@@ -17664,41 +19755,6 @@ for line in sys.stdin:
         assert!(prompts[2].contains("ended without settling flag f1"));
         assert!(!prompts[2].contains("--stop"), "{}", prompts[2]);
         assert_eq!(flag(&store, &run)["state"], "kept");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_copilot_flag_waits_for_the_user_after_the_turn_they_asked_for() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        let store = Store::open().unwrap();
-        let run = quiet_agent_chat(&store, Some("copilot"));
-        let host = notice_host();
-        settle_all(&host).await;
-        assert!(prompts().is_empty(), "a Copilot chat isn't woken");
-        let raised = flag(&store, &run);
-        assert_eq!(raised["state"], "waiting");
-
-        let ask = crate::store::FlagChoice {
-            run_id: run.id.clone(),
-            body: json!({"flagId": "f1", "c": "ask", "by": "user", "reason": null, "requestId": "r1"}),
-            wakes: vec![(
-                "owner".into(),
-                crate::engine::flags::wake(&run, &raised, true),
-            )],
-        };
-        assert_eq!(
-            store.record_flag_choices(&[ask], None, 3).unwrap(),
-            crate::store::Chosen::Recorded
-        );
-        settle_all(&host).await;
-        let prompts = prompts();
-        assert_eq!(prompts.len(), 1, "{prompts:#?}");
-        assert!(prompts[0].contains("The user asked you to look at a flag"));
-        let reviewed = flag(&store, &run);
-        assert_eq!(reviewed["state"], "waiting");
-        let ask = store.run_flag_events(&run.id).unwrap().pop().unwrap();
-        assert_eq!(reviewed["handback"], ask.seq);
     }
 }
 
@@ -17797,7 +19853,6 @@ mod transcript_tree_tests {
             context_usage_json: None,
             bootstrap_context: None,
             goal: Some("keep training".into()),
-            autonomy: None,
             active_leaf_id: Some("a3".into()),
             side_parent_session_id: None,
             side_parent_leaf_id: None,
@@ -18046,7 +20101,6 @@ pub(crate) mod steering_tests {
                 context_usage_json: None,
                 bootstrap_context: None,
                 goal: None,
-                autonomy: None,
                 active_leaf_id: None,
                 side_parent_session_id: None,
                 side_parent_leaf_id: None,
@@ -18227,6 +20281,226 @@ pub(crate) mod steering_tests {
         assert_eq!(queued[0]["dispatchState"], "queued");
     }
 
+    /// Parks `text` in `owner`'s queue as `id`, written with `overrides` and, for a takeover, `agent`.
+    fn park(
+        store: &Store,
+        id: &str,
+        text: &str,
+        overrides: TurnOverrides,
+        agent: Option<crate::store::StoredAgentSelection>,
+    ) {
+        let message = QueuedMessage {
+            id: id.into(),
+            client_turn_id: format!("ct_{id}"),
+            request_hash: "hash".into(),
+            text: text.into(),
+            transcript_text: None,
+            orx: Vec::new(),
+            overrides,
+            images: Vec::new(),
+            annotations: Vec::new(),
+            dispatch_attempts: 0,
+            dispatch_error: None,
+            next_retry_at: None,
+            agent,
+        };
+        store
+            .insert_queued_chat_message(&StoredQueuedChatMessage {
+                id: id.into(),
+                session_id: "owner".into(),
+                client_turn_id: message.client_turn_id.clone(),
+                request_hash: "hash".into(),
+                payload_json: serde_json::to_string(&message).unwrap(),
+                created_at: now_ms(),
+            })
+            .unwrap();
+    }
+
+    fn claude_opus() -> crate::store::StoredAgentSelection {
+        crate::store::StoredAgentSelection {
+            profile: None,
+            harness: "claude-code".into(),
+            model: Some("opus".into()),
+            service_tier: None,
+            permission_mode: None,
+            reasoning_level: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_takeover_stops_the_turn_and_runs_ahead_of_the_queue() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let host = test_host();
+        let store = Store::open().unwrap();
+        add_test_session(&store);
+        park(
+            &store,
+            "earlier",
+            "then summarize",
+            TurnOverrides::default(),
+            None,
+        );
+        host.refresh_persisted_queue("owner").unwrap();
+        // Holds the queue still, so the order can be read before anything dispatches.
+        host.exiting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        host.turns.lock().await.insert(
+            "owner".into(),
+            TurnState::Active(ActiveTurn {
+                handle: tokio::spawn(std::future::pending()),
+                message_id: "answer".into(),
+                turn_id: "turn".into(),
+            }),
+        );
+
+        let result = host
+            .take_over(
+                "owner",
+                claude_opus(),
+                "take it from here".into(),
+                TurnOverrides::default(),
+                Vec::new(),
+                Vec::new(),
+                Some("ct_takeover".into()),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.queued);
+        assert!(!host.is_busy("owner").await);
+        let order = host
+            .queued_items("owner")
+            .iter()
+            .map(|item| item["text"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["take it from here", "then summarize"]);
+        let stopped = store
+            .list_chat_messages("owner")
+            .unwrap()
+            .iter()
+            .any(|message| {
+                stored_to_wire(message)
+                    .parts
+                    .iter()
+                    .any(|part| part.tool.as_deref() == Some("interrupted"))
+            });
+        assert!(stopped, "the stopped turn leaves its marker");
+    }
+
+    #[tokio::test]
+    async fn a_takeover_switches_agents_and_the_queue_follows_on_the_new_agent() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let host = test_host();
+        let store = Store::open().unwrap();
+        add_test_session(&store);
+        let codex_settings = TurnOverrides {
+            model: Some("gpt-6.2-sol".into()),
+            reasoning_level: Some("high".into()),
+            ..Default::default()
+        };
+        let opus_settings = TurnOverrides {
+            model: Some("opus".into()),
+            ..Default::default()
+        };
+        park(
+            &store,
+            "takeover",
+            "take it from here",
+            opus_settings,
+            Some(claude_opus()),
+        );
+        park(&store, "earlier", "then summarize", codex_settings, None);
+
+        host.take_over_agent("owner", "takeover", claude_opus())
+            .await
+            .unwrap();
+
+        let session = store.get_chat_session("owner").unwrap().unwrap();
+        assert_eq!(
+            (session.harness.as_str(), session.model.as_deref()),
+            ("claude-code", Some("opus"))
+        );
+        let switched = store
+            .list_chat_messages("owner")
+            .unwrap()
+            .iter()
+            .any(|message| {
+                stored_to_wire(message)
+                    .parts
+                    .iter()
+                    .any(|part| part.tool.as_deref() == Some(handoff::SWITCH_TOOL))
+            });
+        assert!(switched, "the switch leaves its marker");
+        let models = store
+            .list_queued_chat_messages_for_session("owner")
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let message = serde_json::from_str::<QueuedMessage>(&row.payload_json).unwrap();
+                (row.id, message.overrides.model)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            models,
+            [
+                ("takeover".to_string(), Some("opus".to_string())),
+                ("earlier".to_string(), None)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steer_read_just_before_a_stop_stays_in_the_stopped_reply() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let host = test_host();
+        let store = Store::open().unwrap();
+        add_test_session(&store);
+        store
+            .upsert_chat_message_on_branch(&StoredChatMessage {
+                id: "answer".into(),
+                session_id: "owner".into(),
+                role: "assistant".into(),
+                parts_json: serde_json::to_string(&[WirePart::text("a", "Running the sweep.")])
+                    .unwrap(),
+                created_at: now_ms(),
+                completed_at: Some(now_ms()),
+                parent_id: None,
+                base_native_session_id: None,
+                result_native_session_id: None,
+                result_native_message_id: None,
+                native_harness: None,
+            })
+            .unwrap();
+
+        host.record_stop_steers(
+            "owner",
+            "answer",
+            &[steer("use the smaller model")],
+            &[],
+            &[],
+            None,
+        );
+
+        let parts = stored_to_wire(&store.get_chat_message("answer").unwrap().unwrap()).parts;
+        let shown: Vec<_> = parts
+            .iter()
+            .map(|part| (part.kind.as_str(), part.text.as_deref().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("text", "Running the sweep."),
+                ("steer", "use the smaller model")
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_pending_steer_waits_outside_the_queue_until_the_agent_reads_it() {
         if !crate::config::in_test_child(&[]) {
@@ -18286,6 +20560,11 @@ pub(crate) mod steering_tests {
         // An empty string is "unset", not a different model.
         assert!(running_settings().accept(&TurnOverrides {
             model: Some(String::new()),
+            ..TurnOverrides::default()
+        }));
+        // A turn that pinned no level runs on the agent's default, which the composer names.
+        assert!(running_settings().accept(&TurnOverrides {
+            reasoning_level: Some(crate::local::harness::REASONING_DEFAULT_ID.into()),
             ..TurnOverrides::default()
         }));
     }
@@ -18370,6 +20649,7 @@ pub(crate) mod steering_tests {
             rx,
             host: test_host(),
             session_id: "owner".into(),
+            _route: None,
         });
         tx.send(steer("go")).unwrap();
         tokio::select! {
@@ -18404,6 +20684,7 @@ pub(crate) mod steering_tests {
             rx,
             host: host.clone(),
             session_id: "owner".into(),
+            _route: None,
         };
         let turn = tokio::spawn(async move {
             let _route = route;
