@@ -152,6 +152,7 @@ list, with one-line descriptions, is printed at the end of `orx skill` output):
 - **orx-figures** — publication-quality figures in matplotlib or TikZ. Load it **before** writing any plotting code, then read the one reference for that figure type.
 - **orx-customize** — add reusable skills and LaTeX templates across projects; add model endpoints and fix how agents and providers present (`orx agents`).
 - **orx-paper** — draft a paper or preprint as LaTeX that renders and compiles to PDF.
+- **orx-writing** — prose that reads like a careful human wrote it, in English or Vietnamese: no puffery, stock AI vocabulary, em dashes or chatbot framing. Load it before drafting or revising any report, paper or long answer.
 - **orx-feedback** — report meaningful OpenResearch bugs, feature requests, and user frustration without leaking research details.
 - **orx-lit-review** — main-agent cross-corpus retrieval, source-selective follow-up policy, and paper content; the preferred starting point for academic/research queries.
 

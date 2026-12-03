@@ -135,6 +135,17 @@ const PAPER: &str = include_str!("../../agent-skills/orx-paper/SKILL.md");
 const INSTANCES: &str = include_str!("../../agent-skills/orx-instances/SKILL.md");
 const FEEDBACK: &str = include_str!("../../agent-skills/orx-feedback/SKILL.md");
 const FIGURES: &str = include_str!("../../agent-skills/orx-figures/SKILL.md");
+const WRITING: &str = include_str!("../../agent-skills/orx-writing/SKILL.md");
+const WRITING_RESOURCES: &[AgentSkillResource] = &[
+    AgentSkillResource {
+        path: "references/english.md",
+        content: include_str!("../../agent-skills/orx-writing/references/english.md"),
+    },
+    AgentSkillResource {
+        path: "references/vietnamese.md",
+        content: include_str!("../../agent-skills/orx-writing/references/vietnamese.md"),
+    },
+];
 const FIGURES_RESOURCES: &[AgentSkillResource] = &[
     AgentSkillResource {
         path: "assets/orx-chart.html",
@@ -254,6 +265,12 @@ const S_FIGURES: AgentSkill = AgentSkill {
     content: FIGURES,
     resources: FIGURES_RESOURCES,
 };
+const S_WRITING: AgentSkill = AgentSkill {
+    name: "orx-writing",
+    description: "Write and revise prose that reads like a careful human wrote it, in English or Vietnamese: no puffery, stock AI vocabulary, rule-of-three padding, \"not X but Y\" framing, em dashes, chatbot preambles or hedging boilerplate. Use before drafting or editing a report, paper, summary, README, issue or long chat answer, and when the user asks to make text sound less like AI.",
+    content: WRITING,
+    resources: WRITING_RESOURCES,
+};
 const S_LOGS: AgentSkill = AgentSkill {
     name: "orx-logs",
     description: "Locate and read persisted experiment output with `orx logs`. Invoke when inspecting run progress, debugging a run failure, or retrieving recorded configuration and measurements; use `orx-results` to interpret the findings.",
@@ -296,6 +313,7 @@ pub fn skills(set: SkillSet) -> Vec<&'static AgentSkill> {
             &S_REPORTS,
             &S_FIGURES,
             &S_PAPER,
+            &S_WRITING,
             &S_CUSTOMIZE,
             &S_LIT,
             &super::deep_research::SKILL,
@@ -314,6 +332,7 @@ pub fn skills(set: SkillSet) -> Vec<&'static AgentSkill> {
             &S_REPORTS,
             &S_FIGURES,
             &S_PAPER,
+            &S_WRITING,
             &S_CUSTOMIZE,
             &S_LIT,
             &super::deep_research::SKILL,
