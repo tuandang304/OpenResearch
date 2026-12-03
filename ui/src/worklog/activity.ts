@@ -127,6 +127,7 @@ const GUIDE_LABELS: Record<string, [done: () => string, progress: () => string]>
   "orx-python-env": [m.activity_guide_python, m.activity_guide_python_progress],
   "orx-reports": [m.activity_guide_reports, m.activity_guide_reports_progress],
   "orx-results": [m.activity_guide_results, m.activity_guide_results_progress],
+  "orx-writing": [m.activity_guide_writing, m.activity_guide_writing_progress],
 };
 
 /** A skill read or loaded: orx's own are research guides, each named for what it prepares the agent to do. */

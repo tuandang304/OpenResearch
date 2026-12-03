@@ -30,6 +30,9 @@ To add a reusable template to OpenResearch, load `orx-customize`.
 
 ## Structure
 
+Load `orx-writing` before drafting or revising the prose; reviewers notice
+machine-sounding text and discount the paper for it.
+
 `\begin{abstract}`, then `\section`/`\subsection`. Number equations you refer
 to (`\begin{equation}\label{eq:loss}`) and cite them with `\eqref{eq:loss}`;
 use the starred form for equations you never reference. Label every float and
