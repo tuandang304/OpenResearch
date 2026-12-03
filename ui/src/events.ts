@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 
 import type {
   ChatMessage,
+  ChatReport,
   ChatSession,
   ContextUsage,
   Experiment,
@@ -12,6 +13,8 @@ import type {
   EngineHost,
   QueuedMessage,
   Run,
+  SidebarCard,
+  SidebarChatTotals,
   UpdateStatus,
 } from "./api";
 import type { RunMonitorEvent } from "./runMonitor/types";
@@ -31,13 +34,17 @@ export type ChatEvent =
   | { type: "runsChanged" }
   | { type: "session"; session: ChatSession }
   | { type: "sessionDeleted"; sessionId: string }
+  /** The sidebar cards one server read changed, with the counts that read saw. */
+  | { type: "sidebar"; cards: SidebarCard[]; totals: SidebarChatTotals }
   | { type: "message"; sessionId: string; message: ChatMessage }
   | { type: "busy"; sessionId: string; busy: boolean }
   | { type: "background"; sessionId: string }
-  | { type: "usage"; sessionId: string; usage: ContextUsage }
+  | { type: "usage"; sessionId: string; usage: ContextUsage | null }
   | { type: "queued"; sessionId: string; items: QueuedMessage[] }
   /** A different fork of a turn is now the branch on screen. */
   | { type: "branch"; sessionId: string; activeLeafId: string | null }
+  /** Null while the chat has no status. */
+  | { type: "report"; sessionId: string; report: ChatReport | null }
   /** The EventSource re-connected after a drop. Chat events are edge-only (no
    * snapshot on connect), so frames emitted during the gap are lost for good —
    * subscribers must refetch whatever they render from chat events. */
@@ -396,6 +403,10 @@ export function createEvents(client: WorkspaceClient) {
             emitChat({ type: "session", session: d.session });
           }
         });
+        es.addEventListener("chat.sidebar", (e) => {
+          const d = parse<{ cards: SidebarCard[]; totals: SidebarChatTotals }>(e as MessageEvent);
+          if (Array.isArray(d?.cards) && d.totals) emitChat({ type: "sidebar", cards: d.cards, totals: d.totals });
+        });
         es.addEventListener("chat.session.deleted", (e) => {
           const d = parse<{ sessionId: string }>(e as MessageEvent);
           if (d?.sessionId) {
@@ -422,8 +433,8 @@ export function createEvents(client: WorkspaceClient) {
           if (d?.sessionId) emitChat({ type: "background", sessionId: d.sessionId });
         });
         es.addEventListener("chat.usage", (e) => {
-          const d = parse<{ sessionId: string; usage: ContextUsage }>(e as MessageEvent);
-          if (d?.sessionId && d.usage) emitChat({ type: "usage", sessionId: d.sessionId, usage: d.usage });
+          const d = parse<{ sessionId: string; usage: ContextUsage | null }>(e as MessageEvent);
+          if (d?.sessionId && d.usage !== undefined) emitChat({ type: "usage", sessionId: d.sessionId, usage: d.usage });
         });
         es.addEventListener("chat.queued", (e) => {
           const d = parse<{ sessionId: string; items: QueuedMessage[] }>(e as MessageEvent);
@@ -433,6 +444,10 @@ export function createEvents(client: WorkspaceClient) {
           const d = parse<{ sessionId: string; activeLeafId: string | null }>(e as MessageEvent);
           if (d?.sessionId)
             emitChat({ type: "branch", sessionId: d.sessionId, activeLeafId: d.activeLeafId ?? null });
+        });
+        es.addEventListener("chat.report", (e) => {
+          const d = parse<{ sessionId: string; report: ChatReport | null }>(e as MessageEvent);
+          if (d?.sessionId && d.report !== undefined) emitChat({ type: "report", sessionId: d.sessionId, report: d.report });
         });
         es.addEventListener("harness.auth", (e) => {
           const d = parse<HarnessAuthEvent>(e as MessageEvent);

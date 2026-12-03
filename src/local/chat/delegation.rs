@@ -8,8 +8,8 @@ use sha2::{Digest as _, Sha256};
 use std::sync::OnceLock;
 
 use super::{
-    attachments_dir, stored_to_wire, MessagePhase, OrxKind, OrxSource, WirePart, WirePrompt,
-    ORX_MESSAGE_PREFIX,
+    attachment_path, attachments_dir, stored_to_wire, MessagePhase, OrxKind, OrxSource, WirePart,
+    WirePrompt, ORX_MESSAGE_PREFIX,
 };
 use crate::error::{anyhow, Result};
 use crate::local::harness::{self, PermissionMode};
@@ -27,12 +27,20 @@ const ANSWER_PREVIEW_CHARS: usize = 200;
 pub const WAIT_MAX_SECONDS: u64 = 1800;
 pub const TOOL_TIMEOUT_SECONDS: u64 = WAIT_MAX_SECONDS + 60;
 
+static AGENT_KEY: OnceLock<String> = OnceLock::new();
+
+/// The key [`agent_token`] derives from; a server sets it once, before any agent starts, to
+/// the one its kept agents' tokens came from.
+pub fn set_agent_key(key: String) {
+    let _ = AGENT_KEY.set(key);
+}
+
 /// Proves which chat a call to the orx MCP server speaks for. Derived from a
-/// key that lives only in this process, so a respawned agent keeps its token
-/// and nothing needs revoking: a deleted chat's token names no chat.
+/// key a server lineage keeps while any agent it started runs, so a respawned
+/// or kept agent keeps its token and nothing needs revoking: a deleted chat's
+/// token names no chat.
 pub fn agent_token(session_id: &str) -> String {
-    static KEY: OnceLock<String> = OnceLock::new();
-    let key = KEY.get_or_init(|| format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()));
+    let key = AGENT_KEY.get_or_init(|| format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()));
     Sha256::digest(format!("{key}:{session_id}").as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -214,7 +222,6 @@ pub fn delegate_session(
         context_usage_json: None,
         bootstrap_context: None,
         goal: None,
-        autonomy: parent.autonomy.clone(),
         active_leaf_id: None,
         side_parent_session_id: (!own_worktree).then(|| parent.id.clone()),
         side_parent_leaf_id: None,
@@ -338,7 +345,7 @@ fn quote(message: &StoredChatMessage) -> Result<String> {
         let dir = attachments_dir()?;
         body.push_str("\n\nAttached files, saved on disk at:");
         for name in images {
-            body.push_str(&format!("\n- {}", dir.join(name).display()));
+            body.push_str(&format!("\n- {}", attachment_path(&dir, &name).display()));
         }
     }
     let quoted: Vec<String> = body
@@ -411,6 +418,9 @@ impl PendingPrompt {
                 .collect();
             return format!("set {}", names.join(", "));
         }
+        if self.kind() == "question" {
+            return "answer its question".into();
+        }
         format!(
             "approve {}",
             self.prompt.tool.as_deref().unwrap_or("a step")
@@ -438,6 +448,12 @@ pub fn pending_prompt(store: &Store, session_id: &str) -> Result<Option<PendingP
             })
         })
     }))
+}
+
+/// Whether another chat may answer `pending`: only a delegate's questions
+/// are; the user answers every chat they opened.
+pub fn asks_agents(store: &Store, chat_id: &str, pending: &PendingPrompt) -> Result<bool> {
+    Ok(pending.kind() == "question" && store.delegation(chat_id)?.parent.is_some())
 }
 
 pub(super) fn question_text(id: &str, model: &str, pending: &PendingPrompt) -> String {
@@ -478,11 +494,13 @@ pub fn status(
 ) -> Result<String> {
     let model = target.model.clone().unwrap_or_default();
     let pending = pending_prompt(store, &target.id)?;
+    let asks_agents = match &pending {
+        Some(pending) => asks_agents(store, &target.id, pending)?,
+        None => false,
+    };
     let turn = store.latest_chat_turn(&target.id)?;
     let mut text = match (&pending, working, &turn) {
-        (Some(pending), _, _) if pending.kind() == "question" => {
-            question_text(&target.id, &model, pending)
-        }
+        (Some(pending), _, _) if asks_agents => question_text(&target.id, &model, pending),
         (Some(pending), _, _) => format!(
             "Chat `{}` ({model}) waits for the user to {} in that chat.",
             target.id,
@@ -766,7 +784,6 @@ mod tests {
             context_usage_json: None,
             bootstrap_context: None,
             goal: None,
-            autonomy: None,
             active_leaf_id: None,
             side_parent_session_id: None,
             side_parent_leaf_id: None,
@@ -1023,6 +1040,17 @@ mod tests {
                 .map(|pending| pending.id),
             Some("perm".into()),
             "the questions of a batch are asked in order"
+        );
+        store.remove_chat_delegate(&child.id).unwrap();
+        assert_eq!(
+            kinds(),
+            ["answer"],
+            "only the user answers a chat that is not a delegate"
+        );
+        let status = status(&store, &child, false, &parent.id).unwrap();
+        assert!(
+            status.contains("waits for the user to answer its question"),
+            "{status}"
         );
         let plan_exit = WirePrompt {
             kind: "question".into(),

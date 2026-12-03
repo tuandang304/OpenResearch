@@ -24,6 +24,7 @@ mod file_lock;
 mod folder_picker;
 mod invocation;
 mod jobs;
+mod keep;
 // Local mode (`orx up`): builds out across stages; not all of it is wired yet.
 #[allow(dead_code)]
 mod local;
@@ -132,6 +133,9 @@ enum Command {
     /// Add reusable LaTeX templates to the local OpenResearch library.
     Templates(LibraryArgs),
 
+    /// Print the instructions every OpenResearch agent follows, or propose new ones from a chat.
+    Instructions(InstructionsArgs),
+
     /// Install the OpenResearch skill into local coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity).
     #[command(name = "install-skills")]
     InstallSkills(InstallSkillsArgs),
@@ -169,6 +173,10 @@ enum Command {
     /// Report a bug, feature request, or frustration with OpenResearch itself
     /// to its maintainers. Filed by the agent; see the `orx-feedback` skill.
     Feedback(FeedbackArgs),
+
+    /// Tell the status report orx keeps for the user that a result changed the plan. Runs from
+    /// an OpenResearch chat; orx writes the report itself.
+    Milestone(MilestoneArgs),
 
     /// Internal: the Claude plan-mode `PreToolUse` hook body. Reads the hook
     /// payload on stdin and prints an allow decision for read-only `orx`
@@ -252,6 +260,18 @@ enum AlphaXivCommand {
     Library {
         #[arg(long)]
         json: bool,
+    },
+    /// List the alphaXiv tools, or show one tool's arguments.
+    Tools {
+        /// A tool to describe.
+        name: Option<String>,
+    },
+    /// Call an alphaXiv tool.
+    Call {
+        /// The tool, from `orx alphaxiv tools`.
+        name: String,
+        /// Its arguments as a JSON object, or `-` to read them from stdin.
+        arguments: Option<String>,
     },
 }
 
@@ -594,13 +614,13 @@ pub enum ExpCommand {
         json: bool,
     },
 
-    /// View the experiment's description/notes, or overwrite it with `--set` / `--stdin`.
+    /// View the experiment's description, or overwrite it with `--set` / `--stdin`.
     Desc {
         exp_id: String,
         /// Overwrite the description with this value.
         #[arg(long)]
         set: Option<String>,
-        /// Overwrite the description with the whole of stdin (for long markdown docs).
+        /// Overwrite the description with the whole of stdin (e.g. text from a file).
         #[arg(long)]
         stdin: bool,
     },
@@ -741,7 +761,8 @@ pub enum ViewCommand {
 #[derive(Args, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExpRunArgs {
     pub exp_id: String,
-    /// Estimate stage and total duration from the parent without launching a run.
+    /// Estimate stage and total duration from the parent, and their cost on the chosen compute,
+    /// without launching a run.
     #[arg(long)]
     #[serde(skip)]
     pub estimate: bool,
@@ -995,9 +1016,11 @@ pub struct UpArgs {
     /// Internal persistent dashboard/agent-host mode.
     #[arg(long, hide = true)]
     pub remote_host: bool,
-    /// Serving the desktop app's window, which only restarts when asked.
-    #[arg(skip)]
-    pub desktop_app: bool,
+    /// Serve the desktop window that started this, which only restarts when asked: its
+    /// stdin is the window's lease, and end of input means the window is gone. A contract
+    /// with every window shipped (src/commands/app/FROZEN.md).
+    #[arg(long, hide = true, conflicts_with_all = ["remote", "remote_host", "headless"])]
+    pub app_window: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -1008,6 +1031,10 @@ pub struct RemoteHostArgs {
 
 #[derive(Clone, Subcommand, Debug)]
 pub enum RemoteHostCommand {
+    Restart {
+        #[arg(long)]
+        expected_instance: String,
+    },
     Ensure {
         #[arg(long)]
         expected_instance: Option<String>,
@@ -1048,6 +1075,20 @@ pub struct LibraryArgs {
 pub enum LibraryCommand {
     /// Save a file or ZIP across projects; replaces an existing entry of the same name.
     Add { path: std::path::PathBuf },
+}
+
+#[derive(Args, Debug)]
+pub struct InstructionsArgs {
+    #[command(subcommand)]
+    pub command: Option<InstructionsCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum InstructionsCommand {
+    /// Print them (the default).
+    Show,
+    /// Ask the user, on a card in this chat, to replace them with the file at <PATH>.
+    Propose { path: std::path::PathBuf },
 }
 
 #[derive(Args, Debug)]
@@ -1097,6 +1138,13 @@ pub struct FeedbackArgs {
     /// characters.
     #[arg(long)]
     pub quote: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct MilestoneArgs {
+    /// What changed, in at most 500 characters, such as "-0.3 BLEU against the baseline".
+    #[arg(allow_hyphen_values = true)]
+    pub note: String,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1283,11 +1331,24 @@ pub struct PaperArgs {
 }
 
 fn main() {
+    // Before any thread starts: a keeper forks to leave this process tree.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("keep")) {
+        let status = match (args.next(), args.next()) {
+            (Some(dir), None) => orx_keep::run(std::path::Path::new(&dir)).map_or(1, |()| 0),
+            _ => {
+                eprintln!("usage: orx keep KEEPER_DIR");
+                2
+            }
+        };
+        std::process::exit(status);
+    }
     if let Err(error) = commands::remote_host::prepare_readiness_pipe() {
         eprintln!("Could not prepare server readiness: {error}");
         std::process::exit(1);
     }
     run_cli();
+    commands::up::flush_stderr();
 }
 
 // Desktop app mode blocks the main thread while the dashboard runs on worker threads.
@@ -1539,6 +1600,7 @@ async fn run_cli() {
         } else {
             1
         };
+        commands::up::flush_stderr();
         std::process::exit(code);
     }
 }
@@ -1590,9 +1652,9 @@ fn relaunch_as_app(no_telemetry: bool) {
 fn show_error_dialog(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-    // The app's console is hidden, and shared with the agents it runs, so it
-    // doesn't own it.
-    if !owns_its_console() && !commands::app::launched_with_app_arg() {
+    // orx's own children (the updater, the window's server) also own a console no one sees.
+    let double_clicked = std::env::args_os().len() == 1 && owns_its_console();
+    if !double_clicked && !commands::app::launched_with_app_arg() {
         return;
     }
     let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
@@ -1685,6 +1747,9 @@ fn should_capture_command(command: &Command) -> bool {
         Command::Update(UpdateArgs {
             background: true,
             ..
+        }) | Command::Up(UpArgs {
+            app_window: true,
+            ..
         })
     )
 }
@@ -1716,6 +1781,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Model(_) => "model",
         Command::Skills(_) => "skills",
         Command::Templates(_) => "templates",
+        Command::Instructions(_) => "instructions",
         Command::InstallSkills(_) => "install-skills",
         Command::Discover(_) => "discover",
         Command::Paper(_) => "paper",
@@ -1727,6 +1793,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Up(_) => "up",
         Command::Telemetry(_) => "telemetry",
         Command::Feedback(_) => "feedback",
+        Command::Milestone(_) => "milestone",
         Command::PlanGate => "plan-gate",
         Command::InvocationGate => "invocation-gate",
         Command::LaunchGate => "launch-gate",
@@ -1755,6 +1822,10 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::Logout => commands::logout::run().await,
         Command::Alphaxiv(args) => match args.command {
             AlphaXivCommand::Library { json } => alphaxiv::print_library(json).await,
+            AlphaXivCommand::Tools { name } => commands::alphaxiv_mcp::print_tools(name).await,
+            AlphaXivCommand::Call { name, arguments } => {
+                commands::alphaxiv_mcp::call(&name, arguments).await
+            }
         },
         Command::Projects(args) => commands::projects::run(args).await,
         Command::Orgs(args) => commands::orgs::run(args).await,
@@ -1777,6 +1848,7 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::Model(args) => commands::model::run(args).await,
         Command::Skills(args) => commands::library::skills(args),
         Command::Templates(args) => commands::library::templates(args),
+        Command::Instructions(args) => commands::instructions::run(args).await,
         Command::InstallSkills(args) => commands::install_skills::run(args).await,
         Command::Discover(args) => commands::discover::run(args).await,
         Command::Paper(args) => commands::paper::run(args).await,
@@ -1796,6 +1868,7 @@ async fn dispatch(command: Command) -> error::Result<()> {
         }
         Command::Telemetry(args) => commands::telemetry::run(args).await,
         Command::Feedback(args) => commands::feedback::run(args).await,
+        Command::Milestone(args) => commands::milestone::run(args).await,
         // Handled before dispatch (fast path, no telemetry/update check).
         Command::PlanGate => commands::plan_gate::run().await,
         Command::InvocationGate | Command::LaunchGate => unreachable!("handled before dispatch"),
@@ -1818,6 +1891,7 @@ fn command_uses_lifecycle_lock(command: &Command) -> bool {
             | Command::Alphaxiv(_)
             | Command::Agents(_)
             | Command::InstallSkills(_)
+            | Command::Instructions(_)
             | Command::Discover(_)
             | Command::Paper(_)
             | Command::Version(_)

@@ -33,7 +33,6 @@ use serde_json::{json, Value};
 /// subcommand can turn them into a write). Kept in lockstep with `main.rs`'s `Command`
 /// enum; `readonly_verbs_are_real_commands` guards against a rename.
 const WHOLE_VERB_READS: &[&str] = &[
-    "alphaxiv",
     "projects",
     "orgs",
     "runs",
@@ -47,6 +46,8 @@ const WHOLE_VERB_READS: &[&str] = &[
     "version",
     // Posts a background report to the OpenResearch API; gating it would show an approval card.
     "feedback",
+    // Writes only the status report orx keeps for the user, never the project.
+    "milestone",
 ];
 
 /// Shell no-ops allowed as glue between read-only segments in a batch —
@@ -336,6 +337,15 @@ fn is_readonly_orx(tokens: &[&str], stage: &str) -> bool {
         ),
         // Verbs with a write subcommand: allow only the read-only subcommand(s).
         "project" => matches!(subcommand(&mut rest), Some("view")),
+        "instructions" => matches!(subcommand(&mut rest), None | Some("show")),
+        "alphaxiv" => match subcommand(&mut rest) {
+            Some("library" | "tools") => true,
+            Some("call") => rest.next().is_some_and(|tool| {
+                use crate::commands::alphaxiv_mcp::{LIBRARY_READ_TOOLS, RESEARCH_TOOLS};
+                RESEARCH_TOOLS.contains(&tool) || LIBRARY_READ_TOOLS.contains(&tool)
+            }),
+            _ => false,
+        },
         "exp" => match subcommand(&mut rest) {
             Some("run") => {
                 use clap::Parser;
@@ -496,6 +506,13 @@ mod tests {
     }
 
     #[test]
+    fn showing_instructions_is_a_read_but_proposing_is_gated() {
+        assert!(allowed("orx instructions"));
+        assert!(allowed("orx instructions show"));
+        assert!(!allowed("orx instructions propose draft.md"));
+    }
+
+    #[test]
     fn estimates_are_reads_but_launches_and_embedded_flags_are_gated() {
         assert!(allowed("orx exp run child --estimate"));
         assert!(!allowed("orx exp run child"));
@@ -545,6 +562,7 @@ mod tests {
             "orx skill",
             "orx projects --json",
             "orx feedback --kind bug --summary 'x' --details 'y, then z'",
+            "orx milestone 'Width 512 beat the baseline, trying depth next'",
             "/usr/local/bin/orx runs",
             "orx", // bare usage
         ] {
@@ -595,6 +613,18 @@ mod tests {
         ] {
             assert!(!allowed(c), "should gate: {c}");
         }
+    }
+
+    #[test]
+    fn alphaxiv_reads_freely_and_gates_library_writes() {
+        assert!(allowed("orx alphaxiv library --json"));
+        assert!(allowed("orx alphaxiv tools discover_papers"));
+        assert!(allowed(
+            "orx alphaxiv call answer_pdf_queries '{\"paper\": \"1706.03762\", \"queries\": [\"warmup\"]}'"
+        ));
+        assert!(!allowed("orx alphaxiv call save_papers_to_folder '{}'"));
+        assert!(!allowed("orx alphaxiv call create_folder '{}'"));
+        assert!(!allowed("orx alphaxiv call"));
     }
 
     #[test]
@@ -833,7 +863,7 @@ mod tests {
             );
         }
         // The verbs with mixed read/write subcommands must also be real.
-        for verb in ["project", "exp", "agents"] {
+        for verb in ["project", "exp", "agents", "alphaxiv", "instructions"] {
             assert!(real.contains(verb), "`{verb}` is not a real orx command");
         }
     }

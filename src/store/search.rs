@@ -106,16 +106,16 @@ impl SearchRequest {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SearchPage {
-    hits: Vec<SearchHit>,
-    cursor: Option<String>,
-    indexing: bool,
-    requires_longer_query: bool,
+    pub(crate) hits: Vec<SearchHit>,
+    pub(crate) cursor: Option<String>,
+    pub(crate) indexing: bool,
+    pub(crate) requires_longer_query: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SearchHit {
-    session_id: String,
+pub(crate) struct SearchHit {
+    pub(crate) session_id: String,
     project_id: String,
     message_id: String,
     part_id: Option<String>,
@@ -125,7 +125,7 @@ struct SearchHit {
     chat_title: Option<String>,
     archived: bool,
     on_active_branch: bool,
-    snippet: String,
+    pub(crate) snippet: String,
 }
 
 impl Store {
@@ -855,6 +855,7 @@ mod tests {
         with_store(|store| {
             session(&store, "chat", "project");
             store.conn.execute_batch("DROP TRIGGER chat_search_insert; DROP TRIGGER chat_search_update; DROP TRIGGER chat_search_delete;").unwrap();
+            crate::store::tests::set_up_by_another_build(store.data_dir());
             for i in 0..250 {
                 store
                     .upsert_chat_message(&message(&format!("message-{i}"), "chat", "older history"))

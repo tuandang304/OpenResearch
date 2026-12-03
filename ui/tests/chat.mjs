@@ -23,7 +23,7 @@ export const codex = {
 
 export const session = (id, fields = {}) => ({
   id, projectId: "p", harness: "codex", title: `Chat ${id}`, model: "gpt-6.1-sol", serviceTier: null, permissionMode: "auto", planMode: false,
-  autonomy: "agentic", reasoningLevel: null, archived: false, createdAt: 1, updatedAt: 1, busy: false, activeLeafId: null, ...fields,
+  reasoningLevel: null, archived: false, createdAt: 1, updatedAt: 1, busy: false, activeLeafId: null, ...fields,
 });
 
 export const userMessage = (id, text, parentId = null) =>
@@ -47,7 +47,7 @@ export const refused = (error = "refused") => Response.json({ error }, { status:
 
 /** A connected remote host's runtime for its session `id`. */
 const remoteRuntime = (id) => ({
-  kind: "ssh", version: "test", buildChannel: "stable", dashboardProtocol: 1,
+  kind: "ssh", version: "test", buildChannel: "stable",
   session: { id, host: "gpu", user: "me", status: "connected", version: "test", dashboardProtocol: 1, gatewayUrl: "http://localhost:4910/", error: null, repairCommand: null, installPaths: null, uiPreferences: { theme: null, locale: null }, canStartNewHost: true },
 });
 

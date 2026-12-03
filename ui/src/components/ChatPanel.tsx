@@ -20,7 +20,7 @@ import {
   type SetStateAction,
 } from "react";
 import { WorkspaceDomContext } from "../WorkspaceDom";
-import { useWorkspace } from "../workspace";
+import { useWorkspace, WorkspaceContext } from "../workspace";
 
 import { Dialog } from "@base-ui/react/dialog";
 import { Menu } from "@base-ui/react/menu";
@@ -32,17 +32,21 @@ import { chatSearchRanges } from "../chatSearch";
 import { ComposerProjectPicker } from "./ComposerProjectPicker";
 import { LibraryPicker } from "./LibraryPicker";
 import { ProjectInfoCard } from "./ProjectInfoCard";
-import { PendingProjectMove, ProjectProposalCard, projectLabel, projectProposal, useCreateProject, type ProjectProposal } from "./NoProject";
+import { PendingProjectMove, ProjectProposalCard, projectLabel, showCreateProject } from "./NoProject";
 import { mutCreateScratchProject } from "../queries/projects";
-import { mutSetChatLitSources } from "../queries/settings";
-import { ProjectIconTile } from "./ProjectIcon";
+import { mutReconnectRemote, mutSetChatLitSources } from "../queries/settings";
+import { remoteConnection } from "./WorkspaceConnection";
+import { MachineIcon, useMachineUiState } from "./RemoteIcon";
+import { ProjectIconTile, initialsMark } from "./ProjectIcon";
+import { AgentIconTile } from "./AgentIcon";
 import { CARD_FADE_MS, SessionHoverCard } from "./SessionHoverCard";
 import { AgentMessageCard } from "./AgentMessageCard";
 import { DelegateCard } from "./DelegateCard";
 import { EnvRequestCard } from "./EnvRequestCard";
+import { InstructionsProposalCard } from "./InstructionsProposalCard";
 import { delegateAncestors, delegateModelLabel, delegateStatus, delegatesOf, type DelegateStatus } from "../delegates";
 import { taskLocation } from "../workspaceState";
-import { DONE_PREVIEW_HEIGHT, UNNAMED_GROUP, fitSidebarRows, sidebarGroup, sidebarRowHeight, type RailSection, type SidebarRow } from "../sidebarLayout";
+import { DONE_PREVIEW_HEIGHT, UNNAMED_GROUP, fitSidebarRows, sidebarGroup, sidebarRowHeight, type RailSection, type SidebarMachine, type SidebarRow } from "../sidebarLayout";
 import { useVirtualizer, defaultRangeExtractor, elementScroll, measureElement as measureVirtualElement, type Range as VirtualRange } from "@tanstack/react-virtual";
 import { markLiveUpdate } from "../queries/live";
 import {
@@ -61,6 +65,10 @@ import {
   mutRunShellCommand,
   mutSelectChatBranch,
   mutSetChatConfiguration,
+  mutSetChatReportEnabled,
+  mutSteerQueuedMessage,
+  sortsAfter,
+  useSidebarLists,
 } from "../queries/chat";
 import { useMutate } from "@clo/react-mutation";
 
@@ -68,10 +76,10 @@ import { nativeOptions, sessionAcpHarness } from "../acp";
 import { deriveComposerSelection, harnessDisplayName, harnessKey, selectionHarness, withAutoReviewer } from "../modelSelection";
 import { useAgentSignIn } from "./HarnessSetupDialog";
 
-import { RemoteConnectionStrip, useRemoteConnection } from "../RemoteRuntime";
+import { RemoteConnectionStrip, usable, useRemoteConnection } from "../RemoteRuntime";
 
 import { LOCAL_ERROR_PART_ID, LOCAL_PREFIX, SHELL_TOOL, optimisticUserMessage } from "../queries/chatState";
-import { CancelledError, useInfiniteQuery, useQueries, useQuery } from "@tanstack/react-query";
+import { CancelledError, useQueries, useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 
 import {
@@ -87,14 +95,13 @@ import { matchesKeyboardEvent, useHotkey } from "@tanstack/react-hotkeys";
 import { appHotkeys } from "../hotkeys";
 import { copyToClipboard } from "../clipboard";
 import { readClipboardImage } from "../clipboardImage";
-import { autoDir, fmtBytes, ltr } from "../i18n";
+import { autoDir, fmtBytes, fmtClock, ltr } from "../i18n";
 import { useLocale } from "../locale";
 import {
   ArrowDown,
   ArrowRightLeft,
   ArrowUpRight,
   Bell,
-  BookMarked,
   BookOpen,
   ChartSpline,
   Check,
@@ -105,14 +112,12 @@ import {
   CornerDownLeft,
   Copy,
   Link,
-  FileCode,
   FileText,
   FlaskConical,
   FolderPlus,
   Plus,
   SquarePen,
   CircleCheck,
-  Globe,
   Gauge,
   Hourglass,
   Undo2,
@@ -123,19 +128,19 @@ import {
   LogIn,
   MessageSquareQuote,
   MessagesSquare,
+  Minimize2,
   MoreHorizontal,
   NotebookText,
   Paperclip,
   Pencil,
-  ScrollText,
   Search,
   SlidersHorizontal,
   SquareTerminal,
   TriangleAlert,
   Trash2,
-  Users,
   WifiOff,
   X,
+  Server,
 } from "lucide-react";
 
 import { BrandMark } from "./Wordmark";
@@ -151,8 +156,6 @@ import {
   fmtNumber,
   harnessModelLabel,
   reasoningFor,
-  reconcileReasoning,
-  reconcileServiceTier,
   fmtDuration,
   timeAgo,
   RejectedResponseError,
@@ -161,12 +164,10 @@ import {
   type ChatImageAttachment,
   type ArtifactEntry,
   type ChatMessage,
-  type AlphaXivFolder,
   type ChatPart,
   type ChatToolState,
   type FailureCause,
   type OrxSource,
-  type Autonomy,
   type ChatSession,
   type SidebarChatCursor,
   type CitedMessage,
@@ -185,12 +186,12 @@ import { getLocale } from "../paraglide/runtime.js";
 import { activePath, forkPositions } from "../transcriptTree";
 import {
   groupResponseMessages,
+  questionsInPlace,
   isParentUpdate,
   parentUpdateText,
   splitResponseParts,
   isUsageLimitPart,
   isModelAccessLimitPart,
-  unreadAfterBusyChange,
   isTurnStatusPart,
   splitResponseTurn,
   partIsVisible,
@@ -227,17 +228,24 @@ import {
   type ComposerAttachment,
   type ComposerStash,
 } from "../composerStash";
-import {
-  containsShellGlob,
-  orxArgsMatch,
-  orxArgv,
-  recordedDiscoveryQueries,
-  shellWords,
-  shellWrapperBody,
-  unwrapShellBody,
-  loopPaperIds,
-} from "../orxCommand";
 import { LitSourceLogo, parseOrxLit, paperUrl } from "./LitSourceLogo";
+import {
+  activityInProgress,
+  ALPHAXIV_TOOL,
+  alphaxivApprovalLabel,
+  exactInputStringArray,
+  inputString,
+  permissionActivityLabel,
+  plainActivity,
+  toolActivity,
+  type ToolActivity,
+} from "../worklog/activity";
+import { MoreSteps, ToolActivityLabel, type OpenTranscriptFile, type OpenTranscriptTarget } from "../worklog/ActivityLabel";
+import { ToolActivityIcon } from "../worklog/glyphs";
+import { TOOL_TARGET_LIMIT } from "../worklog/orx";
+import { meaningfulCommand } from "../worklog/shell";
+import { baseName } from "../worklog/steps";
+import { codeSummary, leadActivity, mixedSummary } from "../worklog/summary";
 import { FileScopeContext } from "./FileReference";
 import { FILE_CARD_CLASS, FileCardContent } from "./FileTypeIcon";
 import { FigureReveal, PaperShelf, pluralMessage, ReportCard, RunCard, SourceStrip, type ShelfPaper } from "./ResearchCards";
@@ -252,6 +260,8 @@ import { PlanStrip } from "./PlanStrip";
 import { useComposerFocus } from "./useComposerFocus";
 import { RunBanner } from "./run/RunBanner";
 import { BackgroundTaskBanner } from "./BackgroundTaskBanner";
+import { StatusReport } from "./StatusReport";
+import { LimitBanner } from "./LimitBanner";
 import { cardSentence, runModel, sessionLeadRun, sessionRunMark } from "../runMonitor/model";
 import { Mark } from "./run/Mark";
 import { Sentence } from "./run/Sentence";
@@ -306,15 +316,15 @@ import {
   tableMarkdown,
 } from "./annotationMarkdown";
 import { Button, IconButton, LoadingRow, MENU_LABEL, MENU_SEPARATOR, MenuItem, showAlert, Spinner, Tooltip } from "./ui";
+import { Boundary } from "./ui/Boundary";
 import { QuestionDock, useQuestions } from "./QuestionDock";
 import { cn } from "./ui/cn";
 import { PaperTitle } from "./PaperTitle";
 
 const TOOL_LINE_CLASS_NAME = "tool-line flex-1 min-w-0 line-clamp-2 break-words text-base leading-6";
 const TOOL_OUTPUT_CLASS_NAME = "tool-output py-1.5 px-2.5 font-mono text-xs text-subtext whitespace-pre-wrap wrap-anywhere max-h-65 overflow-y-auto bg-background border border-border-variant rounded-sm";
-const TOOL_TARGET_LIMIT = 256;
-const TOOL_TARGET_INSPECTION_LIMIT = 1_024;
-const TOOL_OUTPUT_SCAN_LIMIT = 20_000;
+/** Below this context, rereading a cold chat costs less than compacting it; matches the server's floor. */
+const COLD_COMPACT_MIN_TOKENS = 200_000;
 const SELECTION_ACTION_GAP_PX = 8;
 const CHAT_ANNOTATION_HIGHLIGHT_NAME = "chat-annotations";
 const SIDE_CHAT_ANNOTATION_HIGHLIGHT_NAME = "side-chat-annotations";
@@ -944,158 +954,43 @@ const EMPTY_SESSIONS: ChatSession[] = [];
 // Sidebar projects start folded each time the app opens; ones the user opens stay open until it closes.
 const openedSidebarProjects = new Map<string, readonly string[]>();
 const EMPTY_RUNS: ShownRun[] = [];
+const EMPTY_PROJECTS: Project[] = [];
+const runsIndexes = new WeakMap<readonly ShownRun[], Map<string, ShownRun[]>>();
+/** The shown runs by chat, kept per list so rows given a chat's runs skip renders while the list is unchanged. */
+function runsBySessionOf(shownRuns: readonly ShownRun[]) {
+  let bySession = runsIndexes.get(shownRuns);
+  if (bySession) return bySession;
+  bySession = new Map<string, ShownRun[]>();
+  for (const item of shownRuns) bySession.set(item.sessionId, [...bySession.get(item.sessionId) ?? [], item]);
+  runsIndexes.set(shownRuns, bySession);
+  return bySession;
+}
 type DelegateRow = { session: ChatSession; status: DelegateStatus };
 const EMPTY_DELEGATES: DelegateRow[] = [];
 const EMPTY_RECOVERY_OVERRIDES = {};
 
 // --- rendering ---------------------------------------------------------------
 
-/** The last path segment, for compact display ("src/a/b.rs" → "b.rs"). */
-function baseName(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  return trimmed.slice(trimmed.lastIndexOf("/") + 1) || trimmed;
+/** Plain-text step summary for the live activity panel. */
+function describeActivityStep(part: ChatPart): StepDescription {
+  const activity = toolActivity(part);
+  const input = part.state?.input ?? {};
+  const command = inputString(input, "command", "cmd");
+  const detail = (command ? meaningfulCommand(command) : null)
+    ?? activity.files?.[0]?.path ?? activity.queries?.[0] ?? inputString(input, "description") ?? null;
+  return {
+    icon: <ToolActivityIcon activity={activity} />,
+    verb: activityInProgress(activity).label,
+    label: activity.label,
+    detail: detail?.slice(0, TOOL_TARGET_LIMIT) ?? null,
+  };
 }
 
-function skillNameFromPath(path: string): string | null {
-  const parts = path.replace(/\\/g, "/").replace(/\/+$/, "").split("/").filter(Boolean);
-  if (parts.at(-1)?.toLowerCase() !== "skill.md") return null;
-  return parts.at(-2) ?? null;
-}
-
-function nativeOrxSkillPath(tool: string, skillName: string): string | null {
-  if (!/^orx-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skillName)) return null;
-  if (tool === "Skill") return `.claude/skills/${skillName}/SKILL.md`;
-  if (tool === "skill") return `.opencode/skills/${skillName}/SKILL.md`;
-  return null;
-}
-
-/** What loading each of orx's research guides prepares the agent to do. */
-const GUIDE_LABELS: Record<string, [done: () => string, progress: () => string]> = {
-  "orx-agent-delegation": [m.activity_guide_delegation, m.activity_guide_delegation_progress],
-  "orx-compute": [m.activity_guide_compute, m.activity_guide_compute_progress],
-  "orx-create": [m.activity_guide_create, m.activity_guide_create_progress],
-  "orx-customize": [m.activity_guide_customize, m.activity_guide_customize_progress],
-  "orx-experiment-tree": [m.activity_guide_experiment_tree, m.activity_guide_experiment_tree_progress],
-  "orx-feedback": [m.activity_guide_feedback, m.activity_guide_feedback_progress],
-  "orx-figures": [m.activity_guide_figures, m.activity_guide_figures_progress],
-  "orx-git": [m.activity_guide_git, m.activity_guide_git_progress],
-  "orx-instances": [m.activity_guide_instances, m.activity_guide_instances_progress],
-  "orx-lit-review": [m.activity_guide_lit_review, m.activity_guide_lit_review_progress],
-  "orx-logs": [m.activity_guide_logs, m.activity_guide_logs_progress],
-  "orx-paper": [m.activity_guide_paper, m.activity_guide_paper_progress],
-  "orx-reports": [m.activity_guide_reports, m.activity_guide_reports_progress],
-  "orx-results": [m.activity_guide_results, m.activity_guide_results_progress],
-  "orx-writing": [m.activity_guide_writing, m.activity_guide_writing_progress],
-};
-
-/** orx's own skills are the research guides it gives every agent, each named
- * for what it prepares the agent to do. */
-function guideFields(skillName: string | null): Partial<Pick<ToolActivity, "guide" | "label" | "progressLabel">> {
-  if (!skillName?.startsWith("orx-")) return {};
-  const labels = GUIDE_LABELS[skillName];
-  return labels
-    ? { guide: true, label: labels[0](), progressLabel: labels[1]() }
-    : { guide: true, progressLabel: m.activity_loading_research_guide() };
-}
-
-type ToolActivityKind = "skill" | "read" | "search" | "edit" | "web" | "agent" | "project" | "run" | "log" | "command";
-
-interface ToolActivity {
-  kind: ToolActivityKind;
-  label: string;
-  progressLabel?: string;
-  /** What an approval card asks to do, when the kind's verb alone says too little. */
-  approvalLabel?: string;
-  searchPattern?: string;
-  filePath?: string;
-  fileRef?: string;
-  labelTarget?: string;
-  litCall?: NonNullable<ReturnType<typeof parseOrxLit>>;
-  /** Every paper an `orx paper` call reads, when it reads more than one or reads them in a loop. */
-  paperIds?: string[];
-  queries?: string[];
-  runIds?: string[];
-  experimentIds?: string[];
-  /** Chat sessions `orx agent spawn` created in this tool call. */
-  spawnedSessionIds?: string[];
-  /** The label naming the experiment of the call's one run, in place of `label` and `progressLabel`. */
-  runLabel?: (experiment: string) => string;
-  runProgressLabel?: (experiment: string) => string;
-  /** A row about the chat itself, such as a compaction, which stays out of the research summary. */
-  aside?: boolean;
-  /** Reads one of orx's research guides. */
-  guide?: boolean;
-  /** The project an `orx project create` call proposed, once the command accepted it. */
-  projectProposal?: ProjectProposal;
-}
-
-type OpenTranscriptFile = (
-  path: string,
-  line: number | undefined,
-  exp: string | undefined,
-  ref: string | undefined,
-  intent: TabOpenIntent,
-) => void;
-type OpenTranscriptTarget = (id: string, intent: TabOpenIntent) => void;
 type OpenSubagent = (
   spawnPartId: string,
   label: string | undefined,
   intent: TabOpenIntent,
 ) => void;
-
-function inputString(input: Record<string, unknown>, ...keys: string[]): string | null {
-  for (const key of keys) {
-    const value = input[key];
-    if (typeof value === "string" && value) return value;
-  }
-  return null;
-}
-
-function arrayInputString(input: Record<string, unknown>, key: string, field: string): string | null {
-  const values = input[key];
-  if (!Array.isArray(values)) return null;
-  for (const value of values) {
-    if (!value || typeof value !== "object" || !(field in value)) continue;
-    const candidate = value[field];
-    if (typeof candidate === "string" && candidate) return candidate;
-  }
-  return null;
-}
-
-function inputStringArray(input: Record<string, unknown>, key: string): string[] {
-  const values = input[key];
-  if (!Array.isArray(values)) return [];
-  const strings: string[] = [];
-  for (let index = 0; index < Math.min(values.length, TOOL_TARGET_INSPECTION_LIMIT); index++) {
-    if (typeof values[index] === "string") strings.push(values[index]);
-    if (strings.length >= TOOL_TARGET_LIMIT) break;
-  }
-  return strings;
-}
-
-function exactInputStringArray(input: Record<string, unknown>, key: string): string[] | null {
-  const values = input[key];
-  if (!Array.isArray(values)) return null;
-  const strings: string[] = [];
-  for (const value of values) {
-    if (typeof value !== "string") return null;
-    strings.push(value);
-  }
-  return strings;
-}
-
-function normalizedTargetIds(...collections: string[][]): string[] {
-  const ids = new Set<string>();
-  const target = new RegExp(`^${RUN_TARGET_PATTERN}$`, "i");
-  let inspected = 0;
-  for (const collection of collections) {
-    for (const value of collection) {
-      if (ids.size >= TOOL_TARGET_LIMIT || inspected++ >= TOOL_TARGET_INSPECTION_LIMIT) return [...ids];
-      if (target.test(value)) ids.add(value.toLowerCase());
-    }
-  }
-  return [...ids];
-}
 
 function cleanToolError(value: string): string {
   return value
@@ -1104,1139 +999,6 @@ function cleanToolError(value: string): string {
     .filter((line) => !/^\s*\[orx-(?:run|experiment):[^\]]+\]\s*$/.test(line))
     .join("\n")
     .trim();
-}
-
-function editChange(input: Record<string, unknown>): { path: string; type: string | null } | null {
-  const changes = input.changes;
-  if (!Array.isArray(changes)) return null;
-  for (const change of changes) {
-    if (!change || typeof change !== "object" || !("path" in change) || typeof change.path !== "string") {
-      continue;
-    }
-    const kind = "kind" in change ? change.kind : null;
-    const type = kind && typeof kind === "object" && "type" in kind && typeof kind.type === "string"
-      ? kind.type
-      : null;
-    return { path: change.path, type };
-  }
-  return null;
-}
-
-/** Codex reports shell commands as `/bin/zsh -lc <script>`. That wrapper is
- * execution plumbing, not useful transcript content. */
-function meaningfulCommand(command: string): string {
-  const trimmed = command.trim();
-  const wrapped = trimmed.match(/^\/bin\/(?:ba|z)?sh\s+-lc\s+([\s\S]+)$/);
-  let body = (wrapped?.[1] ?? trimmed).trim();
-  body = unwrapShellBody(body);
-  return normalizeShellBody(body);
-}
-
-function normalizeShellBody(body: string): string {
-  return stripHeredocBodies(body).replace(/[\t\r ]+/g, " ").trim();
-}
-
-function heredocMarker(line: string): { delimiter: string; stripTabs: boolean } | null {
-  let quote: "\"" | "'" | null = null;
-  let escaped = false;
-  for (let index = 0; index < line.length - 1; index++) {
-    const char = line[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (char === "\\" && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (char === quote) quote = null;
-      continue;
-    }
-    if (char === "\"" || char === "'") {
-      quote = char;
-      continue;
-    }
-    if (char !== "<" || line[index + 1] !== "<" || line[index + 2] === "<") continue;
-    index += 2;
-    const stripTabs = line[index] === "-";
-    if (stripTabs) index++;
-    while (/\s/.test(line[index] ?? "")) index++;
-    const delimiterQuote = line[index] === "\"" || line[index] === "'" ? line[index++] : null;
-    let delimiter = "";
-    while (index < line.length) {
-      const current = line[index];
-      if (delimiterQuote ? current === delimiterQuote : /\s|[;|&]/.test(current)) break;
-      delimiter += current;
-      index++;
-    }
-    if (delimiter) return { delimiter, stripTabs };
-  }
-  return null;
-}
-
-function stripHeredocBodies(command: string): string {
-  const lines = command.split("\n");
-  const kept: string[] = [];
-  let marker: { delimiter: string; stripTabs: boolean } | null = null;
-  for (const line of lines) {
-    if (marker) {
-      const candidate = marker.stripTabs ? line.replace(/^\t+/, "") : line;
-      if (candidate.trimEnd() === marker.delimiter) marker = null;
-      continue;
-    }
-    kept.push(line);
-    marker = heredocMarker(line);
-  }
-  return kept.join("\n");
-}
-
-function validReadTarget(value: string | undefined): string | null {
-  const target = value?.replace(/[)'\"]+$/, "");
-  if (
-    !target
-    || target === "-"
-    || /^\d+$/.test(target)
-    || /[$`]/.test(target)
-    || containsShellGlob(target)
-  ) return null;
-  return target;
-}
-
-function likelyPathReadTarget(value: string | undefined): string | null {
-  const target = validReadTarget(value);
-  if (!target) return null;
-  const name = baseName(target);
-  if (
-    target.includes("/")
-    || target.startsWith(".")
-    || /\.[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)
-    || /^(?:Dockerfile|Makefile|README|LICENSE|NOTICE|CHANGELOG)$/i.test(name)
-  ) {
-    return target;
-  }
-  return null;
-}
-
-interface ShellInvocation {
-  name: string;
-  args: string[];
-}
-
-interface GitShowTarget {
-  ref: string;
-  path: string;
-}
-
-function shellInvocation(command: string): ShellInvocation | null {
-  const words = shellWords(command);
-  let index = 0;
-  while (["do", "then", "else", "if", "while", "until"].includes(words[index])) index++;
-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index] ?? "")) index++;
-  if (words[index] === "command") {
-    index++;
-    while (words[index]?.startsWith("-")) index++;
-  }
-  if (words[index] === "env") {
-    index++;
-    while (words[index]?.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index] ?? "")) index++;
-  }
-  const executable = words[index];
-  if (!executable) return null;
-  return { name: executable.split("/").pop() ?? executable, args: words.slice(index + 1) };
-}
-
-function commandReadTarget(invocation: ShellInvocation): string | null {
-  const { name, args } = invocation;
-
-  if (name === "sed") {
-    let index = 0;
-    let scriptProvidedByOption = false;
-    while (index < args.length && args[index].startsWith("-")) {
-      const option = args[index++];
-      if (option === "-e" || option === "--expression" || option === "-f" || option === "--file") {
-        scriptProvidedByOption = true;
-        index++;
-      }
-    }
-    if (!scriptProvidedByOption) index++;
-    for (const arg of args.slice(index)) {
-      if (arg.startsWith("-")) continue;
-      const target = likelyPathReadTarget(arg);
-      if (target) return target;
-    }
-    return null;
-  }
-
-  const files: string[] = [];
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
-    if (arg === "--") {
-      files.push(...args.slice(index + 1));
-      break;
-    }
-    if (name !== "cat" && ["-n", "--lines", "-c", "--bytes", "--pid"].includes(arg)) {
-      index++;
-      continue;
-    }
-    if (arg.startsWith("-")) continue;
-    files.push(arg);
-  }
-  return validReadTarget(files[0]);
-}
-
-function commandGitShowTarget(invocation: ShellInvocation | null): GitShowTarget | null {
-  if (invocation?.name !== "git" || invocation.args[0] !== "show") return null;
-  const object = invocation.args.slice(1).find((arg) => !arg.startsWith("-") && arg.includes(":"));
-  if (!object) return null;
-  const separator = object.indexOf(":");
-  const ref = object.slice(0, separator);
-  const path = object.slice(separator + 1);
-  return ref && likelyPathReadTarget(path) ? { ref, path } : null;
-}
-
-function commandSearchPattern(command: string): string | null {
-  const search = command.match(/\b(?:rg|grep)\b(?:\s+-[^\s]+)*\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
-  return search?.[1] ?? search?.[2] ?? search?.[3] ?? null;
-}
-
-function resolvePosixPath(base: string, target: string): string | null {
-  if (/[$`~]/.test(base) || /[$`~]/.test(target)) return null;
-  const absolute = target.startsWith("/") || (!target.startsWith("/") && base.startsWith("/"));
-  const parts = target.startsWith("/") ? [] : base.split("/").filter(Boolean);
-  for (const part of target.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
-      else if (!absolute) parts.push(part);
-      continue;
-    }
-    parts.push(part);
-  }
-  const resolved = `${absolute ? "/" : ""}${parts.join("/")}`;
-  return resolved || (absolute ? "/" : null);
-}
-
-function commandFilePath(
-  target: string,
-  segments: ShellCommandSegment[],
-  segmentIndex: number,
-  declaredWorkdir: string | null,
-): string | null {
-  if (target.startsWith("/")) return target;
-  let directory = declaredWorkdir ?? "";
-  for (let index = 0; index < segmentIndex; index++) {
-    const invocation = shellInvocation(segments[index].raw);
-    if (invocation?.name !== "cd") continue;
-    const next = invocation.args.find((arg) => !arg.startsWith("-"));
-    if (!next) return null;
-    const resolved = resolvePosixPath(directory, next);
-    if (!resolved) return null;
-    directory = resolved;
-  }
-  return directory ? resolvePosixPath(directory, target) : target;
-}
-
-const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-/** Session ids as `orx agent spawn` prints them, so the spawn card can link to
- * the session it started. The id is only in the output — never the command. */
-const SPAWNED_SESSION_PATTERN = new RegExp(`\\bchat_(${UUID_PATTERN})\\b`, "gi");
-const RUN_TARGET_PATTERN = `(?:${UUID_PATTERN}|[0-9a-f]{8})`;
-
-interface ShellCommandSegment {
-  raw: string;
-  code: string;
-}
-
-function shellCommandSegments(command: string): ShellCommandSegment[] {
-  const segments: ShellCommandSegment[] = [];
-  let raw = "";
-  let code = "";
-  let quote: "\"" | "'" | null = null;
-  let escaped = false;
-  const push = () => {
-    if (raw.trim() || code.trim()) segments.push({ raw: raw.trim(), code: code.trim() });
-    raw = "";
-    code = "";
-  };
-  const scanSubstitution = (start: number): number => {
-    let depth = 1;
-    let nestedQuote: "\"" | "'" | null = null;
-    let nestedEscaped = false;
-    for (let index = start; index < command.length; index++) {
-      const char = command[index];
-      if (nestedEscaped) {
-        nestedEscaped = false;
-        continue;
-      }
-      if (char === "\\" && nestedQuote !== "'") {
-        nestedEscaped = true;
-        continue;
-      }
-      if (nestedQuote) {
-        if (char === nestedQuote) nestedQuote = null;
-        continue;
-      }
-      if (char === "\"" || char === "'") {
-        nestedQuote = char;
-        continue;
-      }
-      if (char === "(") depth++;
-      if (char === ")" && --depth === 0) return index;
-    }
-    return command.length - 1;
-  };
-  const scanBackticks = (start: number): number => {
-    let nestedEscaped = false;
-    for (let index = start; index < command.length; index++) {
-      const char = command[index];
-      if (nestedEscaped) {
-        nestedEscaped = false;
-        continue;
-      }
-      if (char === "\\") {
-        nestedEscaped = true;
-        continue;
-      }
-      if (char === "`") return index;
-    }
-    return command.length - 1;
-  };
-
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index];
-    if (escaped) {
-      raw += char;
-      if (!quote) code += char;
-      escaped = false;
-      continue;
-    }
-    if (char === "\\" && quote !== "'") {
-      raw += char;
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (quote === "\"" && char === "$" && command[index + 1] === "(") {
-        const end = scanSubstitution(index + 2);
-        segments.push(...shellCommandSegments(command.slice(index + 2, end)));
-        raw += command.slice(index, end + 1);
-        index = end;
-        continue;
-      }
-      if (quote === "\"" && char === "`") {
-        const end = scanBackticks(index + 1);
-        segments.push(...shellCommandSegments(command.slice(index + 1, end)));
-        raw += command.slice(index, end + 1);
-        index = end;
-        continue;
-      }
-      raw += char;
-      if (char === quote) quote = null;
-      continue;
-    }
-    if (char === "\"" || char === "'") {
-      raw += char;
-      quote = char;
-      continue;
-    }
-    if (char === "`") {
-      const end = scanBackticks(index + 1);
-      segments.push(...shellCommandSegments(command.slice(index + 1, end)));
-      raw += command.slice(index, end + 1);
-      index = end;
-      continue;
-    }
-    if (char === ";" || char === "|" || char === "&" || char === "(" || char === ")" || char === "\n") {
-      push();
-      continue;
-    }
-    raw += char;
-    code += char;
-  }
-  push();
-  return segments;
-}
-
-function orxCommandSegments(command: string, args: string): ShellCommandSegment[] {
-  return shellCommandSegments(command).filter((segment) => orxArgsMatch(segment.raw, args));
-}
-
-function commandInvokesOrx(command: string, args: string): boolean {
-  return orxCommandSegments(command, args).length > 0;
-}
-
-function spawnedSessionIds(output: string | undefined): string[] {
-  if (!output) return [];
-  const ids = new Set<string>();
-  for (const match of output.slice(0, TOOL_OUTPUT_SCAN_LIMIT).matchAll(SPAWNED_SESSION_PATTERN)) {
-    ids.add(match[0].toLowerCase());
-    if (ids.size >= TOOL_TARGET_LIMIT) break;
-  }
-  return [...ids];
-}
-
-function idsFromToolOutput(output: string | undefined, resource: "runs" | "experiments"): string[] {
-  if (!output) return [];
-  const ids = new Set<string>();
-  const boundedOutput = output.slice(0, TOOL_OUTPUT_SCAN_LIMIT);
-  const patterns = resource === "runs"
-    ? [
-      new RegExp(`/runs/(${UUID_PATTERN})`, "gi"),
-      new RegExp(`\\brun(?:_|\\s+)id:\\s*(${UUID_PATTERN})`, "gi"),
-      new RegExp(`^\\s*RUN\\s+(${UUID_PATTERN})\\b`, "gim"),
-      new RegExp(`\\bRun\\s+(${UUID_PATTERN})\\b`, "g"),
-      new RegExp(`={3,}\\s*(${UUID_PATTERN})\\s*={3,}`, "gi"),
-    ]
-    : [
-      new RegExp(`/experiments/(${UUID_PATTERN})`, "gi"),
-      new RegExp(`^\\s*id:\\s*(${UUID_PATTERN})`, "gim"),
-      new RegExp(`={3,}\\s*(${UUID_PATTERN})\\s*={3,}`, "gi"),
-    ];
-  for (const pattern of patterns) {
-    for (const match of boundedOutput.matchAll(pattern)) {
-      ids.add(match[1]);
-      if (ids.size >= TOOL_TARGET_LIMIT) return [...ids];
-    }
-  }
-  const bareIdLine = new RegExp(`^\\s*(${UUID_PATTERN})(?:\\s|$)`, "gim");
-  for (const match of boundedOutput.matchAll(bareIdLine)) {
-    ids.add(match[1]);
-    if (ids.size >= TOOL_TARGET_LIMIT) break;
-  }
-  return [...ids];
-}
-
-function invocationOffsets(command: string, invocations: ShellCommandSegment[]): Array<{ invocation: ShellCommandSegment; offset: number }> {
-  let cursor = 0;
-  return invocations.map((invocation) => {
-    const next = command.indexOf(invocation.raw, cursor);
-    const offset = next === -1 ? command.indexOf(invocation.raw) : next;
-    cursor = Math.max(cursor, offset + invocation.raw.length);
-    return { invocation, offset: Math.max(0, offset) };
-  });
-}
-
-function assignedIdsBefore(command: string, variable: string, before: number, idPattern: string): string[] {
-  const assignment = new RegExp(
-    `(?:^|[\\s;])(?:export\\s+)?${variable}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s;]+))`,
-    "gi",
-  );
-  let resolved = "";
-  for (const match of command.matchAll(assignment)) {
-    if ((match.index ?? 0) >= before) break;
-    resolved = match[1] ?? match[2] ?? match[3] ?? "";
-  }
-  return [...resolved.matchAll(new RegExp(idPattern, "gi"))].map((match) => match[0]);
-}
-
-function loopIdsBefore(command: string, variable: string, before: number, idPattern: string): string[] {
-  const loop = new RegExp(`\\bfor\\s+${variable}\\s+in\\s+([\\s\\S]*?)(?:;|\\n)\\s*do\\b`, "gi");
-  let values = "";
-  for (const match of command.matchAll(loop)) {
-    const start = match.index ?? 0;
-    if (start >= before) break;
-    const headerEnd = start + match[0].length;
-    if (headerEnd <= before && /\bdone\b/.test(command.slice(headerEnd, before))) continue;
-    values = match[1];
-  }
-  if (/\$\(|`/.test(values)) return [];
-  return [...values.matchAll(new RegExp(idPattern, "gi"))].map((match) => match[0]);
-}
-
-function commandRunIds(command: string, output?: string, preservedIds: string[] = [], legacyIds: string[] = []): string[] {
-  const invocations = orxCommandSegments(command, "logs");
-  const ids = new Set<string>();
-  if (invocations.length === 0) {
-    if (!commandInvokesOrx(command, "logs")) return [];
-    const outputIds = preservedIds.length > 0 ? [] : idsFromToolOutput(output, "runs");
-    for (const id of preservedIds.length > 0 ? preservedIds : outputIds.length > 0 ? outputIds : legacyIds) {
-      ids.add(id);
-      if (ids.size >= TOOL_TARGET_LIMIT) break;
-    }
-    return normalizedTargetIds([...ids]);
-  }
-  let hasUnresolvedTarget = false;
-  for (const { invocation, offset } of invocationOffsets(command, invocations)) {
-    const argv = orxArgv(invocation.raw);
-    if (argv?.[0] !== "logs") continue;
-    const words = argv.slice(1);
-    let target: string | null = null;
-    for (let index = 0; index < words.length; index++) {
-      const word = words[index];
-      if (word === "--head") continue;
-      if (word === "--bytes" || word === "--range") {
-        index++;
-        continue;
-      }
-      if (word.startsWith("--bytes=") || word.startsWith("--range=")) continue;
-      target = word;
-      break;
-    }
-    if (!target) {
-      hasUnresolvedTarget = true;
-      continue;
-    }
-    if (new RegExp(`^${RUN_TARGET_PATTERN}$`, "i").test(target)) {
-      ids.add(target);
-      continue;
-    }
-    const variableMatch = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(target);
-    if (!variableMatch) {
-      hasUnresolvedTarget = true;
-      continue;
-    }
-    const variable = variableMatch[1];
-    const assignmentIds = assignedIdsBefore(command, variable, offset, RUN_TARGET_PATTERN);
-    for (const id of assignmentIds) ids.add(id);
-    const loopIds = loopIdsBefore(command, variable, offset, RUN_TARGET_PATTERN);
-    for (const id of loopIds) ids.add(id);
-    if (assignmentIds.length === 0 && loopIds.length === 0) hasUnresolvedTarget = true;
-  }
-  if (ids.size === 0 || hasUnresolvedTarget) {
-    const outputIds = preservedIds.length > 0 ? [] : idsFromToolOutput(output, "runs");
-    const fallback = preservedIds.length > 0 ? preservedIds : outputIds.length > 0 ? outputIds : legacyIds;
-    for (const id of fallback) {
-      ids.add(id);
-      if (ids.size >= TOOL_TARGET_LIMIT) break;
-    }
-  }
-  return normalizedTargetIds([...ids]);
-}
-
-function commandExperimentIds(command: string, output?: string, preservedIds: string[] = [], legacyIds: string[] = []): string[] {
-  const invocations = orxCommandSegments(command, "exp\\s+(?:status|desc)");
-  if (invocations.length === 0) return [];
-  const ids = new Set<string>();
-  let hasUnresolvedTarget = false;
-  for (const { invocation, offset } of invocationOffsets(command, invocations)) {
-    const argv = orxArgv(invocation.raw);
-    const target = argv?.[0] === "exp" && (argv[1] === "status" || argv[1] === "desc")
-      ? argv[2]
-      : null;
-    let resolved = false;
-    if (target && new RegExp(`^${RUN_TARGET_PATTERN}$`, "i").test(target)) {
-      ids.add(target);
-      resolved = true;
-    }
-    const variableMatch = target ? /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(target) : null;
-    if (variableMatch) {
-      const variable = variableMatch[1];
-      const assignmentIds = assignedIdsBefore(command, variable, offset, RUN_TARGET_PATTERN);
-      if (assignmentIds.length > 0) {
-        for (const id of assignmentIds) ids.add(id);
-        resolved = true;
-      }
-      const loopIds = loopIdsBefore(command, variable, offset, RUN_TARGET_PATTERN);
-      for (const id of loopIds) ids.add(id);
-      if (loopIds.length > 0) resolved = true;
-    }
-    if (!resolved) hasUnresolvedTarget = true;
-  }
-  if (ids.size === 0 || hasUnresolvedTarget) {
-    const outputIds = preservedIds.length > 0 ? [] : idsFromToolOutput(output, "experiments");
-    const fallback = preservedIds.length > 0 ? preservedIds : outputIds.length > 0 ? outputIds : legacyIds;
-    for (const id of fallback) {
-      ids.add(id);
-      if (ids.size >= TOOL_TARGET_LIMIT) break;
-    }
-  }
-  return normalizedTargetIds([...ids]);
-}
-
-/** User-facing activity inferred from the structured tool input. Shell calls
- * get a small set of realistic recognizers; unknown commands keep their actual
- * command after the shell wrapper is removed. */
-const toolActivities = new WeakMap<ChatPart, { locale: string; activity: ToolActivity }>();
-
-function toolActivity(part: ChatPart): ToolActivity {
-  const locale = getLocale();
-  const cached = toolActivities.get(part);
-  if (cached?.locale === locale) return cached.activity;
-  const activity = computeToolActivity(part);
-  // Stream updates replace parts; weak keys release labels with their transcript.
-  toolActivities.set(part, { locale, activity });
-  return activity;
-}
-
-function computeToolActivity(part: ChatPart): ToolActivity {
-  const tool = part.tool ?? "tool";
-  const input = part.state?.input ?? {};
-  const argumentsValue = input.arguments;
-  const argumentsInput = argumentsValue && typeof argumentsValue === "object" && !Array.isArray(argumentsValue)
-    ? Object.fromEntries(Object.entries(argumentsValue))
-    : {};
-  const normalizedInput = { ...input, ...argumentsInput };
-  const rawCommand = inputString(normalizedInput, "command", "cmd");
-  const commandArgv = exactInputStringArray(normalizedInput, "commandArgv");
-  const toolOutput = part.state?.output || part.state?.error;
-  const legacyTargetIds = normalizedTargetIds(inputStringArray(normalizedInput, "targetIds"));
-  const resourceRunIds = normalizedTargetIds(inputStringArray(normalizedInput, "runTargetIds"));
-  const resourceExperimentIds = normalizedTargetIds(inputStringArray(normalizedInput, "experimentTargetIds"));
-  const filePath = inputString(normalizedInput, "filePath", "file_path", "notebookPath", "notebook_path", "path");
-  const description = inputString(normalizedInput, "description");
-  if (part.state?.title === "subagent") return { kind: "agent", label: description ?? m.activity_ran_subagent() };
-  const alphaxivTool = [tool, part.state?.title]
-    .map((name) => name?.match(ALPHAXIV_TOOL)?.[1])
-    .find((name) => name != null);
-  if (alphaxivTool) return alphaxivActivity(alphaxivTool.toLowerCase(), normalizedInput);
-  const toolSegments = tool.toLowerCase().split(/(?::|\.|__)+/);
-  const baseTool = toolSegments.at(-1) ?? tool.toLowerCase();
-  if (baseTool === "run" && toolSegments.includes("web")) {
-    const query = arrayInputString(normalizedInput, "search_query", "q");
-    const imageQuery = arrayInputString(normalizedInput, "image_query", "q");
-    const pattern = arrayInputString(normalizedInput, "find", "pattern");
-    if (query) return { kind: "web", label: m.activity_searched_web({ query }) };
-    if (imageQuery) return { kind: "web", label: m.activity_searched_images({ query: imageQuery }) };
-    if (pattern) return { kind: "web", label: m.activity_searched_web_page({ pattern }) };
-    if (Array.isArray(normalizedInput.open)) return { kind: "web", label: m.chat_panel_opened_web_pages() };
-    if (Array.isArray(normalizedInput.weather)) return { kind: "web", label: m.chat_panel_checked_the_weather() };
-    if (Array.isArray(normalizedInput.finance)) return { kind: "web", label: m.chat_panel_checked_market_data() };
-    if (Array.isArray(normalizedInput.sports)) return { kind: "web", label: m.chat_panel_checked_sports_data() };
-    if (Array.isArray(normalizedInput.time)) return { kind: "web", label: m.chat_panel_checked_local_times() };
-    return { kind: "web", label: m.chat_panel_browsed_the_web() };
-  }
-  const normalizedTool = new Map([
-    ["read_file", "read"],
-    ["write_file", "write"],
-    ["edit_file", "edit"],
-    ["exec", "bash"],
-    ["exec_command", "bash"],
-    ["run_command", "bash"],
-    ["agent", "task"],
-    ["collabagenttoolcall", "subagent"],
-    // orx's own compaction marker reads as the agents' automatic one.
-    ["compacted", "contextcompaction"],
-    ["imported", "importedchat"],
-    ["subagentactivity", "subagent"],
-  ]).get(baseTool) ?? baseTool;
-  switch (normalizedTool) {
-    case "shell":
-    case "bash": {
-      const proposed = (proposal: ProjectProposal): ToolActivity => ({
-        kind: "project",
-        label: m.activity_proposed_project({ name: autoDir(proposal.name) }),
-        projectProposal: part.state?.status === "completed" ? proposal : undefined,
-      });
-      if (!rawCommand && !commandArgv?.length) {
-        // ACP agents may name the command only in the call's title.
-        const titled = shellCommandSegments(meaningfulCommand(part.state?.title ?? ""))
-          .map((segment) => projectProposal(orxArgv(segment.raw))).find(Boolean);
-        return titled ? proposed(titled) : { kind: "command", label: m.chat_panel_ran_a_command() };
-      }
-      const command = meaningfulCommand(rawCommand ?? commandArgv?.join(" ") ?? "");
-      const shellSegments = shellCommandSegments(command);
-      let literatureInputs: Array<string | readonly string[]> = shellSegments.map((segment) => segment.raw);
-      if (commandArgv?.length) {
-        const wrapperBody = shellWrapperBody(commandArgv);
-        literatureInputs = wrapperBody === null
-          ? [commandArgv]
-          : shellCommandSegments(normalizeShellBody(wrapperBody)).map((segment) => segment.raw);
-      }
-      const proposal = literatureInputs.map((input) => projectProposal(orxArgv(input))).find(Boolean);
-      if (proposal) return proposed(proposal);
-      const litCalls = literatureInputs.flatMap((input) => parseOrxLit(input) ?? []);
-      const litCall = litCalls[0] ?? null;
-      const hasNonLiteratureOrx = literatureInputs.some((input) => {
-        const argv = orxArgv(input);
-        return argv !== null && argv[0] !== "discover" && argv[0] !== "paper";
-      });
-      if (litCall && !hasNonLiteratureOrx) {
-        const chainedSearches = litCalls.filter((call) => call.kind === "discover");
-        const queries = chainedSearches.length > 1
-          ? chainedSearches.flatMap((call) => call.query ? [call.query] : [])
-          : litCall.kind === "discover" && !litCall.query
-            ? recordedDiscoveryQueries(commandArgv ? shellWrapperBody(commandArgv) ?? command : command, toolOutput ?? "", litCall.strategy)
-            : [];
-        const oneStrategy = new Set(chainedSearches.map((call) => call.strategy)).size <= 1;
-        const discoveryLabel = litCall.kind === "discover" && oneStrategy
-          ? {
-            keyword: m.activity_searched_alphaxiv_full_text(),
-            embedding: m.activity_searched_alphaxiv_semantically(),
-            openalex: m.activity_searched_openalex(),
-            biorxiv: m.activity_searched_biorxiv(),
-            pubmed: m.activity_searched_pubmed(),
-            arxiv: m.activity_searched_arxiv(),
-            semanticscholar: m.activity_searched_semantic_scholar(),
-          }[litCall.strategy]
-          : null;
-        const literatureCommand = commandArgv ? shellWrapperBody(commandArgv) ?? command : command;
-        const paperIds = [...new Set([
-          ...litCalls.flatMap((call) => call.kind === "paper" && call.id ? [call.id] : []),
-          ...loopPaperIds(literatureCommand),
-        ])];
-        const searched = discoveryLabel ?? m.activity_searched_literature();
-        const query = litCall.kind === "discover" ? litCall.query ?? (queries.length === 1 ? queries[0] : null) : null;
-        const label = litCall.kind === "paper"
-          ? paperIds.length > 1
-            ? m.activity_read_papers({ count: fmtNumber(paperIds.length) })
-            : paperIds[0] ? m.activity_read_target({ target: ltr(paperIds[0]) }) : m.activity_read_paper()
-          : queries.length > 1
-            ? m.activity_for_queries({ activity: searched, count: fmtNumber(queries.length) })
-            : query ? m.activity_for_query({ activity: searched, query }) : searched;
-        const progressLabel = litCall.kind === "paper"
-          ? m.activity_reading_paper()
-          : litCall.query
-            ? m.activity_searching_literature_for({ query: litCall.query })
-            : m.activity_searching_literature();
-        return { kind: litCall.kind === "paper" ? "read" : "search", label, progressLabel, litCall, queries, paperIds: litCall.kind === "paper" ? paperIds : undefined };
-      }
-
-      if (commandInvokesOrx(command, "agent\\s+spawn")) {
-        return {
-          kind: "agent",
-          label: m.chat_panel_delegated_a_task_to_a_new_agent(),
-          spawnedSessionIds: spawnedSessionIds(toolOutput),
-          litCall: litCall ?? undefined,
-        };
-      }
-      const shellInvocations = shellSegments.map((segment) => shellInvocation(segment.raw));
-      const readsExperimentStatus = commandInvokesOrx(command, "exp\\s+status");
-      const readsExperimentNotes = commandInvokesOrx(command, "exp\\s+desc");
-      const updatesExperimentNotes = orxCommandSegments(command, "exp\\s+desc").some((segment) => {
-        const argv = orxArgv(segment.raw) ?? [];
-        return argv.some(
-          (token) => token === "--set" || token.startsWith("--set=") || token === "--stdin",
-        );
-      });
-      const notesLabel = updatesExperimentNotes ? m.activity_updated_experiment_notes() : m.activity_read_experiment_notes();
-      const combinedLabel = updatesExperimentNotes
-        ? m.activity_checked_status_updated_notes()
-        : m.activity_reviewed_status_notes();
-      if (commandInvokesOrx(command, "logs")) {
-        const runIds = commandRunIds(command, toolOutput, resourceRunIds, legacyTargetIds);
-        const label = runIds.length === 1 ? m.activity_reviewed_run_log() : m.activity_reviewed_run_logs();
-        return {
-          kind: "log",
-          label,
-          progressLabel: m.activity_reading_run_log(),
-          runIds,
-          runLabel: (experiment) => m.activity_read_log_of({ experiment }),
-          runProgressLabel: (experiment) => m.activity_reading_log_of({ experiment }),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (commandInvokesOrx(command, "exp\\s+run")) {
-        return {
-          kind: "run",
-          label: m.chat_panel_started_an_experiment_run(),
-          progressLabel: m.activity_launching_experiment(),
-          runIds: idsFromToolOutput(toolOutput, "runs"),
-          runLabel: (experiment) => m.activity_launched_experiment({ experiment }),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (commandInvokesOrx(command, "exp\\s+wait")) {
-        return {
-          kind: "run",
-          label: m.chat_panel_waited_for_an_experiment_run(),
-          progressLabel: m.activity_waiting_on_run(),
-          runIds: idsFromToolOutput(toolOutput, "runs"),
-          runLabel: (experiment) => m.activity_waited_on_experiment({ experiment }),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (commandInvokesOrx(command, "exp\\s+cancel")) {
-        return {
-          kind: "run",
-          label: m.chat_panel_requested_an_experiment_stop(),
-          runIds: idsFromToolOutput(toolOutput, "runs"),
-          runLabel: (experiment) => m.activity_stopped_experiment({ experiment }),
-          litCall: litCall ?? undefined,
-        };
-      }
-      const readsProject = commandInvokesOrx(command, "project\\s+view");
-      if (readsProject && readsExperimentStatus && readsExperimentNotes) {
-        return {
-          kind: "project",
-          label: combinedLabel,
-          experimentIds: commandExperimentIds(command, toolOutput, resourceExperimentIds, legacyTargetIds),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (readsProject && readsExperimentNotes) {
-        return {
-          kind: "project",
-          label: notesLabel,
-          experimentIds: commandExperimentIds(command, toolOutput, resourceExperimentIds, legacyTargetIds),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (readsProject && readsExperimentStatus) {
-        return {
-          kind: "project",
-          label: m.chat_panel_checked_experiment_status(),
-          experimentIds: commandExperimentIds(command, toolOutput, resourceExperimentIds, legacyTargetIds),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (readsProject) {
-        return { kind: "project", label: m.chat_panel_read_project_details(), litCall: litCall ?? undefined };
-      }
-      if (readsExperimentStatus && readsExperimentNotes) {
-        return {
-          kind: "project",
-          label: combinedLabel,
-          experimentIds: commandExperimentIds(command, toolOutput, resourceExperimentIds, legacyTargetIds),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (readsExperimentStatus) {
-        return {
-          kind: "project",
-          label: m.chat_panel_checked_experiment_status(),
-          experimentIds: commandExperimentIds(command, toolOutput, resourceExperimentIds, legacyTargetIds),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (readsExperimentNotes) {
-        return {
-          kind: "project",
-          label: notesLabel,
-          experimentIds: commandExperimentIds(command, toolOutput, resourceExperimentIds, legacyTargetIds),
-          litCall: litCall ?? undefined,
-        };
-      }
-      if (commandInvokesOrx(command, "create-experiment")) {
-        return { kind: "project", label: m.activity_created_an_experiment(), progressLabel: m.activity_creating_an_experiment(), litCall: litCall ?? undefined };
-      }
-      if (commandInvokesOrx(command, "runs?")) {
-        return { kind: "project", label: m.chat_panel_listed_project_runs(), litCall: litCall ?? undefined };
-      }
-      if (commandInvokesOrx(command, "projects")) {
-        return { kind: "project", label: m.chat_panel_listed_projects(), litCall: litCall ?? undefined };
-      }
-      if (commandInvokesOrx(command, "compute")) {
-        return { kind: "project", label: m.chat_panel_checked_compute_options(), litCall: litCall ?? undefined };
-      }
-
-      const gitShowTarget = shellInvocations
-        .map(commandGitShowTarget)
-        .find((target) => target != null);
-      if (gitShowTarget) {
-        const skillName = skillNameFromPath(gitShowTarget.path);
-        return {
-          kind: skillName ? "skill" : "read",
-          label: skillName ? m.activity_read_skill({ name: ltr(skillName) }) : m.activity_read_target({ target: ltr(baseName(gitShowTarget.path)) }),
-          ...guideFields(skillName),
-          filePath: gitShowTarget.path,
-          fileRef: gitShowTarget.ref,
-          labelTarget: skillName ? `${skillName} skill` : baseName(gitShowTarget.path),
-        };
-      }
-
-      const readSegmentIndex = shellInvocations.findIndex((invocation) =>
-        invocation != null && ["sed", "cat", "head", "tail"].includes(invocation.name),
-      );
-      const readInvocation = readSegmentIndex >= 0 ? shellInvocations[readSegmentIndex] : null;
-      const readTarget = readInvocation ? commandReadTarget(readInvocation) : null;
-      const readPath = readTarget
-        ? commandFilePath(
-          readTarget,
-          shellSegments,
-          readSegmentIndex,
-          inputString(normalizedInput, "cwd", "workdir"),
-        )
-        : null;
-      if (readTarget && readPath) {
-        const skillName = skillNameFromPath(readPath);
-        return {
-          kind: skillName ? "skill" : "read",
-          label: skillName ? m.activity_read_skill({ name: ltr(skillName) }) : m.activity_read_target({ target: ltr(baseName(readTarget)) }),
-          ...guideFields(skillName),
-          filePath: readPath,
-          labelTarget: skillName ? `${skillName} skill` : baseName(readTarget),
-        };
-      }
-      if (shellInvocations.some((invocation) =>
-        invocation?.name === "find"
-        || invocation?.name === "ls"
-        || (invocation?.name === "rg" && invocation.args.includes("--files")),
-      )) {
-        return { kind: "search", label: m.chat_panel_listed_files() };
-      }
-      const searchSegmentIndex = shellInvocations.findIndex((invocation) =>
-        invocation?.name === "rg" || invocation?.name === "grep",
-      );
-      if (searchSegmentIndex >= 0) {
-        const pattern = commandSearchPattern(shellSegments[searchSegmentIndex].raw);
-        return {
-          kind: "search",
-          label: pattern ? m.activity_searched_code_for({ pattern: ltr(pattern) }) : m.activity_searched_code(),
-          searchPattern: pattern ?? undefined,
-        };
-      }
-      const gitInvocation = shellInvocations.find((invocation) => invocation?.name === "git");
-      const gitAction = gitInvocation?.args[0];
-      if (gitAction === "grep") {
-        const pattern = gitInvocation?.args.slice(1).find((arg) => !arg.startsWith("-"));
-        return {
-          kind: "search",
-          label: pattern ? m.activity_searched_code_for({ pattern: ltr(pattern) }) : m.activity_searched_code(),
-          searchPattern: pattern,
-        };
-      }
-      if (gitAction === "status") return { kind: "command", label: m.chat_panel_checked_git_status() };
-      if (gitAction === "diff") return { kind: "command", label: m.chat_panel_reviewed_code_changes() };
-      if (gitAction === "log") return { kind: "command", label: m.chat_panel_read_git_history() };
-      const packageAction = (action: string) => shellInvocations.some((invocation) => {
-        if (!invocation || !["cargo", "pnpm", "npm", "yarn"].includes(invocation.name)) return false;
-        return invocation.args[0] === action || (invocation.args[0] === "run" && invocation.args[1] === action);
-      });
-      if (packageAction("test")) return { kind: "command", label: m.chat_panel_ran_tests() };
-      if (shellInvocations.some((invocation) => invocation?.name === "tsc") || packageAction("typecheck")) {
-        return { kind: "command", label: m.chat_panel_checked_types() };
-      }
-      if (packageAction("lint")) return { kind: "command", label: m.chat_panel_checked_code_style() };
-      if (packageAction("build")) return { kind: "command", label: m.chat_panel_built_the_project() };
-      return { kind: "command", label: m.activity_ran_command({ command: ltr(command) }) };
-    }
-    case "skill": {
-      const skillName = inputString(normalizedInput, "skill", "name");
-      const filePath = skillName ? nativeOrxSkillPath(tool, skillName) : null;
-      return {
-        kind: "skill",
-        label: skillName ? m.activity_loaded_skill({ name: ltr(skillName) }) : m.activity_loaded_a_skill(),
-        ...guideFields(skillName),
-        filePath: filePath ?? undefined,
-        labelTarget: filePath && skillName ? `${skillName} skill` : undefined,
-      };
-    }
-    case "read": {
-      const target = filePath ? baseName(filePath) : null;
-      const skillName = filePath ? skillNameFromPath(filePath) : null;
-      if (skillName) {
-        return {
-          kind: "skill",
-          label: m.activity_read_skill({ name: ltr(skillName) }),
-          ...guideFields(skillName),
-          filePath: filePath ?? undefined,
-          labelTarget: `${skillName} skill`,
-        };
-      }
-      return target
-        ? { kind: "read", label: m.activity_read_target({ target: ltr(target) }), filePath: filePath ?? undefined, labelTarget: target }
-        : { kind: "read", label: m.chat_panel_read_a_file() };
-    }
-    case "edit":
-    case "write":
-    case "notebookedit": {
-      const change = editChange(normalizedInput);
-      const resolvedPath = filePath ?? change?.path ?? null;
-      const target = resolvedPath ? baseName(resolvedPath) : null;
-      const label = target
-        ? change?.type === "add"
-          ? m.activity_created_target({ target: ltr(target) })
-          : change?.type === "delete"
-            ? m.activity_deleted_target({ target: ltr(target) })
-            : m.activity_edited_target({ target: ltr(target) })
-        : null;
-      return target
-        ? { kind: "edit", label: label ?? m.chat_panel_edited_a_file(), filePath: resolvedPath ?? undefined, labelTarget: target }
-        : { kind: "edit", label: m.chat_panel_edited_a_file() };
-    }
-    case "grep": {
-      const pattern = inputString(normalizedInput, "pattern");
-      return {
-        kind: "search",
-        label: pattern ? m.activity_searched_code_for({ pattern: ltr(pattern) }) : m.activity_searched_code(),
-        searchPattern: pattern ?? undefined,
-      };
-    }
-    case "glob": {
-      const pattern = inputString(normalizedInput, "pattern");
-      return { kind: "search", label: pattern ? m.activity_listed_files_matching({ pattern: ltr(pattern) }) : m.chat_panel_listed_files() };
-    }
-    case "websearch": {
-      const query = inputString(normalizedInput, "query");
-      const url = inputString(normalizedInput, "url");
-      const pattern = inputString(normalizedInput, "pattern");
-      if (query) return { kind: "web", label: m.activity_searched_web({ query }) };
-      if (pattern && url) return { kind: "web", label: m.activity_searched_on_page({ pattern }) };
-      if (url) return { kind: "web", label: m.activity_opened_target({ target: ltr(url) }) };
-      return { kind: "web", label: description ?? m.chat_panel_browsed_the_web() };
-    }
-    case "webfetch": {
-      const url = inputString(normalizedInput, "url");
-      return { kind: "web", label: url ? m.activity_read_target({ target: ltr(url) }) : description ?? m.activity_read_web_page() };
-    }
-    case "task":
-      // Always the task description — the row is the sub-agent's identity;
-      // liveness is the shimmer, and the current step lives in its tab.
-      return { kind: "agent", label: description ?? m.activity_ran_subagent() };
-    case "subagent":
-      return { kind: "agent", label: isParentUpdate(part) ? m.activity_sent_update_to_parent() : description ?? subagentLine(normalizedInput) };
-    case "error":
-      return { kind: "command", label: m.chat_panel_tool_failed() };
-    case "harnessfailover": {
-      const from = inputString(normalizedInput, "fromName", "from");
-      const to = inputString(normalizedInput, "toName", "to");
-      return { kind: "agent", label: from && to ? m.activity_switched_harness({ from: ltr(from), to: ltr(to) }) : part.state?.title ?? tool };
-    }
-    case "importedchat":
-      return { kind: "project", label: m.activity_imported_chat(), aside: true };
-    case "contextcompaction":
-      return {
-        kind: "command",
-        label: part.state?.status === "error"
-          ? m.activity_compacting_failed()
-          // A row left running (the host died mid-compaction) is not a success.
-          : part.state?.status === "running"
-            ? m.activity_compacting_context()
-            : m.activity_compacted_context(),
-        progressLabel: m.activity_compacting_context(),
-        aside: true,
-      };
-    default: {
-      const detail = description ?? filePath ?? rawCommand ?? part.state?.title ?? "";
-      return { kind: "command", label: detail ? `${tool}: ${detail}` : tool };
-    }
-  }
-}
-
-/** The tool of an alphaXiv MCP call: Claude names it `mcp__alphaxiv__x`, Codex
- * `alphaxiv:x` (`orx_alphaxiv:x` when the user configured their own `alphaxiv`),
- * OpenCode `orx_alphaxiv_x`; ACP agents put such a name, or `Tool: alphaxiv/x`,
- * in the title. Anchored so commands and URLs never match. */
-const ALPHAXIV_TOOL = /^(?:tool: )?(?:mcp__)?(?:orx_)?alphaxiv(?:__|[:/_])([a-z0-9_]+)$/i;
-
-function alphaxivActivity(tool: string, input: Record<string, unknown>): ToolActivity {
-  const row = (kind: ToolActivityKind, label: string, paper?: string, approvalLabel?: string): ToolActivity => ({
-    kind,
-    label,
-    approvalLabel,
-    // Paper arguments may be full titles, which have no page to link.
-    litCall: { kind: "paper", source: "alphaxiv", id: paper && !/\s/.test(paper) ? paper : undefined },
-    // Saving a paper or reading notes on it does not read it.
-    paperIds: [],
-  });
-  const read = (label: string, paper: string | null): ToolActivity => ({
-    ...row("read", label, paper ?? undefined),
-    paperIds: paper && !/\s/.test(paper) ? [paper] : [],
-  });
-  const readPaper = (paper: string | null) =>
-    paper ? m.activity_read_target({ target: ltr(paper) }) : m.activity_read_paper();
-  const forQuery = (activity: string, query: string | null) =>
-    query ? m.activity_for_query({ activity, query }) : activity;
-
-  switch (tool) {
-    case "list_library":
-      return row("read", m.activity_alphaxiv_read_library());
-    case "list_annotated_papers":
-      return row("read", m.activity_alphaxiv_listed_annotated_papers());
-    case "get_paper_notes": {
-      const paper = inputString(input, "paper_id_or_url");
-      const label = paper
-        ? m.activity_alphaxiv_read_notes_on({ paper: ltr(paper) })
-        : m.activity_alphaxiv_read_notes_on_a_paper();
-      return row("read", label, paper ?? undefined);
-    }
-    case "save_papers_to_folder": {
-      const papers = exactInputStringArray(input, "paper_ids_or_urls") ?? [];
-      const only = papers.length === 1 ? papers[0] : undefined;
-      const label = only
-        ? m.activity_alphaxiv_saved_paper({ paper: ltr(only) })
-        : m.activity_alphaxiv_saved_papers({ count: fmtNumber(papers.length) });
-      return row("edit", label, only, alphaxivApprovalLabel(tool, input));
-    }
-    case "create_folder": {
-      const name = inputString(input, "name");
-      return row(
-        "edit",
-        name ? m.activity_alphaxiv_created_folder({ name }) : m.activity_alphaxiv_created_a_folder(),
-        undefined,
-        alphaxivApprovalLabel(tool, input),
-      );
-    }
-    case "answer_pdf_queries": {
-      const paper = inputString(input, "paper");
-      const queries = typeof input.queries === "string" ? [input.queries] : exactInputStringArray(input, "queries") ?? [];
-      const label = queries.length > 1
-        ? m.activity_for_queries({ activity: readPaper(paper), count: fmtNumber(queries.length) })
-        : forQuery(readPaper(paper), queries[0] ?? null);
-      return read(label, paper);
-    }
-    case "get_paper_content": {
-      const paper = inputString(input, "url");
-      return read(readPaper(paper), paper);
-    }
-    case "read_files_from_github_repository": {
-      const repository = inputString(input, "githubUrl")
-        ?.replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
-        .replace(/(?:\.git)?\/*$/, "");
-      const path = inputString(input, "path")?.replace(/^\/+/, "");
-      const target = repository && path ? `${repository}/${path}` : repository;
-      return row("read", target ? m.activity_read_target({ target: ltr(target) }) : m.activity_alphaxiv_read_github_repository());
-    }
-    case "discover_papers": {
-      const keywords = exactInputStringArray(input, "keywords") ?? [];
-      const query = inputString(input, "question") ?? (keywords.join(", ") || null);
-      return {
-        ...row("search", forQuery(m.activity_searched_alphaxiv(), query)),
-        progressLabel: query ? m.activity_searching_literature_for({ query }) : m.activity_searching_literature(),
-      };
-    }
-    case "find_researchers":
-      return row("search", forQuery(m.activity_alphaxiv_searched_researchers(), inputString(input, "topic", "query")));
-    case "get_researcher":
-    case "resolve_researchers": {
-      const count = Array.isArray(input.people)
-        ? input.people.length
-        : exactInputStringArray(input, "researchers")?.length ?? 0;
-      const only = count === 1
-        ? arrayInputString(input, "people", "name") ?? exactInputStringArray(input, "researchers")?.[0]
-        : null;
-      const label = only
-        ? m.activity_alphaxiv_looked_up_researcher({ name: only })
-        : count > 1
-          ? m.activity_alphaxiv_looked_up_researchers({ count: fmtNumber(count) })
-          : m.activity_alphaxiv_looked_up_some_researchers();
-      return row("search", label);
-    }
-    case "get_researcher_papers": {
-      const researchers = exactInputStringArray(input, "researchers") ?? [];
-      const label = researchers.length === 1
-        ? m.activity_alphaxiv_listed_papers_by({ name: researchers[0] })
-        : researchers.length > 1
-          ? m.activity_alphaxiv_listed_papers_by_researchers({ count: fmtNumber(researchers.length) })
-          : m.activity_alphaxiv_listed_researcher_papers();
-      return row("search", label);
-    }
-    case "get_hot_feed":
-      return row("read", m.activity_alphaxiv_checked_trending_papers());
-    default:
-      return row("command", m.activity_used_alphaxiv());
-  }
-}
-
-/** What an alphaXiv write asks to do, naming its folders once `folders` has them. */
-function alphaxivApprovalLabel(
-  tool: string,
-  input: Record<string, unknown>,
-  folders?: AlphaXivFolder[],
-): string | undefined {
-  const folderName = (key: string) => {
-    const id = inputString(input, key);
-    return id ? folders?.find((folder) => folder.id === id)?.name : undefined;
-  };
-
-  switch (tool) {
-    case "save_papers_to_folder": {
-      const papers = exactInputStringArray(input, "paper_ids_or_urls") ?? [];
-      const folder = folderName("folder_id");
-      if (papers.length === 1) {
-        return folder ? m.activity_alphaxiv_save_a_paper_to({ folder }) : m.activity_alphaxiv_save_a_paper();
-      }
-      const count = fmtNumber(papers.length);
-      return folder ? m.activity_alphaxiv_save_papers_to({ count, folder }) : m.activity_alphaxiv_save_papers({ count });
-    }
-    case "create_folder": {
-      const name = inputString(input, "name");
-      const parent = folderName("parent_folder_id");
-      if (!name) return m.activity_alphaxiv_create_a_folder();
-      return parent ? m.activity_alphaxiv_create_folder_in({ name, parent }) : m.activity_alphaxiv_create_folder({ name });
-    }
-  }
 }
 
 /** The body of an alphaXiv write's approval card: what it writes, with each paper linked by title. */
@@ -2273,392 +1035,6 @@ function AlphaXivApproval({ tool, input }: { tool: string; input: Record<string,
       )}
     </>
   );
-}
-
-/** Readable one-liner for a Codex sub-agent spawn/activity row, from the
- * collab item fields the backend put in `state.input`. The model-assigned
- * agent name (`nickname`) is the row's identity when present — matching how
- * Claude rows show the task description — with the generic verb phrasing as
- * the fallback. */
-function subagentLine(input: Record<string, unknown>): string {
-  const nickname = typeof input.nickname === "string" && input.nickname
-    ? input.nickname.replace(/[_-]+/g, " ")
-    : "";
-  // Sentence-cased for label-initial use; the bare snake_case name stays
-  // lowercase when composed mid-sentence ("Sent input to audit experiments").
-  const nickLabel = nickname && nickname.charAt(0).toUpperCase() + nickname.slice(1);
-  if (nickLabel) return nickLabel;
-  switch (typeof input.tool === "string" ? input.tool : "") {
-    case "spawnAgent":
-      return m.activity_spawned_agent();
-    case "sendInput":
-      return m.activity_sent_input_to_agent();
-    case "resumeAgent":
-      return m.activity_resumed_agent();
-    case "wait":
-      return m.activity_waiting_on_agent();
-    case "closeAgent":
-      return m.activity_closed_agent();
-  }
-  switch (typeof input.kind === "string" ? input.kind : "") {
-    case "started":
-      return m.activity_subagent_started();
-    case "interacted":
-      // Codex's cross-agent interaction marker — in practice, the agent
-      // handing its report up when it finishes.
-      return m.activity_agent_reported_back();
-    case "interrupted":
-      return m.activity_subagent_interrupted();
-  }
-  return m.activity_subagent();
-}
-
-function ToolActivityIcon({ activity, className = "" }: { activity: ToolActivity; className?: string }) {
-  const props = { size: 16, strokeWidth: 1.75, className: "tool-kind-icon" };
-  let icon: React.ReactNode = <SquareTerminal {...props} />;
-  if (activity.litCall) {
-    icon = <LitSourceLogo source={activity.litCall.source} size={16} className="tool-kind-icon" />;
-  } else {
-    switch (activity.kind) {
-      case "skill":
-        icon = <BookMarked {...props} />;
-        break;
-      case "read":
-        icon = /\.(?:md|markdown|txt|rst|tex|csv|tsv|log)$/i.test(activity.filePath ?? "")
-          ? <FileText {...props} />
-          : <FileCode {...props} />;
-        break;
-      case "project":
-      case "run":
-        icon = <FlaskConical {...props} />;
-        break;
-      case "log":
-        icon = <ScrollText {...props} />;
-        break;
-      case "search":
-        icon = <Search {...props} />;
-        break;
-      case "edit":
-        icon = <Pencil {...props} />;
-        break;
-      case "web":
-        icon = <Globe {...props} />;
-        break;
-      case "agent":
-        icon = <Users {...props} />;
-        break;
-      case "command":
-        break;
-    }
-  }
-  return <span className={`flex h-6 shrink-0 items-center ${className}`}>{icon}</span>;
-}
-
-function ToolTargetOverflow({
-  items,
-  onOpen,
-  onSelect,
-  targetType,
-}: {
-  items: Array<{ id: string; label: string }>;
-  onOpen?: OpenTranscriptTarget;
-  onSelect?: (id: string) => void;
-  targetType: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const revealRef = useRef<HTMLSpanElement>(null);
-  const focusReveal = useRef(false);
-
-  useEffect(() => {
-    if (!open || !focusReveal.current) return;
-    focusReveal.current = false;
-    revealRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
-  }, [open]);
-
-  return (
-    <span className="tool-target-overflow inline">
-      {open && (
-        <span className="tool-target-reveal" ref={revealRef}>
-          {items.map((item, index) => (
-            <span key={item.id}>
-              {index > 0 && ", "}
-              {onOpen || onSelect ? (
-                <button
-                  className="tool-target"
-                  {...(onOpen
-                    ? tabOpenGestureHandlers<HTMLButtonElement>(
-                      (intent) => onOpen(item.id, intent),
-                      { stopPropagation: true },
-                    )
-                    : {
-                      onClick: (event: ReactMouseEvent<HTMLButtonElement>) => {
-                        event.stopPropagation();
-                        onSelect?.(item.id);
-                      },
-                    })}
-                >
-                  {item.label}
-                </button>
-              ) : (
-                <span>{item.label}</span>
-              )}
-            </span>
-          ))}
-        </span>
-      )}
-      {open && ", "}
-      <button
-        className="tool-target-more"
-        aria-expanded={open}
-        aria-label={open ? m.a11y_hide_additional({ target: targetType }) : m.a11y_show_more_targets({ count: fmtNumber(items.length), target: targetType })}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          focusReveal.current = !open && event.detail === 0;
-          setOpen((value) => !value);
-        }}
-      >
-        {open ? m.common_show_less() : m.common_more_count({ count: fmtNumber(items.length) })}
-      </button>
-    </span>
-  );
-}
-
-function ToolActivityLabel({
-  activity,
-  onOpenFile,
-  onOpenRun,
-  onOpenSpawnedSession,
-  runExperimentName,
-  onOpenExperiment,
-  experimentName,
-}: {
-  activity: ToolActivity;
-  onOpenFile?: OpenTranscriptFile;
-  onOpenRun?: OpenTranscriptTarget;
-  onOpenSpawnedSession?: (sessionId: string) => void;
-  runExperimentName?: (runId: string) => string;
-  onOpenExperiment?: OpenTranscriptTarget;
-  experimentName?: (experimentId: string) => string;
-}) {
-  if (activity.searchPattern) {
-    return activity.label;
-  }
-  if (activity.litCall?.kind === "paper" && activity.litCall.id) {
-    return (
-      <a
-        className="tool-target"
-        href={paperUrl(activity.litCall.source, activity.litCall.id)}
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        {activity.label}
-        <ArrowUpRight className="inline ms-1 opacity-50" size={14} aria-hidden="true" />
-      </a>
-    );
-  }
-  if (activity.filePath && activity.labelTarget && onOpenFile) {
-    const filePath = activity.filePath;
-    return (
-      <span
-        className="tool-target"
-        role="button"
-        tabIndex={0}
-        {...tabOpenGestureHandlers<HTMLSpanElement>((intent) =>
-          onOpenFile(filePath, undefined, undefined, activity.fileRef, intent),
-          { stopPropagation: true })}
-      >
-        {activity.label}
-      </span>
-    );
-  }
-  if (activity.spawnedSessionIds?.length && onOpenSpawnedSession) {
-    const sessionIds = activity.spawnedSessionIds;
-    const visibleSessionIds = sessionIds.slice(0, 3);
-    const hiddenSessions = sessionIds.slice(visibleSessionIds.length).map((sessionId, index) => ({
-      id: sessionId,
-      label: m.chat_agent_number({ number: fmtNumber(visibleSessionIds.length + index + 1) }),
-    }));
-    return (
-      <>
-        {activity.label}{" — "}
-        {visibleSessionIds.map((sessionId, index) => (
-          <span key={sessionId}>
-            {index > 0 && ", "}
-            <button
-              className="tool-target"
-              title={m.chat_panel_open_the_session_this_agent_spawned()}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onOpenSpawnedSession(sessionId);
-              }}
-            >
-              {m.chat_agent_number({ number: fmtNumber(index + 1) })}
-            </button>
-          </span>
-        ))}
-        {hiddenSessions.length > 0 && (
-          <>
-            {", "}
-            <ToolTargetOverflow
-              items={hiddenSessions}
-              onSelect={onOpenSpawnedSession}
-              targetType={m.chat_agent_sessions()}
-            />
-          </>
-        )}
-      </>
-    );
-  }
-  const onlyRunId = activity.runIds?.length === 1 ? activity.runIds[0] : null;
-  const onlyRunName = onlyRunId && runExperimentName?.(onlyRunId);
-  if (activity.runLabel && onlyRunId && onlyRunName) {
-    const label = activity.runLabel(autoDir(onlyRunName));
-    return onOpenRun ? (
-      <button
-        type="button"
-        className="tool-target text-start"
-        title={m.a11y_open_logs_for_run({ run: ltr(onlyRunId) })}
-        {...tabOpenGestureHandlers<HTMLButtonElement>((intent) => onOpenRun(onlyRunId, intent), { stopPropagation: true })}
-      >
-        {label}
-      </button>
-    ) : label;
-  }
-  if (activity.runIds?.length) {
-    const runIds = runExperimentName
-      ? activity.runIds.filter((runId) => Boolean(runExperimentName(runId)))
-      : activity.runIds;
-    if (runIds.length === 0) return activity.label;
-    const visibleRunIds = runIds.slice(0, 3);
-    const hiddenRuns = runIds.slice(visibleRunIds.length).map((runId) => ({
-      id: runId,
-      label: runExperimentName?.(runId) || m.tree_experiment(),
-    }));
-    return (
-      <>
-        {activity.label}{" — "}
-        {visibleRunIds.map((runId, index) => (
-          <span key={runId}>
-            {index > 0 && ", "}
-            {onOpenRun ? (
-              <button
-                className="tool-target"
-                title={m.a11y_open_logs_for_run({ run: ltr(runId) })}
-                {...tabOpenGestureHandlers<HTMLButtonElement>((intent) =>
-                  onOpenRun(runId, intent),
-                  { stopPropagation: true })}
-              >
-                {runExperimentName?.(runId) || m.tree_experiment()}
-              </button>
-            ) : (
-              <span>{runExperimentName?.(runId) || m.tree_experiment()}</span>
-            )}
-          </span>
-        ))}
-        {hiddenRuns.length > 0 && (
-          <>
-            {", "}
-            <ToolTargetOverflow items={hiddenRuns} onOpen={onOpenRun} targetType={m.chat_run_logs()} />
-          </>
-        )}
-      </>
-    );
-  }
-  if (activity.experimentIds?.length) {
-    const experimentIds = experimentName
-      ? activity.experimentIds.filter((experimentId) => Boolean(experimentName(experimentId)))
-      : activity.experimentIds;
-    if (experimentIds.length === 0) return activity.label;
-    const visibleExperimentIds = experimentIds.slice(0, 3);
-    const hiddenExperiments = experimentIds.slice(visibleExperimentIds.length).map((experimentId) => ({
-      id: experimentId,
-      label: experimentName?.(experimentId) || m.tree_experiment(),
-    }));
-    return (
-      <>
-        {activity.label}{" — "}{visibleExperimentIds.map((experimentId, index) => (
-          <span key={experimentId}>
-            {index > 0 && ", "}
-            {onOpenExperiment ? (
-              <button
-                className="tool-target"
-                title={m.a11y_open_experiment({ name: experimentName?.(experimentId) || ltr(experimentId) })}
-                {...tabOpenGestureHandlers<HTMLButtonElement>((intent) =>
-                  onOpenExperiment(experimentId, intent),
-                  { stopPropagation: true })}
-              >
-                {experimentName?.(experimentId) || m.tree_experiment()}
-              </button>
-            ) : (
-              <span>{experimentName?.(experimentId) || m.tree_experiment()}</span>
-            )}
-          </span>
-        ))}
-        {hiddenExperiments.length > 0 && (
-          <>
-            {", "}
-            <ToolTargetOverflow items={hiddenExperiments} onOpen={onOpenExperiment} targetType={m.chat_experiments()} />
-          </>
-        )}
-      </>
-    );
-  }
-  return activity.label;
-}
-
-function activityInProgress(activity: ToolActivity): ToolActivity {
-  const label = activity.progressLabel ?? {
-    skill: m.activity_loading(),
-    read: m.activity_reading(),
-    search: m.activity_searching(),
-    edit: m.activity_editing(),
-    project: m.activity_checking_experiments(),
-    run: m.activity_running(),
-    log: m.activity_reading_run_log(),
-    web: m.activity_browsing(),
-    agent: m.activity_delegating(),
-    command: m.activity_running(),
-  }[activity.kind];
-  return { ...activity, label, runLabel: activity.runProgressLabel };
-}
-
-/** Plain-text step summary for the live activity panel. */
-function describeActivityStep(part: ChatPart): StepDescription {
-  const activity = toolActivity(part);
-  const input = part.state?.input ?? {};
-  const command = inputString(input, "command", "cmd");
-  const detail = (command ? meaningfulCommand(command) : null)
-    ?? activity.filePath ?? activity.searchPattern ?? activity.queries?.[0] ?? inputString(input, "description") ?? null;
-  return {
-    icon: <ToolActivityIcon activity={activity} />,
-    verb: activityInProgress(activity).label,
-    label: activity.label,
-    detail: detail?.slice(0, TOOL_TARGET_LIMIT) ?? null,
-  };
-}
-
-function permissionActivityLabel(tool: string | undefined, input: Record<string, unknown> | undefined): string {
-  const activity = toolActivity({
-    id: "permission-preview",
-    type: "tool",
-    tool,
-    state: { status: "running", input },
-  });
-  if (activity.approvalLabel) return activity.approvalLabel;
-  return {
-    skill: m.activity_load(),
-    read: m.activity_read(),
-    search: m.activity_search(),
-    edit: m.activity_edit(),
-    project: m.activity_review(),
-    run: m.activity_run(),
-    log: m.activity_read(),
-    web: m.activity_browse(),
-    agent: m.activity_delegate(),
-    command: m.activity_run(),
-  }[activity.kind];
 }
 
 function emptyToolInput(input: unknown): boolean {
@@ -2728,15 +1104,6 @@ function useDelayedToolShimmer(active: boolean): boolean {
   return active && visible;
 }
 
-function groupIconActivity(activities: ToolActivity[]): ToolActivity {
-  const priority: ToolActivityKind[] = ["skill", "read", "search", "edit", "project", "run", "log", "web", "command", "agent"];
-  for (const kind of priority) {
-    const activity = activities.find((candidate) => candidate.kind === kind);
-    if (activity) return activity;
-  }
-  return activities[0] ?? { kind: "command", label: m.chat_panel_used_tools() };
-}
-
 interface SquashedToolPart {
   part: ChatPart;
   activity: ToolActivity;
@@ -2748,8 +1115,9 @@ function squashableToolPartKey(part: ChatPart, activity: ToolActivity): string |
   return JSON.stringify([
     activity.kind,
     activity.label,
-    activity.filePath ?? null,
-    activity.fileRef ?? null,
+    activity.files ?? null,
+    activity.more ?? null,
+    activity.command ?? null,
     activity.litCall?.kind === "paper" ? activity.litCall.id ?? null : null,
     activity.runIds ?? null,
     activity.experimentIds ?? null,
@@ -2865,7 +1233,7 @@ function TurnStatusRow({
   const fix = fixLabel && input && failure?.fix(cause, input);
   // While the agent is signed out, only signing in, here or in the composer, sends the turn again.
   const waitsForSignIn = cause === "sign_in" && agent?.authState === "needsLogin";
-  const recover = onRecover && turnId && (action === "retry" || action === "continue") && cause !== "usage_limit" && !waitsForSignIn
+  const recover = onRecover && turnId && (action === "retry" || action === "continue") && !waitsForSignIn
     ? action
     : undefined;
   return (
@@ -2890,7 +1258,7 @@ function TurnStatusRow({
           )}
           {recover && turnId && (
             <Button type="button" size="small" disabled={busy || recovering} onClick={() => onRecover?.(turnId, recover)}>
-              {recovering ? m.chat_starting() : recover === "retry" ? m.app_retry() : m.chat_continue()}
+              {recovering ? m.chat_starting() : cause === "usage_limit" ? m.chat_try_again() : recover === "retry" ? m.app_retry() : m.chat_continue()}
             </Button>
           )}
         </div>
@@ -2908,6 +1276,20 @@ function TurnStatusRow({
       )}
     </div>
   );
+}
+
+/** A tool run that failed to draw, one row per call as it reads without the work log's recognizers. */
+function PlainToolRun({ parts }: { parts: ChatPart[] }) {
+  return parts.map((part) => {
+    const activity = plainActivity(part);
+    const label = part.state?.status === "running" ? activity.progressLabel ?? activity.label : activity.label;
+    return (
+      <div key={part.id} data-part-id={part.id} className="tool-row flex items-start gap-2 min-w-0 py-1 px-1">
+        <ToolActivityIcon activity={activity} className="text-muted" />
+        <span className={`${TOOL_LINE_CLASS_NAME} text-subtext`} title={activity.command}>{label}</span>
+      </div>
+    );
+  });
 }
 
 /** Routine successful calls are static activity rows. Only failures disclose
@@ -2977,7 +1359,7 @@ function ToolRow({
       ) : (
         <ToolActivityIcon activity={activity} className="text-muted" />
       )}
-      <span className={`${TOOL_LINE_CLASS_NAME} ${failed ? "text-accent-red group-hover/detail:text-text" : quiet ? "text-muted" : "text-subtext"}`}>
+      <span className={`${TOOL_LINE_CLASS_NAME} ${failed ? "text-accent-red group-hover/detail:text-text" : quiet ? "text-muted" : "text-subtext"}`} title={activity.command}>
         <ToolActivityLabel
           activity={activity}
           onOpenFile={onOpenFile}
@@ -3048,6 +1430,7 @@ function ToolGroup({
   pendingTail,
   streaming = false,
   summary,
+  summaryMore,
   quiet = false,
   onOpenSubagent,
   onOpenFile,
@@ -3065,6 +1448,8 @@ function ToolGroup({
   streaming?: boolean;
   /** What the closed group says it did; "Used tools" when absent. */
   summary?: string;
+  /** The other steps a summary that names one step leaves out. */
+  summaryMore?: string[];
   quiet?: boolean;
   onOpenSubagent?: OpenSubagent;
   onOpenFile?: OpenTranscriptFile;
@@ -3106,7 +1491,7 @@ function ToolGroup({
     (emptyToolInput(tailPart.state?.input) || (rawPending?.kind === "command" && !inputString(tailPart.state?.input ?? {}, "command", "cmd")));
   const pendingActivity = useDwelledActivity(rawPending, tailUnclassified);
   const shimmering = useDelayedToolShimmer(pendingActivity != null);
-  const iconActivity = pendingActivity ?? groupIconActivity(activities);
+  const iconActivity = pendingActivity ?? leadActivity(activities) ?? { kind: "command", label: m.chat_panel_used_tools() };
   const summaryLabel = pendingActivity
     ? pendingActivity.label
     : summary ?? m.chat_panel_used_tools();
@@ -3134,7 +1519,7 @@ function ToolGroup({
             <ToolActivityIcon activity={pendingActivity} className={shimmering ? "tool-running-shimmer-icon" : "text-muted"} />
             <span
               className={`${shimmering ? "tool-running-shimmer" : ""} min-w-0 line-clamp-2 break-words`}
-              title={summaryLabel}
+              title={pendingActivity.command ?? summaryLabel}
             >
               <ToolActivityLabel
                 activity={pendingActivity}
@@ -3178,7 +1563,7 @@ function ToolGroup({
         {pendingActivity ? (
           <span
             className={`tool-group-label min-w-0 line-clamp-2 break-words ${shimmering ? "tool-running-shimmer" : ""}`}
-            title={summaryLabel}
+            title={pendingActivity.command ?? summaryLabel}
           >
             <ToolActivityLabel
               activity={pendingActivity}
@@ -3201,6 +1586,7 @@ function ToolGroup({
             {summaryLabel}
           </button>
         )}
+        {!pendingActivity && summaryMore?.length ? <MoreSteps steps={summaryMore} className="h-6 items-center" /> : null}
         <button
           type="button"
           className="tool-group-chevron-button inline-flex h-6 shrink-0 items-center justify-center p-px cursor-pointer rounded-sm"
@@ -3264,7 +1650,7 @@ function toolFacet(part: ChatPart, activity: ToolActivity): ToolFacet {
     case "skill":
       return "guides";
     case "edit":
-      return reportPath(activity) ? "reports" : "code";
+      return reportPaths(activity).length > 0 ? "reports" : "code";
     case "read":
     case "search":
     case "command":
@@ -3274,10 +1660,10 @@ function toolFacet(part: ChatPart, activity: ToolActivity): ToolFacet {
   }
 }
 
-/** A Markdown file the agent wrote to the artifacts directory. */
-function reportPath(activity: ToolActivity): string | null {
-  const path = activity.kind === "edit" ? activity.filePath : undefined;
-  return path && /(?:^|[\\/])artifacts[\\/].+\.md$/i.test(path) ? path : null;
+/** The Markdown files the agent wrote to the artifacts directory. */
+function reportPaths(activity: ToolActivity): string[] {
+  if (activity.kind !== "edit") return [];
+  return (activity.files ?? []).flatMap((file) => /(?:^|[\\/])artifacts[\\/].+\.md$/i.test(file.path) ? [file.path] : []);
 }
 
 /** The papers a call finished reading, which the shelf shows in place of its row. */
@@ -3302,42 +1688,11 @@ function knownRunIds(activity: ToolActivity, runExperimentName?: (runId: string)
   return (activity.runIds ?? []).filter((runId) => !runExperimentName || Boolean(runExperimentName(runId)));
 }
 
-/** One line for a stretch of code work: the file it touched, else how much it did. */
-function codeSummary(activities: ToolActivity[]): string {
-  const files = new Map<string, { read: boolean; edited: boolean }>();
-  let commands = 0;
-  for (const activity of activities) {
-    if ((activity.kind === "read" || activity.kind === "edit") && activity.labelTarget) {
-      const file = files.get(activity.labelTarget) ?? { read: false, edited: false };
-      if (activity.kind === "read") file.read = true;
-      else file.edited = true;
-      files.set(activity.labelTarget, file);
-    } else {
-      commands++;
-    }
-  }
-
-  if (files.size === 1) {
-    const [[name, { read, edited }]] = [...files];
-    const target = ltr(name);
-    if (commands > 0) {
-      const [one, other] = edited
-        ? [m.activity_worked_on_and_ran_one, m.activity_worked_on_and_ran_other]
-        : [m.activity_read_and_ran_one, m.activity_read_and_ran_other];
-      return pluralMessage(commands, one, other)({ target, count: fmtNumber(commands) });
-    }
-    if (read && edited) return m.activity_read_and_edited({ target });
-    return edited ? m.activity_edited_target({ target }) : m.activity_read_target({ target });
-  }
-  if (files.size === 0) return pluralMessage(commands, m.activity_ran_commands_one, m.activity_ran_commands_other)({ count: fmtNumber(commands) });
-  return m.activity_worked_on_files({ count: fmtNumber(files.size) });
-}
-
 function reportTitle(parts: ChatPart[], path: string): { title: string; lines: number | null } {
   for (const part of [...parts].reverse()) {
     const input = part.state?.input ?? {};
     const content = typeof input.content === "string" ? input.content : null;
-    if (!content || toolActivity(part).filePath !== path) continue;
+    if (!content || !toolActivity(part).files?.some((file) => file.path === path)) continue;
     const heading = /^#\s+(.+)$/m.exec(content)?.[1]?.trim();
     return { title: heading || baseName(path), lines: content.replace(/\n$/, "").split("\n").length };
   }
@@ -3402,7 +1757,8 @@ function ResearchToolRun({ parts, pendingTail, discovered, ...props }: ToolGroup
         const cards = new Map<string, ChatPart[]>();
         const rows: ChatPart[] = [];
         for (const part of facetParts) {
-          const runIds = part.state?.status === "error" ? [] : knownRunIds(toolActivity(part), props.runExperimentName);
+          // A card names one decision, so a call that made others stays a row that lists them.
+          const runIds = part.state?.status === "error" || toolActivity(part).more ? [] : knownRunIds(toolActivity(part), props.runExperimentName);
           for (const runId of runIds) cards.set(runId, [...(cards.get(runId) ?? []), part]);
           if (runIds.length === 0) rows.push(part);
         }
@@ -3444,9 +1800,12 @@ function ResearchToolRun({ parts, pendingTail, discovered, ...props }: ToolGroup
         const reports = new Set<string>();
         const rows: ChatPart[] = [];
         for (const part of facetParts) {
-          const path = reportPath(toolActivity(part));
-          if (path && part.state?.status === "completed") reports.add(path);
-          else rows.push(part);
+          const activity = toolActivity(part);
+          const paths = reportPaths(activity);
+          const completed = part.state?.status === "completed";
+          if (completed) for (const path of paths) reports.add(path);
+          // Cards stand in for the row only when they cover everything it did.
+          if (!completed || paths.length < (activity.files?.length ?? 0) || activity.more) rows.push(part);
         }
         return (
           <Fragment key={`reports-${facetParts[0].id}`}>
@@ -3456,7 +1815,7 @@ function ResearchToolRun({ parts, pendingTail, discovered, ...props }: ToolGroup
                 key={path}
                 path={path}
                 {...reportTitle(facetParts, path)}
-                partIds={facetParts.filter((part) => toolActivity(part).filePath === path).map((part) => part.id)}
+                partIds={facetParts.filter((part) => toolActivity(part).files?.some((file) => file.path === path)).map((part) => part.id)}
                 onOpen={props.onOpenFile && ((target, intent) => props.onOpenFile?.(target, undefined, undefined, undefined, intent))}
               />
             ))}
@@ -3466,7 +1825,7 @@ function ResearchToolRun({ parts, pendingTail, discovered, ...props }: ToolGroup
       case "code":
         return group(facetParts, { quiet: true, summary: codeSummary(activities) });
       case "other":
-        return group(facetParts);
+        return group(facetParts, mixedSummary(activities));
     }
   });
 }
@@ -3510,6 +1869,7 @@ function PromptCard({
   };
 
   if (p.kind === "env") return <EnvRequestCard part={part} done={done} respond={respond} />;
+  if (p.kind === "instructions") return <InstructionsProposalCard part={part} done={done} respond={respond} />;
 
   // Resolved rendering, keyed off `resolved` alone (`done` also covers
   // read-only hosts, where an *unresolved* card must stay visible).
@@ -3719,13 +2079,14 @@ function messageHasVisibleContent(m: ChatMessage, activePermissionId?: string | 
 function attachmentPartView(p: ChatPart, chatAttachmentUrl: (name: string) => string): { src: string; isImage: boolean; name: string } {
   const raw = p.text ?? "";
   const src = raw.startsWith("data:") ? raw : chatAttachmentUrl(raw);
-  // Server file names embed the original after a `__` marker; optimistic parts
-  // carry the real name on the part instead (no server file yet).
+  // Server file names are `<id>/<name>`, or `att-<uuid>__<name>` from earlier
+  // versions; optimistic parts carry the real name on the part instead (no server file yet).
+  const leaf = raw.slice(raw.lastIndexOf("/") + 1);
   const derived = raw.startsWith("data:")
     ? ""
-    : raw.includes("__")
-      ? raw.slice(raw.indexOf("__") + 2)
-      : raw;
+    : raw.includes("/") || !leaf.includes("__")
+      ? leaf
+      : leaf.slice(leaf.indexOf("__") + 2);
   const name = p.name || derived || "attachment";
   const isImage = raw.startsWith("data:")
     ? isPictureType(raw.slice("data:".length, raw.indexOf(";")))
@@ -4160,8 +2521,7 @@ function turnReceipt(parts: ChatPart[], figures: number, runExperimentName?: (ru
     searches += literatureSearches(activity);
     if (literatureSearches(activity) > 0) searchSource ??= activity.litCall?.source ?? null;
     if (part.state?.status !== "error") for (const runId of knownRunIds(activity, runExperimentName)) runs.add(runId);
-    const report = reportPath(activity);
-    if (report && part.state?.status === "completed") reports.add(report);
+    if (part.state?.status === "completed") for (const report of reportPaths(activity)) reports.add(report);
   }
 
   const icon = (Icon: typeof FlaskConical) => <Icon size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-muted" />;
@@ -4433,23 +2793,24 @@ function renderParts(
   const flushTools = () => {
     if (toolRun.length === 0) return;
     rendered.push(
-      <ResearchToolRun
-        key={`tg-${toolRun[0].id}`}
-        parts={toolRun}
-        discovered={discovered}
-        expansionState={expansionState}
-        revealNonce={revealNonce}
-        revealPartId={revealPartId}
-        pendingTail={toolRun.some((part) => part.id === pendingTailToolId)}
-        streaming={predictTextTail}
-        onOpenSubagent={onOpenSubagent}
-        onOpenFile={onOpenFile}
-        onOpenRun={onOpenRun}
-        onOpenSpawnedSession={onOpenSpawnedSession}
-        runExperimentName={runExperimentName}
-        onOpenExperiment={onOpenExperiment}
-        experimentName={experimentName}
-      />,
+      <Boundary key={`tg-${toolRun[0].id}`} name="work log" rev={toolRun.at(-1)} fallback={<PlainToolRun parts={toolRun} />}>
+        <ResearchToolRun
+          parts={toolRun}
+          discovered={discovered}
+          expansionState={expansionState}
+          revealNonce={revealNonce}
+          revealPartId={revealPartId}
+          pendingTail={toolRun.some((part) => part.id === pendingTailToolId)}
+          streaming={predictTextTail}
+          onOpenSubagent={onOpenSubagent}
+          onOpenFile={onOpenFile}
+          onOpenRun={onOpenRun}
+          onOpenSpawnedSession={onOpenSpawnedSession}
+          runExperimentName={runExperimentName}
+          onOpenExperiment={onOpenExperiment}
+          experimentName={experimentName}
+        />
+      </Boundary>,
     );
     toolRun = [];
   };
@@ -4869,7 +3230,7 @@ let openedSearchNonce: number | undefined;
 let handedOffSearchNonce: number | undefined;
 
 const Transcript = memo(function Transcript({
-  messages,
+  messages: branch,
   scrollRef,
   scrollToEndRef,
   stickToBottom,
@@ -4955,6 +3316,13 @@ const Transcript = memo(function Transcript({
 }) {
   const { transcriptRowSizes, transcriptDisclosures: disclosures } = useWorkspace();
   useLocale();
+  const messages = useMemo(() => questionsInPlace(branch), [branch]);
+  // A search hit on a question card lands on the turn it folded into.
+  const focusedRowId = useMemo(() => {
+    if (messages.some((message) => message.id === focusedMessageId)) return focusedMessageId;
+    const card = branch.find((message) => message.id === focusedMessageId);
+    return card && messages.find((message) => message.parts.includes(card.parts[0]))?.id;
+  }, [branch, messages, focusedMessageId]);
   // Every row receives `replies`; a fresh object per streamed flush would re-render them all.
   const previousReplies = useRef<QuestionReplies | null>(null);
   const replies = useMemo(() => (previousReplies.current = stableQuestionReplies(previousReplies.current, questionReplies(messages))), [messages]);
@@ -5004,7 +3372,7 @@ const Transcript = memo(function Transcript({
   const [jumping, setJumping] = useState(false);
   const feedRef = useRef<HTMLDivElement>(null);
   const rowIndexes = useMemo(() => new Map(visibleMessages.flatMap((group, index) => group.map((message) => [message.id, index] as const))), [visibleMessages]);
-  const targetIndex = focusedMessageId ? rowIndexes.get(focusedMessageId) : undefined;
+  const targetIndex = focusedRowId ? rowIndexes.get(focusedRowId) : undefined;
   const getItemKey = useCallback((index: number) => visibleMessages[index][0].id, [visibleMessages]);
   const rangeExtractor = useCallback((range: VirtualRange) => {
     const indexes = new Set(defaultRangeExtractor(range));
@@ -5177,17 +3545,17 @@ const Transcript = memo(function Transcript({
       scroll.removeEventListener("pointerdown", cancel);
       scroll.removeEventListener("keydown", cancel);
     };
-  }, [focusedMessageId, focusedPartId, focusNonce, targetIndex, searchQuery, scrollRef, virtualizer, stickToBottom]);
+  }, [focusedRowId, focusedPartId, focusNonce, targetIndex, searchQuery, scrollRef, virtualizer, stickToBottom]);
   const virtualItems = virtualizer.getVirtualItems();
   useLayoutEffect(() => {
     if (!("highlights" in CSS) || typeof Highlight === "undefined") return;
-    const row = focusedMessageId ? feedRef.current?.querySelector<HTMLElement>("[data-search-target=true]") : null;
+    const row = focusedRowId ? feedRef.current?.querySelector<HTMLElement>("[data-search-target=true]") : null;
     if (!row || !searchQuery) { CSS.highlights.delete(highlightName); return; }
     const part = focusedPartId ? row.querySelector<HTMLElement>(`[data-part-id="${CSS.escape(focusedPartId)}"]`) : null;
     const highlight = new Highlight(...chatSearchRanges(part ?? row, searchQuery));
     CSS.highlights.set(highlightName, highlight);
     return () => { if (CSS.highlights.get(highlightName) === highlight) CSS.highlights.delete(highlightName); };
-  }, [focusedMessageId, focusedPartId, searchQuery, highlightName, virtualItems]);
+  }, [focusedRowId, focusedPartId, searchQuery, highlightName, virtualItems]);
   useEffect(() => {
     if (!markedRowId) return;
     const timer = window.setTimeout(() => setMarkedRowId(null), 1600);
@@ -5251,7 +3619,7 @@ const Transcript = memo(function Transcript({
         const headingId = `${headingPrefix}${rowId}`;
         let expansionState = disclosures.get(rowId);
         if (!expansionState) { expansionState = new Map(); disclosures.set(rowId, expansionState); }
-        const isTarget = group.some((message) => message.id === focusedMessageId);
+        const isTarget = group.some((message) => message.id === focusedRowId);
         const answerText = isTarget && searchQuery ? splitResponseParts(group, false).answer.map((part) => part.text ?? "").join("\n").toLowerCase() : "";
         const revealWork = isTarget && (jumping || handledFocusNonce !== focusNonce) && ((focusedPartId && splitResponseParts(group, false).work.some((turn) => findPartById(turn.parts, focusedPartId)))
           || searchQuery && !searchQuery.toLowerCase().split(/\s+/u).every((term) => answerText.includes(term)));
@@ -5353,6 +3721,9 @@ const Transcript = memo(function Transcript({
 // --- session rail ------------------------------------------------------------
 
 type SessionFilter = "active" | "archived" | "all";
+
+/** A chat the inbox lists, with the machine it is on; null for the sidebar's own. */
+type InboxChat = { machine: SidebarMachine | null; project: Project; session: ChatSession };
 
 const SIDEBAR_GROUPINGS = ["projects", "inbox"] as const;
 type SidebarGrouping = (typeof SIDEBAR_GROUPINGS)[number];
@@ -5550,6 +3921,7 @@ function SessionRow({
   modelName,
   project,
   projectName,
+  machineName,
   harnessLogo,
   cardHover,
 }: {
@@ -5582,6 +3954,8 @@ function SessionRow({
   onOpenExperiment: (projectId: string, experimentId: string) => void;
   modelName: string | null;
   projectName?: string;
+  /** The host a remote chat is on, when the sidebar lists chats of several machines. */
+  machineName?: string;
   harnessLogo?: string;
   cardHover: React.RefObject<CardHover>;
 }) {
@@ -5592,12 +3966,18 @@ function SessionRow({
   /** Where the row's menu opens: the cursor for a right-click, the kebab for a click. */
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
   const open = menuAt !== null;
+  const report = useQuery({ ...workspace.queries.getChatReportQuery(session.id), enabled: open, subscribed: open });
+  const uiState = useMachineUiState(workspace);
+  const runWatching = uiState?.runWatching;
+  // The server keeps no status for a delegate or side chat.
+  const statusOff = (report.data === null || report.data && !report.data.enabled)
+    && runWatching !== false && !session.delegate && !session.sideParentSessionId;
   const runMark = sessionRunMark(runs, session.id);
   const runFlag = runMark === "waiting" || runMark === "flagged";
   const lead = inbox && leadRun && runModel({ item: leadRun, monitor: null, shown: false, agent: m.chat_the_agent(), now: Date.now(), nextRetryMs: null });
   const title = session.title?.trim() || m.chat_untitled();
   const attention = runMark === "waiting" ? m.chat_run_needs_attention() : runMark === "flagged" ? m.chat_run_flagged() : waiting ? m.chat_panel_waiting_for_your_input() : null;
-  const sessionDescription = `${title} · ${harnessLabel(session.harness, session.harnessName)}${modelName ? ` · ${modelName}` : ""}${attention ? ` · ${attention}` : ""}`;
+  const sessionDescription = `${title} · ${harnessLabel(session.harness, session.harnessName)}${modelName ? ` · ${modelName}` : ""}${machineName ? ` · ${machineName}` : ""}${attention ? ` · ${attention}` : ""}`;
   const [editing, setEditing] = useState(false);
   // Seeded by startEditing() before the input mounts; "" is just a placeholder.
   const [draft, setDraft] = useState("");
@@ -5788,6 +4168,8 @@ function SessionRow({
           const { queryClient, queries } = workspace;
           void queryClient.prefetchQuery(queries.getSessionExperimentsQuery(session.id));
           for (const { run } of runs) if (run.monitor) void queryClient.prefetchQuery(queries.getRunMonitorQuery(run.id));
+          // Read before the menu opens, so its status item can't appear under a click aimed at Delete.
+          void queryClient.prefetchQuery(queries.getChatReportQuery(session.id));
           // While the pointer crosses this row on its way to another's card, this one waits for it to settle.
           const settle = () => {
             const wait = (cardHover.current.aim?.until ?? 0) - Date.now();
@@ -5808,6 +4190,7 @@ function SessionRow({
         else scheduleClose();
       }}
       onFocus={(event) => {
+        void workspace.queryClient.prefetchQuery(workspace.queries.getChatReportQuery(session.id));
         // A click focuses the row too; only the keyboard's focus opens the card.
         if (event.target === event.currentTarget && event.currentTarget.matches(":focus-visible")) showCard();
       }}
@@ -5906,6 +4289,12 @@ function SessionRow({
           )}
           <div className={`${lead ? "mt-0.5" : ""} flex items-center gap-2 text-xs text-subtext`}>
             <span className="flex min-w-0 flex-1 items-center gap-1.5">
+              {machineName && (uiState?.machineIcon
+                ? <Tooltip content={machineName} className="inline-flex shrink-0"><AgentIconTile icon={uiState.machineIcon} brand={initialsMark(machineName)} size="sm" fill /></Tooltip>
+                : <span className="flex min-w-0 shrink items-center gap-1 text-muted">
+                  <Server size={12} className="shrink-0" aria-hidden="true" />
+                  <span dir="auto" className="truncate">{machineName}</span>
+                </span>)}
               <ProjectIconTile project={project} size="sm" />
               {!project.unnamed && <span className="truncate">{projectName}</span>}
             </span>
@@ -5990,6 +4379,7 @@ function SessionRow({
           onMarkBelowDone={onMarkBelowDone}
           onMoveToProject={onMoveToProject}
           onProjectSettings={project.unnamed ? undefined : onProjectSettings}
+          onTurnOnStatus={statusOff ? () => mutSetChatReportEnabled.run(workspace, session.id, true) : undefined}
           onDelete={onDelete}
         />
       )}
@@ -5999,7 +4389,7 @@ function SessionRow({
 }
 
 /** A chat's actions, opened at a point: the cursor, or below the row's kebab. */
-function SessionMenu({ at, label, archiveLabel, onClose, onRename, onSetArchived, onMarkBelowDone, onMoveToProject, onProjectSettings, onDelete }: {
+function SessionMenu({ at, label, archiveLabel, onClose, onRename, onSetArchived, onMarkBelowDone, onMoveToProject, onProjectSettings, onTurnOnStatus, onDelete }: {
   at: { x: number; y: number };
   label: string;
   archiveLabel: string;
@@ -6010,6 +4400,8 @@ function SessionMenu({ at, label, archiveLabel, onClose, onRename, onSetArchived
   onMoveToProject?: { label: string; run: () => void };
   /** Absent for a chat without a project, which has no settings of its own. */
   onProjectSettings?: () => void;
+  /** Present while the chat's status is off, or not yet started, and the chat could keep one. */
+  onTurnOnStatus?: () => void;
   onDelete: () => void;
 }) {
   const { portalContainer } = useContext(WorkspaceDomContext);
@@ -6037,6 +4429,7 @@ function SessionMenu({ at, label, archiveLabel, onClose, onRename, onSetArchived
               {onMarkBelowDone && <Menu.Item nativeButton render={item} onClick={onMarkBelowDone}>{m.chat_inbox_mark_below_done()}</Menu.Item>}
               {onMoveToProject && <Menu.Item nativeButton render={item} onClick={onMoveToProject.run}>{onMoveToProject.label}</Menu.Item>}
               {onProjectSettings && <Menu.Item nativeButton render={item} onClick={onProjectSettings}>{m.sidebar_project_settings()}</Menu.Item>}
+              {onTurnOnStatus && <Menu.Item nativeButton render={item} onClick={onTurnOnStatus}>{m.status_report_turn_on()}</Menu.Item>}
               <Menu.Separator className="my-1 border-t border-border" />
               <Menu.Item nativeButton render={<MenuItem size="compact" danger className="data-highlighted:bg-surface" />} onClick={onDelete}>{m.chat_panel_delete()}</Menu.Item>
             </Menu.Popup>
@@ -6053,14 +4446,16 @@ interface SidebarActions {
   projectRemoved: (project: Project) => void;
   newProjectChat: (project: Project) => void;
   openProjectSettings: (project: Project) => void;
-  openSession: (session: ChatSession, project: Project) => void;
-  openExperiment: (session: ChatSession, projectId: string, experimentId: string) => void;
-  rename: (session: ChatSession, title: string) => void;
-  setArchived: (session: ChatSession, archived: boolean, working: boolean) => void;
-  markBelowDone: (session: ChatSession) => void;
+  /** `machine`, in this and the session actions after it, names the machine the chat is on; null for this one. */
+  openSession: (session: ChatSession, project: Project, machine: string | null) => void;
+  openExperiment: (session: ChatSession, projectId: string, experimentId: string, machine: string | null) => void;
+  openChatProjectSettings: (project: Project, machine: string | null) => void;
+  rename: (session: ChatSession, title: string, machine: string | null) => void;
+  setArchived: (session: ChatSession, archived: boolean, working: boolean, machine: string | null) => void;
+  markBelowDone: (session: ChatSession, machine: string | null) => void;
   markIdleDone: () => Promise<void>;
-  moveToProject: (session: ChatSession, project: Project) => void;
-  remove: (session: ChatSession) => void;
+  moveToProject: (session: ChatSession, project: Project, machine: string | null) => void;
+  remove: (session: ChatSession, machine: string | null) => void;
 }
 
 const RAIL_MOVE_MS = 380;
@@ -6108,35 +4503,75 @@ const SidebarProjectCard = memo(function SidebarProjectCard({
   );
 });
 
+/** A machine whose chats the inbox can't list now, with the way to reach them. */
+function MachineStatusRow({ index, machine, onOpen }: { index: number; machine: SidebarMachine; onOpen: () => void }) {
+  const reconnect = useMutate(mutReconnectRemote);
+  const status = machine.status ? remoteConnection(machine.status) : null;
+  const failed = machine.status === null || usable(machine.status) ? machine.error : null;
+  const action = machine.status === "disconnected" ? { label: m.remote_reconnect(), run: () => reconnect.run(machine.workspace) }
+    : status?.state === "disconnected" ? { label: m.sidebar_machine_open(), run: onOpen }
+      : failed ? { label: m.app_retry(), run: machine.retry } : null;
+  const label = failed ? m.sidebar_machine_chats_unavailable() : status?.label;
+  return (
+    <div data-index={index} className="flex h-8.5 items-center gap-2 rounded-md px-2.25 text-sm text-subtext">
+      <MachineIcon workspace={machine.workspace} host={machine.host ?? m.projects_local()} size="xs" fallback={<Server size={14} className="shrink-0" aria-hidden="true" />} />
+      <span dir="auto" className="min-w-0 truncate text-text">{machine.host ?? m.projects_local()}</span>
+      {failed ? <Tooltip content={failed} className="min-w-0 truncate text-xs">{label}</Tooltip>
+        : <span className="min-w-0 flex-1 truncate text-xs">{label}</span>}
+      {failed && <span className="flex-1" />}
+      {action && <Button size="small" className="shrink-0" disabled={reconnect.isMutating} onClick={action.run}>{action.label}</Button>}
+    </div>
+  );
+}
+
+/** Reads again from the page that failed, or the whole list when its first read did. */
+const retryList = (query: { isFetchNextPageError: boolean; fetchNextPage: () => Promise<unknown>; refetch: () => Promise<unknown> }) => {
+  void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch());
+};
+
+const projectSettingsLocation = (projectId: string) => `/projects/${encodeURIComponent(projectId)}/settings/project`;
+
 const SidebarSessionRow = memo(function SidebarSessionRow({
   actions,
   project,
   markBelowDone,
+  machine,
   ...row
-}: Omit<React.ComponentProps<typeof SessionRow>, "onOpen" | "onOpenExperiment" | "onRename" | "onSetArchived" | "onMarkBelowDone" | "onMoveToProject" | "onDelete" | "onProjectSettings"> & {
+}: Omit<React.ComponentProps<typeof SessionRow>, "onOpen" | "onOpenExperiment" | "onRename" | "onSetArchived" | "onMarkBelowDone" | "onMoveToProject" | "onDelete" | "onProjectSettings" | "unread" | "modelName" | "harnessLogo"> & {
   actions: React.RefObject<SidebarActions>;
   project: Project;
   /** Whether the row sits in the inbox section, whose menu can mark the chats below it done. */
   markBelowDone: boolean;
+  /** The machine the chat is on, when it is not the sidebar's own. */
+  machine: string | null;
 }) {
   useLocale();
   const { session } = row;
+  const { unread, queries } = useWorkspace();
+  const unreadIds = useSyncExternalStore(unread.subscribe, unread.get, unread.get);
+  const { data: harnesses = EMPTY_HARNESSES } = useQuery(queries.getHarnessesQuery());
+  const modelName = useModelName();
+  const harness = sessionAcpHarness(session, selectionHarness(harnesses, session));
+  const model = harness?.models.find((entry) => entry.id === session.model);
   const working = row.variant !== "list" && chatStatusWorking(chatStatus(session, row.busy, row.waiting, row.runs));
   return (
     <SessionRow
       {...row}
       project={project}
-      onOpen={() => actions.current.openSession(session, project)}
-      onOpenExperiment={(projectId, experimentId) => actions.current.openExperiment(session, projectId, experimentId)}
-      onRename={(title) => actions.current.rename(session, title)}
-      onSetArchived={(archived) => actions.current.setArchived(session, archived, working)}
-      onMarkBelowDone={markBelowDone ? () => actions.current.markBelowDone(session) : undefined}
+      unread={unreadIds.has(session.id)}
+      harnessLogo={harness?.logo}
+      modelName={modelName(session) ?? (model ? harnessModelLabel(model) : session.model)}
+      onOpen={() => actions.current.openSession(session, project, machine)}
+      onOpenExperiment={(projectId, experimentId) => actions.current.openExperiment(session, projectId, experimentId, machine)}
+      onRename={(title) => actions.current.rename(session, title, machine)}
+      onSetArchived={(archived) => actions.current.setArchived(session, archived, working, machine)}
+      onMarkBelowDone={markBelowDone ? () => actions.current.markBelowDone(session, machine) : undefined}
       onMoveToProject={session.pendingProject ? undefined : {
         label: project.scratch ? m.create_project_menu() : m.create_project_move_menu(),
-        run: () => actions.current.moveToProject(session, project),
+        run: () => actions.current.moveToProject(session, project, machine),
       }}
-      onDelete={() => actions.current.remove(session)}
-      onProjectSettings={() => actions.current.openProjectSettings(project)}
+      onDelete={() => actions.current.remove(session, machine)}
+      onProjectSettings={() => actions.current.openChatProjectSettings(project, machine)}
     />
   );
 });
@@ -6220,11 +4655,8 @@ export function ChatPanel({
   find,
   activeSessionId,
   onActiveSessionChange,
-  onStartHarnessDraft,
   preferredAgent,
   onPreferredAgentChange,
-  preferredAutonomy,
-  onPreferredAutonomyChange,
   embedded = false,
   sideParentSessionId,
   onOpenSideChat,
@@ -6310,10 +4742,7 @@ export function ChatPanel({
   /** Database-backed selection used to seed new chat sessions. */
   preferredAgent: ModelSelection | null;
   /** Opens the main draft to start `agent`, which it starts with over the project's. */
-  onStartHarnessDraft?: (agent: ModelSelection) => void;
   onPreferredAgentChange: (selection: ModelSelection) => Promise<void>;
-  preferredAutonomy: Autonomy;
-  onPreferredAutonomyChange: (autonomy: Autonomy) => void;
   /** A second instance hosting a side chat in the right pane: no rail, and
    * global shortcuts act on it only while focus is inside it. */
   embedded?: boolean;
@@ -6335,7 +4764,6 @@ export function ChatPanel({
     listProjectActivityQuery,
     listChatSessionsQuery,
     listSidebarChatSessionsQuery,
-    readSidebarChatPage,
     listChatShownRunsQuery,
     getHarnessesQuery,
     getUiStateQuery,
@@ -6345,9 +4773,11 @@ export function ChatPanel({
     getChatMessagesQuery,
     getProjectStarterPromptsQuery,
     citedMessageQuery,
+    getUsageQuery,
   } = useWorkspace().queries;
+  const machineSelection = useMachines();
   // The alphaXiv account and library belong to the machine the app runs on.
-  const owner = useMachines().owner;
+  const owner = machineSelection.owner;
   const { setScopedQueryData, queryClient, isCurrentScope, deletedSessionIds } = useWorkspace();
   const workspace = useWorkspace();
   const { useChatState, serialize: queueSessionMutation } = workspace.chat;
@@ -6358,10 +4788,9 @@ export function ChatPanel({
   const switchingAgent = agentSwitch.isOptimisticData;
   const { composerStashes, mountedComposers, composerSeed, forgetComposerSeed } = useWorkspace().composers;
   const { onChatEvent } = useWorkspace().events;
-  const { removeSession: removeCachedSession, removeProject: removeCachedProject } = useWorkspace().invalidation;
+  const { removeSession: removeCachedSession } = useWorkspace().invalidation;
 
   const navigate = useNavigate();
-  const createProject = useCreateProject();
   const { data: sidebarProjects = [], isSuccess: projectsLoaded } = useQuery({ ...listProjectsQuery(), enabled: !embedded });
   const { data: projectActivity = [] } = useQuery({ ...listProjectActivityQuery(), enabled: !embedded });
   // Null until chosen: the inbox for someone new, the project list they knew for someone who used orx before it.
@@ -6435,10 +4864,20 @@ export function ChatPanel({
       enabled: !embedded,
     })),
   });
-  const flatSessions = useInfiniteQuery({
-    ...listSidebarChatSessionsQuery("active"),
-    enabled: !embedded && sidebarGrouping !== "projects",
-  });
+  // The inbox lists the chats of every machine in the window; each other machine's rows read and write through its own workspace.
+  const otherMachines = !embedded && sidebarGrouping === "inbox"
+    ? machineSelection.machines.filter((machine) => machine.workspace !== workspace) : [];
+  // A remote's gateway serves nothing until it connects; reading earlier would leave a failure to retry by hand.
+  const reachable = otherMachines.map((machine) => !machine.session || usable(machine.session.status));
+  /** Whether the list at this index of every machine's lists, this computer's first, can be read now. */
+  const listReachable = (index: number) => index === 0 || reachable[index - 1];
+  const otherProjects = useQueries({ queries: otherMachines.map((machine, index) => ({ ...machine.workspace.queries.listProjectsQuery(), enabled: reachable[index] })) });
+  const otherShownRuns = useQueries({ queries: otherMachines.map((machine, index) => ({ ...machine.workspace.queries.listChatShownRunsQuery(), enabled: reachable[index] })) });
+  const openLists = useSidebarLists([
+    { workspace, enabled: !embedded && sidebarGrouping !== "projects" },
+    ...otherMachines.map((machine, index) => ({ workspace: machine.workspace, enabled: reachable[index] })),
+  ], "active");
+  const flatSessions = openLists[0];
   useEffect(() => {
     if (groupingChosen || !projectsLoaded) return;
     // A project older than a day was made before this choice existed; onboarding's, and its demo seeded hours back, are newer.
@@ -6465,11 +4904,35 @@ export function ChatPanel({
     document.addEventListener("pointerdown", away, true);
     return () => document.removeEventListener("pointerdown", away, true);
   }, [doneExpanded, closeDone]);
-  const doneSessions = useInfiniteQuery({
-    ...listSidebarChatSessionsQuery("archived"),
-    // Read while Done is folded too: hovering its header shows the count.
-    enabled: !embedded && sidebarGrouping === "inbox",
+  const doneLists = useSidebarLists([workspace, ...otherMachines.map((machine) => machine.workspace)].map((listed, index) => ({
+    workspace: listed,
+    // Folded, Done loads only for its count, which a server sending `totals` already gives.
+    enabled: !embedded && sidebarGrouping === "inbox" && listReachable(index) && (doneExpanded || openLists[index].isSuccess && !openLists[index].data?.pages[0]?.totals),
+  })), "archived");
+  const sidebarMachines = otherMachines.map((machine, index): SidebarMachine => {
+    const list = openLists[index + 1];
+    const done = doneLists[index + 1];
+    const failed = list.error ?? done.error ?? otherProjects[index].error;
+    return {
+      id: machine.id,
+      workspace: machine.workspace,
+      host: machine.session?.host ?? null,
+      status: machine.session?.status ?? null,
+      projects: otherProjects[index].data ?? EMPTY_PROJECTS,
+      runsBySession: runsBySessionOf(otherShownRuns[index].data?.runs ?? EMPTY_RUNS),
+      error: failed?.message ?? null,
+      retry: () => {
+        retryList(list);
+        if (done.error) retryList(done);
+        void otherProjects[index].refetch();
+      },
+    };
   });
+  const prefetchDone = () => {
+    [workspace, ...otherMachines.map((machine) => machine.workspace)].forEach((listed, index) => {
+      if (listReachable(index)) void queryClient.prefetchInfiniteQuery(listed.queries.listSidebarChatSessionsQuery("archived"));
+    });
+  };
   const sessionsOptions = useMemo(() => listChatSessionsQuery(projectId), [projectId]);
   const { data: sessions = EMPTY_SESSIONS, isSuccess: sessionsLoaded } = useQuery(sessionsOptions);
   const setSessions = useCallback((value: React.SetStateAction<ChatSession[]>) => {
@@ -6507,7 +4970,6 @@ export function ChatPanel({
   onActiveSessionChangeRef.current = onActiveSessionChange;
   const projectVisitRef = useRef({ projectId });
   if (projectVisitRef.current.projectId !== projectId) projectVisitRef.current = { projectId };
-  const [unreadSessionIds, setUnreadSessionIds] = useState<ReadonlySet<string>>(new Set());
   const [draft, setDraft] = useState("");
   const [demoHintDismissed, setDemoHintDismissed] = useState(false);
   const [annotations, setAnnotations] = useState<ComposerAnnotation[]>([]);
@@ -6614,11 +5076,7 @@ export function ChatPanel({
     shownRunIds.current = ids;
     if (left) void queryClient.invalidateQueries({ queryKey: listSidebarChatSessionsQuery("active").queryKey });
   }, [shownRuns]);
-  const runsBySession = useMemo(() => {
-    const bySession = new Map<string, ShownRun[]>();
-    for (const item of shownRuns) bySession.set(item.sessionId, [...bySession.get(item.sessionId) ?? [], item]);
-    return bySession;
-  }, [shownRuns]);
+  const runsBySession = runsBySessionOf(shownRuns);
   const [state, dispatch, historyQuery] = useChatState(projectId, mainView === "chat" ? activeId : null);
   const { data: harnesses = EMPTY_HARNESSES } = useQuery(getHarnessesQuery());
   const modelName = useModelName();
@@ -6632,8 +5090,6 @@ export function ChatPanel({
   // active session changes. Distinct from `selection`, which is the sticky
   // global preference that seeds *new* sessions.
   const [sessionOverride, setSessionOverride] = useState<Partial<ModelSelection>>({});
-  const [draftAutonomy, setDraftAutonomy] = useState<Autonomy | null>(null);
-  useEffect(() => setDraftAutonomy(null), [sideParentSessionId, projectId]);
   const [recoveryOverrides, setRecoveryOverrides] = useState<
     Partial<ModelSelection> & { planMode?: boolean }
   >(EMPTY_RECOVERY_OVERRIDES);
@@ -6947,7 +5403,12 @@ export function ChatPanel({
   const retryOptions = (pendingScope.current === stashKey
     ? pendingClientTurn.current
     : composerStashes.get(stashKey)?.pendingClientTurn)?.options;
-  const rawSelection: ModelSelection | null = openSession
+  // Another agent picked during a turn waits here for the message that takes the chat over.
+  const pendingAgent = openSession && sessionOverride.harness !== undefined
+    && (sessionOverride.harness !== openSession.harness || (sessionOverride.profile ?? null) !== (openSession.profile ?? null))
+    ? sessionOverride as ModelSelection
+    : null;
+  const rawSelection: ModelSelection | null = pendingAgent ?? (openSession
     ? {
       harness: openSession.harness,
       profile: openSession.profile ?? null,
@@ -6962,12 +5423,14 @@ export function ChatPanel({
     }
     : savedSelection
       ? { ...savedSelection, ...sessionOverride }
-      : null;
+      : null);
   const { data: skills = EMPTY_SKILLS } = useQuery(getSkillsQuery(rawSelection?.harness, projectId));
   const { data: uiState } = useQuery(getUiStateQuery());
   const catalogHarness = selectionHarness(harnesses, rawSelection);
-  const activeHarness = sessionAcpHarness(openSession, catalogHarness);
-  const acpOptions = nativeOptions(openSession?.nativeConfiguration, { model: m.model_picker_model(), mode: m.model_picker_mode() });
+  // A pending pick is a whole selection of its own; the running session's native options aren't its.
+  const nativeSession = pendingAgent ? null : openSession;
+  const activeHarness = sessionAcpHarness(nativeSession, catalogHarness);
+  const acpOptions = nativeOptions(nativeSession?.nativeConfiguration, { model: m.model_picker_model(), mode: m.model_picker_mode() });
   const acpModel = acpOptions.find((option) => option.category === "model");
   const acpMode = acpOptions.find((option) => option.category === "mode" && option.choices.some((choice) => choice.id === "plan"));
   const opts = activeHarness?.options;
@@ -7091,12 +5554,21 @@ export function ChatPanel({
   const selectModel = (next: Partial<ModelSelection>) => {
     const otherAgent = next.harness !== undefined && (next.harness !== openSession?.harness || (next.profile ?? null) !== (openSession.profile ?? null));
     if (openSession && composerSelection && otherAgent) {
+      // A remote below dashboard protocol 9 has no takeover route.
+      if (busy && runtime.kind === "ssh" && (runtime.session.dashboardProtocol ?? 0) < 9) {
+        setSettingsError(m.chat_takeover_needs_update());
+        return;
+      }
       const agent = { ...composerSelection, ...next };
       const scope = stashKey;
       invalidatePendingRetry();
       setSettingsError(null);
       setSelection(agent);
       void onPreferredAgentChange(agent).catch(() => {});
+      if (busy) {
+        setSessionOverride(agent);
+        return;
+      }
       agentSwitch.runWithOptions(workspace, openSession, { agent }, {
         onSuccessData: () => {
           if (pendingScope.current !== scope) return;
@@ -7148,22 +5620,13 @@ export function ChatPanel({
       setSessionOverride({});
     }
   };
-  function startHarness(harness: Harness, model: string) {
-    const next: ModelSelection = {
-      harness: harness.id,
-      profile: harness.profile?.id ?? null,
-      model,
-      serviceTier: reconcileServiceTier(harness.catalogPending ? undefined : harness, model, null),
-      permissionMode: harness.options?.defaultPermissionMode ?? null,
-      reasoningLevel: reconcileReasoning(harness.catalogPending ? undefined : harness, model, null),
-    };
-    setSelection(next);
-    void onPreferredAgentChange(next).catch(() => {});
-    if (onStartHarnessDraft) onStartHarnessDraft(next);
-    else onActiveSessionChangeRef.current(null, { projectId });
-  }
   const setPermissionMode = (id: string) => withFullAccess(id === "bypassPermissions", () => applyPermissionMode(id));
   const applyPermissionMode = (id: string) => {
+    // The running session keeps its own mode until the pick takes over.
+    if (pendingAgent) {
+      setSessionOverride((current) => ({ ...current, permissionMode: id }));
+      return;
+    }
     // Plan is session-scoped. Claude exposes it in the permission dropdown,
     // but it must not become the saved default for future sessions.
     if (id === "plan" && activeHarness?.id === "claude-code") {
@@ -7217,21 +5680,6 @@ export function ChatPanel({
   const withFullAccessRef = useRef(withFullAccess);
   withFullAccessRef.current = withFullAccess;
   const setReasoningLevel = (id: string) => selectModel({ reasoningLevel: id });
-  const setAutonomy = (autonomy: Autonomy) => {
-    if (autonomy !== (openSession?.autonomy ?? preferredAutonomy)) invalidatePendingRetry();
-    if (!openSession) {
-      setDraftAutonomy(autonomy);
-      if (!sideParentSessionId) onPreferredAutonomyChange(autonomy);
-      return;
-    }
-    const mutation = ++settingsMutationSeq.current;
-    setSettingsError(null);
-    void patchSession(openSession, { autonomy })
-      .then((session) => onPreferredAutonomyChange(session.autonomy))
-      .catch(() => {
-        if (settingsMutationSeq.current === mutation) setSettingsError(m.chat_update_autonomy_failed());
-      });
-  };
   const sessionGoal = openSession?.goal?.trim() || "";
   const planActive = acpMode ? acpMode.currentValue === "plan" : composerSelection?.harness === "claude-code"
     ? composerSelection.permissionMode === "plan"
@@ -7499,16 +5947,10 @@ export function ChatPanel({
 
   // Reset everything when the project changes.
   useEffect(() => {
-    const readDemoSessions = loadReadDemoSessions();
-    setUnreadSessionIds(
-      projectId === DEMO_PROJECT_ID
-        ? new Set(
-          [DEMO_FIGURE_SESSION_ID, DEMO_LITERATURE_SESSION_ID].filter(
-            (sessionId) => !readDemoSessions.has(sessionId),
-          ),
-        )
-        : new Set(),
-    );
+    if (projectId === DEMO_PROJECT_ID) {
+      const readDemoSessions = loadReadDemoSessions();
+      workspace.unread.mark([DEMO_FIGURE_SESSION_ID, DEMO_LITERATURE_SESSION_ID].filter((sessionId) => !readDemoSessions.has(sessionId)));
+    }
     setDemoHintDismissed(false);
     setTitleReveals(new Map());
     seenTitles.current = new Map();
@@ -7563,9 +6005,6 @@ export function ChatPanel({
 
   useEffect(() => onChatEvent((event) => {
     if (event.type === "reconnected") void syncSessionList(true);
-    if (event.type === "runsChanged") {
-      void queryClient.invalidateQueries({ queryKey: listChatShownRunsQuery().queryKey });
-    }
   }), [syncSessionList]);
 
   // Every fork stays loaded; only the branch on screen drives the transcript,
@@ -7574,17 +6013,33 @@ export function ChatPanel({
   const activeLeafId = activeId ? (state.activeLeafBySession[activeId] ?? null) : null;
   activeLeafRef.current = activeLeafId;
   const messages = useMemo(() => activePath(allMessages, activeLeafId), [allMessages, activeLeafId]);
-  const previousBusySessions = useRef({ projectId, ids: state.busySessions });
+  const viewedSessionId = mainView === "chat" ? activeId : null;
   useEffect(() => {
-    const previous = previousBusySessions.current;
-    previousBusySessions.current = { projectId, ids: state.busySessions };
-    if (previous.projectId !== projectId) return;
-    setUnreadSessionIds((current) => unreadAfterBusyChange(
-      current, previous.ids, state.busySessions, sessions, mainView === "chat" ? activeId : null,
-    ));
-  }, [projectId, state.busySessions, sessions, activeId, mainView]);
+    if (embedded) return;
+    workspace.unread.view(viewedSessionId);
+    return () => workspace.unread.view(null);
+  }, [embedded, viewedSessionId]);
 
   const busy = activeId ? state.busySessions.has(activeId) : false;
+
+  // The agent's last model response warmed its prompt cache; past the lifetime it reported,
+  // the next message would reread the whole chat at full price, so the composer offers to compact first.
+  const contextUsage = openSession?.contextUsage;
+  const cacheWarmUntil = (contextUsage?.usedTokens ?? 0) >= COLD_COMPACT_MIN_TOKENS
+    && contextUsage?.cacheTtlSecs && contextUsage?.cacheWarmedAt
+    ? contextUsage.cacheWarmedAt + contextUsage.cacheTtlSecs * 1000
+    : null;
+  const [cacheCold, setCacheCold] = useState(false);
+  useEffect(() => {
+    const wait = cacheWarmUntil === null ? null : cacheWarmUntil - Date.now();
+    setCacheCold(wait !== null && wait <= 0);
+    if (wait === null || wait <= 0) return;
+    const timer = window.setTimeout(() => setCacheCold(true), wait);
+    return () => window.clearTimeout(timer);
+  }, [cacheWarmUntil]);
+  const [fullContextSessionId, setFullContextSessionId] = useState<string | null>(null);
+  const fullContext = fullContextSessionId === activeId;
+
   const canFork = !busy && !!activeHarness?.agentReady;
   const hasPendingTailTool = busy && streamTailTool(messages) != null;
   const hasStreamingText = busy && streamTailIsText(messages);
@@ -7599,8 +6054,8 @@ export function ChatPanel({
       items.filter((item) => item.dispatchState === "steering"),
     ];
   }, [queueItems]);
+
   const hasRetryingQueue = queued.some((item) => item.dispatchState === "retrying");
-  const firstBlockedQueueIndex = queued.findIndex((item) => item.dispatchState === "blocked");
   const nextQueueRetryAt = queued.reduce<number | null>((latest, item) => {
     if (item.dispatchState !== "retrying" || typeof item.nextRetryAt !== "number") return latest;
     return latest === null ? item.nextRetryAt : Math.min(latest, item.nextRetryAt);
@@ -7724,15 +6179,18 @@ export function ChatPanel({
   }, [revising, pendingPlan, state.busySessions, activeId]);
 
   const pendingPermission = useMemo(() => firstPendingPermission(messages), [messages]);
-  // Enter hands the message to the running turn. Attachments still park (only
-  // a full turn builds their on-disk preamble). Held prompts must be answered first.
-  const steering =
+  // Held prompts must be answered before steering the running turn.
+  const canSteerTurn =
     busy &&
     !!activeHarness?.supportsSteering &&
     !!activeHarness?.agentReady &&
     !pendingPlan &&
     !awaitingInput &&
-    !pendingPermission &&
+    !pendingPermission;
+  // Enter hands the message to the running turn. Attachments still park (only
+  // a full turn builds their on-disk preamble).
+  const steering =
+    canSteerTurn &&
     cited.attachments.length === 0 &&
     annotations.length === 0;
 
@@ -7915,7 +6373,7 @@ export function ChatPanel({
   }, [pinTranscriptToBottom]);
 
   /** `queue` (the ⌘/Ctrl+Enter chord) parks the message even on a harness that steers. */
-  async function send({ queue = false, starter }: { queue?: boolean; starter?: string } = {}) {
+  async function send({ queue = false, starter, takeoverConfirmed = false }: { queue?: boolean; starter?: string; takeoverConfirmed?: boolean } = {}) {
     if (switchingAgent) return;
     // Slash tokens stay in the wire form: the server resolves every selected
     // skill and supplies this exact message as their shared request context.
@@ -7952,6 +6410,21 @@ export function ChatPanel({
       });
     }
     if (preparingSend.current) return;
+    if (busy && openSession && pendingAgent && !takeoverConfirmed
+      && (pendingAgent.harness !== openSession.harness || (pendingAgent.profile ?? null) !== (openSession.profile ?? null))) {
+      const running = selectionHarness(harnesses, openSession);
+      const runningName = running ? harnessDisplayName(running) : openSession.harnessName ?? openSession.harness;
+      const nextName = activeHarness ? harnessDisplayName(activeHarness) : pendingAgent.harness;
+      showConfirmDialog({
+        title: m.chat_takeover_title({ agent: autoDir(runningName) }),
+        description: m.chat_takeover_description({ agent: autoDir(nextName) }),
+        confirmLabel: m.chat_takeover_confirm(),
+        destructive: true,
+        onCancel: "close",
+        onConfirm: () => void send({ queue, starter, takeoverConfirmed: true }),
+      });
+      return;
+    }
     const planRequested = composerCommand?.name === "plan";
     const goalRequested = (goalCommand || goalArmed);
     const toggledPlanMode = !planActive;
@@ -8069,8 +6542,13 @@ export function ChatPanel({
       setSessions((current) => current.map((candidate) => candidate.id === session.id ? session : candidate));
     };
     const clientTurnId = retry?.id ?? `ct_${crypto.randomUUID()}`;
-    const mode = retry ? retry.mode : busy && steering && !queue && !planRequested && !goalRequested ? "steer" : null;
+    const takeover = openSession && effective && (effective.harness !== openSession.harness
+      || (effective.profile ?? null) !== (openSession.profile ?? null)) ? effective : undefined;
+    const mode = retry ? retry.mode : busy && steering && !queue && !takeover && !planRequested && !goalRequested ? "steer" : null;
+    // The compaction holds the turn, so the message parks behind it and runs on the compacted chat.
+    const compactFirst = autoCompactOffered && !fullContext && !retry && !takeover;
     const turnOpts = retry?.options ?? (effective ? {
+      agent: takeover,
       model: effective.model,
       serviceTier: effective.serviceTier,
       permissionMode: effective.permissionMode,
@@ -8082,7 +6560,9 @@ export function ChatPanel({
     failedTurn = pendingClientTurn.current;
     const finishSentMessage = () => {
       if (inSourceScope()) {
+        if (turnOpts.agent) setSessionOverride({});
         setRecoveryOverrides(EMPTY_RECOVERY_OVERRIDES);
+        setFullContextSessionId(null);
         if (retry) {
           setUnconfirmedSend(null);
           composerLiveRef.current = { ...composerLiveRef.current, unconfirmedSend: null };
@@ -8110,12 +6590,13 @@ export function ChatPanel({
       setAttachError(null);
       setImageRefusedFor(null);
     };
-    if (busy) {
+    if (busy || turnOpts.agent || compactFirst) {
       // A turn is already running. Steering hands the message to it now, and
       // the delivered text comes back inline on the assistant message. Parking
       // (no steering support, or the queue chord) instead runs it when the turn
       // ends: the server enqueues it and echoes chat.queued to render the chip
-      // — no optimistic transcript bubble, since it hasn't run yet.
+      // — no optimistic transcript bubble, since it hasn't run yet. A takeover
+      // parks at the head of the queue and stops the turn.
       if (!activeId || !activeHarness?.agentReady) {
         clearFailedPlanCommand();
         return;
@@ -8133,7 +6614,8 @@ export function ChatPanel({
         }, 3000);
       }
       clearComposer();
-      if (inSourceScope()) setSessionOverride({});
+      // A takeover keeps its pick until the server takes it, so a retry goes to the same agent.
+      if (inSourceScope() && !turnOpts.agent) setSessionOverride({});
       const images: ChatImageAttachment[] = pending.map((a) => ({
         mediaType: a.mediaType,
         dataBase64: a.dataUrl.slice(a.dataUrl.indexOf(",") + 1),
@@ -8142,6 +6624,12 @@ export function ChatPanel({
       let submitted = false;
       try {
         const sendBusy = async () => {
+          if (compactFirst) {
+            const { message } = await mutCompactChatSession.runAsHeadlessPromise(workspace, sid, {});
+            dispatch({ type: "upsertMessage", sessionId: sid, message, onlyIfMissing: true });
+            // Compacting unarchives the session, so the archived filter would hide it.
+            if (inSourceScope() && sessionFilter === "archived") setSessionFilter("active");
+          }
           await persistMessageGoal(sid);
           submitted = true;
           return sendChatMessage(
@@ -8248,9 +6736,9 @@ export function ChatPanel({
       // start active; existing ones are unarchived server-side by activity) —
       // leave the Archived-only view so its row stays visible.
       if (inSourceScope() && sessionFilter === "archived") setSessionFilter("active");
-      // `effective.harness` is always the target session's harness (locked once
-      // it exists), so these overrides are always valid — the backend persists
-      // them as the session's sticky settings. Clear the unsent tweak now.
+      // A takeover parked above, so `effective.harness` is the target session's
+      // and these overrides are valid — the backend persists them as the
+      // session's sticky settings. Clear the unsent tweak now.
       if (inSourceScope()) setSessionOverride({});
       const images: ChatImageAttachment[] = pending.map((a) => ({
         mediaType: a.mediaType,
@@ -8311,8 +6799,8 @@ export function ChatPanel({
   async function openNewSession(selection: ModelSelection, planMode: boolean | undefined, launchMessage?: ChatMessage) {
     const scope = composerScopeRef.current;
     const visit = projectVisitRef.current;
-    let session = sideParentSessionId
-      ? await mutOpenSideChat.runAsHeadlessPromise(workspace, sideParentSessionId, {})
+    const session = sideParentSessionId
+      ? await mutOpenSideChat.runAsHeadlessPromise(workspace, sideParentSessionId, selection, {})
       : await mutCreateChatSession.runAsHeadlessPromise(workspace, projectId, selection.harness, {
         profile: selection.profile,
         model: selection.model,
@@ -8320,15 +6808,9 @@ export function ChatPanel({
         permissionMode: selection.permissionMode,
         planMode,
         reasoningLevel: selection.reasoningLevel,
-        // Unset, the server takes the project's autonomy, which may not have loaded here yet.
-        autonomy: draftAutonomy ?? undefined,
         disabledLitSources: draftLitSources ?? undefined,
       }, {});
     setLitDraft({ projectId, disabled: null });
-    setDraftAutonomy(null);
-    if (sideParentSessionId && draftAutonomy !== null && session.autonomy !== draftAutonomy) {
-      session = await patchSession(session, { autonomy: draftAutonomy });
-    }
     if (sideParentSessionId && draftLitSources !== null) {
       await mutSetChatLitSources.runAsHeadlessPromise(workspace, session.id, draftLitSources, {});
     }
@@ -8456,6 +6938,21 @@ export function ChatPanel({
   );
   const signIn = useAgentSignIn();
   const agentName = activeHarness?.profile?.name ?? (activeHarness && harnessDisplayName(activeHarness));
+  const usage = useQuery(getUsageQuery()).data;
+  const accountOf = (entry: { harness: string; profile?: string | null }) =>
+    activeHarness && entry.harness === activeHarness.id && (entry.profile ?? null) === (activeHarness.profile?.id ?? null);
+  const usageLimit = usage?.limits?.find(accountOf);
+  const limitTimerStopped = openSession?.limitTimerStopped ?? false;
+
+  // A compaction holds the turn slot, so the message sent during it waits only on that and reads like a steer.
+  // A finished one still counts until the queue drains, unless a usage limit holds the queue.
+  const compaction = messages.at(-1)?.parts.find((part) => part.tool === "compacted")?.state?.status;
+  const compacting = compaction === "running" || (compaction === "completed" && !usageLimit && !limitTimerStopped);
+  const sentBehindCompaction = compacting && queued[0] && (queued[0].dispatchState ?? "queued") === "queued" ? queued[0] : null;
+  const parked = sentBehindCompaction ? queued.slice(1) : queued;
+  const pendingSent = sentBehindCompaction ? [sentBehindCompaction, ...unreadSteers] : unreadSteers;
+  const firstBlockedQueueIndex = parked.findIndex((item) => item.dispatchState === "blocked");
+
   const composerSignedOut = activeHarness?.authState === "needsLogin" && (activeHarness.id !== "claude-code" || Boolean(activeHarness.profile) || activeHarness.loginEligible);
   const signedOutTurn = composerSignedOut && messages.at(-1)?.parts.find((part) => part.id === "turn-recovery" && isSignInFailure(part));
   const signInTurn = signedOutTurn ? signedOutTurn.state?.input : undefined;
@@ -8575,6 +7072,7 @@ export function ChatPanel({
 
   const questions = useQuestions(activeId, pendingQuestions, respond);
   const asking = questions.part !== null;
+  const autoCompactOffered = cacheCold && !busy && !asking && !bashMode && !!activeHarness?.supportsCompaction;
   const showQuestion = questions.show;
   const searchedPartId = focusedMessage?.sessionId === activeId ? focusedMessage.partId : undefined;
   useEffect(() => {
@@ -8617,6 +7115,14 @@ export function ChatPanel({
     });
   }
 
+  function steerQueued(itemId: string) {
+    if (!activeId) return;
+    setSettingsError(null);
+    mutSteerQueuedMessage.runWithOptions(workspace, activeId, itemId, {
+      onError: (error) => setSettingsError(m.chat_steer_queued_failed({ error: ltr(error instanceof Error ? error.message : String(error)) })),
+    });
+  }
+
   useHotkey("Escape", () => {
     if (commandRegion() !== (embedded ? "right" : "left")) return;
     stop();
@@ -8640,18 +7146,14 @@ export function ChatPanel({
       setAnnotations([]);
       onActiveSessionChangeRef.current(null, { replace: true });
     }
-    setUnreadSessionIds((current) => {
-      if (!current.has(sessionId)) return current;
-      const next = new Set(current);
-      next.delete(sessionId);
-      return next;
-    });
+    workspace.unread.forget(sessionId);
     seenTitles.current.delete(sessionId);
   }
 
-  function setArchived(session: ChatSession, archived: boolean, working: boolean) {
+  function setArchived(session: ChatSession, archived: boolean, working: boolean, machine: SidebarMachine | null = null) {
+    const target = machine?.workspace ?? workspace;
     if (!archived || !working) {
-      mutPatchChatSession.run(workspace, session, { archived });
+      mutPatchChatSession.run(target, session, { archived });
       return;
     }
     showConfirmDialog({
@@ -8661,7 +7163,7 @@ export function ChatPanel({
       destructive: true,
       onCancel: "close",
       onConfirm: async () => {
-        await mutPatchChatSession.runAsHeadlessPromise(workspace, session, "stop-and-archive", {});
+        await mutPatchChatSession.runAsHeadlessPromise(target, session, "stop-and-archive", {});
       },
     });
   }
@@ -8670,14 +7172,15 @@ export function ChatPanel({
     mutPatchChatSession.run(workspace, session, { notifyParent: false });
   }
 
-  function rename(session: ChatSession, title: string) {
-    mutPatchChatSession.run(workspace, session, { title });
+  function rename(session: ChatSession, title: string, machine: SidebarMachine | null = null) {
+    mutPatchChatSession.run(machine?.workspace ?? workspace, session, { title });
   }
 
-  function removeSession(session: ChatSession) {
+  function removeSession(session: ChatSession, machine: SidebarMachine | null = null) {
+    const target = machine?.workspace ?? workspace;
     const title = session.title?.trim() || m.chat_untitled();
-    const unnamed = sidebarProjects.find((project) => project.id === session.projectId)?.unnamed;
-    const siblings = queryClient.getQueryData(listChatSessionsQuery(session.projectId).queryKey)?.filter((row) => row.id !== session.id && !row.sideParentSessionId);
+    const unnamed = (machine?.projects ?? sidebarProjects).find((project) => project.id === session.projectId)?.unnamed;
+    const siblings = queryClient.getQueryData(target.queries.listChatSessionsQuery(session.projectId).queryKey)?.filter((row) => row.id !== session.id && !row.sideParentSessionId);
     // The last chat of an unnamed project takes the project with it.
     const lastOfUnnamed = unnamed && !siblings?.length;
     showConfirmDialog({
@@ -8689,13 +7192,14 @@ export function ChatPanel({
       destructive: true,
       onCancel: "close",
       onConfirm: () => {
-        const active = session.id === activeId;
+        const active = !machine && session.id === activeId;
         if (active && !lastOfUnnamed) onActiveSessionChangeRef.current(null, { replace: true });
-        mutDeleteChatSession.runWithOptions(workspace, session, { onSuccessData: () => {
-          forgetSession(session.id);
+        mutDeleteChatSession.runWithOptions(target, session, { onSuccessData: () => {
+          // Another machine's chat leaves its caches through that machine's own `chat.session.deleted`.
+          if (!machine) forgetSession(session.id);
           if (!lastOfUnnamed) return;
-          setScopedQueryData(listProjectsQuery().queryKey, (rows) => rows?.filter((row) => row.id !== session.projectId));
-          removeCachedProject(session.projectId);
+          target.setScopedQueryData(target.queries.listProjectsQuery().queryKey, (rows) => rows?.filter((row) => row.id !== session.projectId));
+          target.invalidation.removeProject(session.projectId);
           if (active) void navigate({ to: "/projects", replace: true });
         } });
       },
@@ -8765,6 +7269,11 @@ export function ChatPanel({
   const sessionWaiting = (session: ChatSession) => session.id === activeId && historyQuery.data
     ? hasPendingInput(messages, busy) : session.awaitingInput === true;
   const sessionBusy = (project: Project, session: ChatSession) => project.id === projectId ? state.busySessions.has(session.id) : session.busy;
+  const sidebarRowKey = (row: SidebarRow) => row.kind === "chat" ? row.session.id
+    : row.kind === "inbox" || row.kind === "done" ? row.machine ? `${row.machine.id}\0${row.session.id}` : row.session.id
+    : row.kind === "machine" ? `machine:${row.machine.id}`
+    : row.kind === "section" ? `section:${row.section}` : row.kind === "spacer" ? row.kind
+    : row.kind === "status" ? `status:${row.project.id}:${row.empty ?? ""}` : `${row.kind}:${sidebarGroup(row.project)}`;
   const sidebarRows: SidebarRow[] = [];
   const projectSessions = (project: Project) => project.id === projectId ? sessions : projectSessionsQueries[queriedProjects.indexOf(project)].data ?? EMPTY_SESSIONS;
   if (sidebarGrouping === "projects") {
@@ -8799,31 +7308,36 @@ export function ChatPanel({
     if (matching.length > 6) sidebarRows.push({ kind: "more", project });
     if (!visible.length) sidebarRows.push({ kind: "status", project, pending: query.isPending, error: Boolean(query.error), retry: () => void query.refetch() });
   });
-  const atWork = ({ project, session }: { project: Project; session: ChatSession }) =>
-    chatStatusWorking(chatStatus(session, sessionBusy(project, session), sessionWaiting(session), runsBySession.get(session.id) ?? EMPTY_RUNS));
-  /** Every open chat not at work, read whole from the server in the inbox's order; throws when a page can't be read. */
+  const chatBusy = ({ machine, project, session }: InboxChat) => machine ? session.busy : sessionBusy(project, session);
+  const chatWaiting = ({ machine, session }: InboxChat) => machine ? session.awaitingInput === true : sessionWaiting(session);
+  const chatRuns = ({ machine, session }: InboxChat) => (machine?.runsBySession ?? runsBySession).get(session.id) ?? EMPTY_RUNS;
+  const atWork = (chat: InboxChat) => chatStatusWorking(chatStatus(chat.session, chatBusy(chat), chatWaiting(chat), chatRuns(chat)));
+  /** Every open chat not at work on every machine, read whole from the servers in the inbox's order; throws when a page can't be read. */
   const inboxChats = async () => {
-    const read: ChatSession[] = [];
-    let next: SidebarChatCursor | null = null;
-    do {
-      const page = await readSidebarChatPage("active", next, new AbortController().signal);
-      read.push(...page.sessions);
-      next = page.next;
-    } while (next);
-    const fetched = new Set(read.map((session) => session.id));
-    return listedChats(read, false).filter((chat) => fetched.has(chat.session.id) && !atWork(chat)).map(({ session }) => session);
+    const lists = await Promise.all([null, ...sidebarMachines.filter((_, index) => reachable[index])].map(async (machine) => {
+      const read: ChatSession[] = [];
+      let next: SidebarChatCursor | null = null;
+      do {
+        const page = await (machine?.workspace ?? workspace).queries.readSidebarChatPage("active", next, new AbortController().signal);
+        read.push(...page.sessions);
+        next = page.next;
+      } while (next);
+      const fetched = new Set(read.map((session) => session.id));
+      return listedChats(read, false, machine).filter((chat) => fetched.has(chat.session.id) && !atWork(chat));
+    }));
+    return lists.flat().sort((a, b) => b.session.updatedAt - a.session.updatedAt);
   };
-  const markBelowDone = async (session: ChatSession) => {
+  const markBelowDone = async (session: ChatSession, machine: SidebarMachine | null) => {
     const chats = await inboxChats().catch((error: unknown) => {
       showAlert(m.chat_inbox_mark_below_failed({ error: ltr(error instanceof Error ? error.message : String(error)) }), "error");
       return null;
     });
-    const at = chats?.findIndex((chat) => chat.id === session.id) ?? -1;
-    if (at >= 0) chats!.slice(at + 1).forEach((chat) => setArchived(chat, true, false));
+    const at = chats?.findIndex((chat) => chat.machine?.id === machine?.id && chat.session.id === session.id) ?? -1;
+    if (at >= 0) chats!.slice(at + 1).forEach((chat) => setArchived(chat.session, true, false, chat.machine));
   };
   const idleChats = async () => {
     const cutoff = Date.now() - 3 * 24 * 60 * 60 * 1000;
-    return (await inboxChats()).filter((chat) => chat.updatedAt < cutoff);
+    return (await inboxChats()).filter((chat) => chat.session.updatedAt < cutoff);
   };
   const cleanupScanning = useRef(false);
   // The first time the inbox shows, chats left alone for days can go straight to Done.
@@ -8851,20 +7365,35 @@ export function ChatPanel({
       onConfirm: () => sidebarActions.current.markIdleDone(),
     });
   };
-  const listedChats = (listed: readonly ChatSession[], archived: boolean | null) => {
+  const listedChats = (listed: readonly ChatSession[], archived: boolean | null, machine: SidebarMachine | null = null): InboxChat[] => {
     const byId = new Map(listed.map((session) => [session.id, session]));
-    const selected = sessions.find((session) => session.id === activeId);
+    const selected = machine ? undefined : sessions.find((session) => session.id === activeId);
     if (selected && !selected.delegate && !byId.has(selected.id) && (archived === null || selected.archived === archived)) byId.set(selected.id, selected);
-    return [...byId.values()].filter((session) => !deletedSessionIds.has(session.id)).sort((a, b) => b.updatedAt - a.updatedAt).flatMap((session) => {
-      const project = sidebarProjects.find((project) => project.id === session.projectId);
-      return project ? [{ project, session }] : [];
+    const deleted = (machine?.workspace ?? workspace).deletedSessionIds;
+    const projects = machine?.projects ?? sidebarProjects;
+    return [...byId.values()].filter((session) => !deleted.has(session.id)).sort((a, b) => b.updatedAt - a.updatedAt).flatMap((session) => {
+      const project = projects.find((project) => project.id === session.projectId);
+      return project ? [{ machine, project, session }] : [];
     });
+  };
+  /**
+   * Every machine's chats in one list, newest first. A machine with pages left could still hold a chat newer than
+   * one another machine loaded, so the list stops at the newest of their cursors, keeping the chat on screen and
+   * those at work, which a server lists first however old.
+   */
+  const machinesChats = (lists: typeof openLists, archived: boolean) => {
+    const chats = lists.flatMap((list, index) =>
+      listedChats(list.data?.pages.flatMap((page) => page.sessions) ?? EMPTY_SESSIONS, archived, index ? sidebarMachines[index - 1] : null));
+    const cursors = lists.flatMap((list, index) => listReachable(index) ? list.data?.pages.at(-1)?.next ?? [] : []);
+    const frontier = cursors.length ? cursors.reduce((newest, cursor) => sortsAfter(newest, cursor) ? cursor : newest) : null;
+    const shown = frontier ? chats.filter((chat) => (!chat.machine && chat.session.id === activeId) || chat.session.busy || atWork(chat) || !sortsAfter(chat.session, frontier)) : chats;
+    return shown.sort((a, b) => b.session.updatedAt - a.session.updatedAt);
   };
   const statusProject = currentProject ?? sidebarProjects[0];
   const pushListStatus = (query: typeof flatSessions, empty: boolean, emptyText?: string) => {
     if (statusProject && (empty || query.isFetchingNextPage || query.isError)) {
       sidebarRows.push({ kind: "status", project: statusProject, pending: query.isPending || query.isFetchingNextPage, error: query.isError, empty: emptyText,
-        retry: () => { void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch()); } });
+        retry: () => retryList(query) });
     }
   };
   // Rows before this index hold at the rail's top while it is short; the rest, at least Done, hold at its foot.
@@ -8872,7 +7401,7 @@ export function ChatPanel({
   // Paging the open chats only needs to keep up with the rows above this index.
   let openEnd = 0;
   if (sidebarGrouping === "inbox") {
-    const open = listedChats(flatSessions.data?.pages.flatMap((page) => page.sessions) ?? EMPTY_SESSIONS, false);
+    const open = machinesChats(openLists, false);
     const working = open.filter(atWork);
     // Newest first by creation, so streaming updates don't reshuffle what's running.
     working.sort((a, b) => b.session.createdAt - a.session.createdAt);
@@ -8881,36 +7410,42 @@ export function ChatPanel({
     const pushSection = (section: "inbox" | "working", chats: typeof open, count = chats.length) => {
       const collapsed = collapsedInbox.includes(section);
       sidebarRows.push({ kind: "section", section, collapsed, count });
-      if (!collapsed) chats.forEach(({ project, session }) => sidebarRows.push({ kind: "inbox", section, project, session, run: sessionLeadRun(runsBySession.get(session.id) ?? EMPTY_RUNS, session.id, session.lastRun) }));
+      if (!collapsed) chats.forEach((chat) => sidebarRows.push({ kind: "inbox", section, ...chat, run: sessionLeadRun(chatRuns(chat), chat.session.id, chat.session.lastRun) }));
       return collapsed;
     };
     const pushWorking = () => { if (working.length) pushSection("working", working); };
     const pushWaiting = () => {
       // The loaded pages reach only as far as the rail has scrolled; the server counts the rest.
-      const openTotal = flatSessions.data?.pages[0]?.total;
+      const totals = openLists.map((list) => list.data?.pages[0]?.total);
+      const openTotal = totals.every((total) => total !== undefined) ? totals.reduce((sum, total) => sum + total, 0) : undefined;
       const count = openTotal === undefined ? waiting.length : Math.max(waiting.length, openTotal - working.length);
       if (!pushSection("inbox", waiting, count)) pushListStatus(flatSessions, !open.length);
       openEnd = sidebarRows.length;
     };
 
+    for (const machine of sidebarMachines) {
+      if (machine.error || (machine.status !== null && !usable(machine.status))) sidebarRows.push({ kind: "machine", machine });
+    }
     if (workingPlace === "above") pushWorking();
     pushWaiting();
     if (workingPlace === "below") pushWorking();
     inboxEnd = sidebarRows.length;
     if (workingPlace === "bottom") pushWorking();
-    const archived = doneSessions.data?.pages;
-    const doneCount = archived?.[0]?.total ?? archived?.flatMap((page) => page.sessions).length ?? 0;
+    const doneCount = doneLists.reduce((sum, list, index) => {
+      const archived = list.data?.pages;
+      return sum + (openLists[index].data?.pages[0]?.totals?.archived ?? archived?.[0]?.total ?? archived?.flatMap((page) => page.sessions).length ?? 0);
+    }, 0);
     sidebarRows.push({ kind: "section", section: "done", collapsed: !doneExpanded, count: doneCount });
     const doneStart = sidebarRows.length;
     if (doneExpanded) {
-      const done = listedChats(doneSessions.data?.pages.flatMap((page) => page.sessions) ?? EMPTY_SESSIONS, true);
-      done.forEach(({ project, session }) => sidebarRows.push({ kind: "done", project, session }));
-      pushListStatus(doneSessions, !done.length, m.chat_inbox_done_empty());
+      const done = machinesChats(doneLists, true);
+      done.forEach((chat) => sidebarRows.push({ kind: "done", ...chat }));
+      pushListStatus(doneLists[0], !done.length, m.chat_inbox_done_empty());
     }
 
     // Mid-archive a chat is briefly in both lists; it stays where it was until the other list catches up.
     const seen = new Set<string>();
-    const unique = sidebarRows.filter((row) => !("session" in row) || (!seen.has(row.session.id) && Boolean(seen.add(row.session.id))));
+    const unique = sidebarRows.filter((row) => !("session" in row) || (!seen.has(sidebarRowKey(row)) && Boolean(seen.add(sidebarRowKey(row)))));
     sidebarRows.splice(0, sidebarRows.length, ...unique);
 
     // Holds Working and a preview of Done at the rail's foot while the inbox is short; scrolling closes the gap first.
@@ -8926,9 +7461,6 @@ export function ChatPanel({
     ? fitSidebarRows(sidebarRows, Math.max(0, railHeight - 38), activeId) : initialRows;
   const showProjectMore = sidebarGrouping === "projects" && !sidebarExpanded && hasHiddenProjects;
   const defaultRowsHeight = defaultRows.reduce((height, row) => height + sidebarRowHeight(row), 0);
-  const sidebarRowKey = (row: SidebarRow) => row.kind === "chat" || row.kind === "inbox" || row.kind === "done" ? row.session.id
-    : row.kind === "section" ? `section:${row.section}` : row.kind === "spacer" ? row.kind
-    : row.kind === "status" ? `status:${row.project.id}:${row.empty ?? ""}` : `${row.kind}:${sidebarGroup(row.project)}`;
   const sidebarVirtualizer = useVirtualizer({
     useFlushSync: false,
     count: sidebarRows.length,
@@ -9111,9 +7643,14 @@ export function ChatPanel({
       if (lastVisibleIndex >= end - 6 && query.hasNextPage && !query.isFetching && !query.isError) void query.fetchNextPage();
     };
     // A folded inbox never grows, so paging it would only read every page.
-    if (sidebarGrouping !== "inbox" || !collapsedInbox.includes("inbox")) page(flatSessions, openEnd);
-    if (doneExpanded) page(doneSessions, sidebarRows.length);
-  }, [sidebarGrouping, railOpen, embedded, lastVisibleIndex, openEnd, flatSessions, collapsedInbox, doneExpanded, doneSessions, sidebarRows.length]);
+    if (sidebarGrouping !== "inbox" || !collapsedInbox.includes("inbox")) openLists.forEach((list, index) => { if (listReachable(index)) page(list, openEnd); });
+    if (doneExpanded) doneLists.forEach((list, index) => { if (listReachable(index)) page(list, sidebarRows.length); });
+  }, [sidebarGrouping, railOpen, embedded, lastVisibleIndex, openEnd, openLists, collapsedInbox, doneExpanded, doneLists, sidebarRows.length]);
+  const sidebarMachine = (id: string | null) => sidebarMachines.find((machine) => machine.id === id) ?? null;
+  /** Shows `href` on another machine, connecting to it first when it was disconnected. */
+  const showOn = (machine: string, href: string) => {
+    machineSelection.open(machine, href).catch((error: unknown) => showAlert(error instanceof Error ? error.message : String(error), "error"));
+  };
   const sidebarActions = useRef<SidebarActions>(null!);
   sidebarActions.current = {
     toggleProjectCollapsed: (project) => {
@@ -9128,14 +7665,15 @@ export function ChatPanel({
       try { localStorage.setItem(pinnedProjectsKey, JSON.stringify(next)); } catch {}
     },
     projectRemoved: (project) => { if (project.id === projectId) void navigate({ to: "/projects" }); },
-    openProjectSettings: (project) => void navigate({ href: `/projects/${encodeURIComponent(project.id)}/settings/project` }),
+    openProjectSettings: (project) => void navigate({ href: projectSettingsLocation(project.id) }),
     newProjectChat: (project) => {
       if (project.unnamed) void startScratchChat();
       else if (project.id === projectId) startProjectTask();
       else void navigate({ to: "/projects/$projectId/tasks/new", params: { projectId: project.id } });
     },
-    openSession: (s, project) => {
+    openSession: (s, project, machine) => {
       closeDone();
+      if (machine) return showOn(machine, taskLocation(project.id, s.id));
       onActiveSessionChange(s.id, { projectId: project.id });
       if (project.id === DEMO_PROJECT_ID) {
         markDemoSessionRead(s.id);
@@ -9154,15 +7692,26 @@ export function ChatPanel({
         }
       }
     },
-    openExperiment: (s, targetProjectId, experimentId) => {
-      void navigate({ href: taskLocation(targetProjectId, targetProjectId === s.projectId ? s.id : null, { kind: "experiment", experimentId, view: "overview" }) });
+    openExperiment: (s, targetProjectId, experimentId, machine) => {
+      const href = taskLocation(targetProjectId, targetProjectId === s.projectId ? s.id : null, { kind: "experiment", experimentId, view: "overview" });
+      if (machine) showOn(machine, href);
+      else void navigate({ href });
     },
-    rename,
-    setArchived,
-    markBelowDone: (session) => void markBelowDone(session),
-    markIdleDone: async () => (await idleChats()).forEach((chat) => setArchived(chat, true, false)),
-    moveToProject: (s, project) => createProject(project, s),
-    remove: (s) => void removeSession(s),
+    openChatProjectSettings: (project, machine) => {
+      if (machine) showOn(machine, projectSettingsLocation(project.id));
+      else sidebarActions.current.openProjectSettings(project);
+    },
+    rename: (s, title, machine) => rename(s, title, sidebarMachine(machine)),
+    setArchived: (s, archived, working, machine) => setArchived(s, archived, working, sidebarMachine(machine)),
+    markBelowDone: (session, machine) => void markBelowDone(session, sidebarMachine(machine)),
+    markIdleDone: async () => (await idleChats()).forEach((chat) => setArchived(chat.session, true, false, chat.machine)),
+    moveToProject: (s, project, machine) => {
+      const target = sidebarMachine(machine);
+      // The new project's folder is on the chat's machine, so its dialog opens there.
+      if (target) showOn(target.id, taskLocation(project.id, s.id));
+      showCreateProject(target?.workspace ?? workspace, project, s);
+    },
+    remove: (s, machine) => void removeSession(s, sidebarMachine(machine)),
   };
   const openRuntimeDetails = useCallback(() => onSelectMainView("openresearch"), [onSelectMainView]);
   const openSettings = useCallback(() => onSelectMainView("settings"), [onSelectMainView]);
@@ -9263,6 +7812,7 @@ export function ChatPanel({
         <div key={sidebarRowKey(row)} data-index={index} className="relative" style={{ height: sidebarRowHeight(row) }}
           onFocusCapture={() => setFocusedSidebarRow(sidebarRowKey(row))}>
           <button data-sidebar-keyboard-row aria-expanded={!row.collapsed} onClick={toggle}
+            onPointerEnter={row.section === "done" ? prefetchDone : undefined} onFocus={row.section === "done" ? prefetchDone : undefined}
             className="group/section flex h-full w-full items-end gap-1 rounded-md px-2.25 pb-1.5 text-start text-sm font-medium text-subtext hover:text-text">
             <span>{row.section === "inbox" ? m.sidebar_inbox() : row.section === "working" ? m.chat_inbox_working() : m.chat_inbox_done()}</span>
             {row.section === "done"
@@ -9275,31 +7825,31 @@ export function ChatPanel({
         </div>
       );
     }
-    const sessionRow = (project: Project, s: ChatSession, variant: "list" | "inbox" | "done", leadRun: ShownRun | null, markBelowDone: boolean) => {
-      const sessionHarness = sessionAcpHarness(s, selectionHarness(harnesses, s));
-      const sessionModel = sessionHarness?.models.find((model) => model.id === s.model);
-      return (
+    const sessionRow = (chat: InboxChat, variant: "list" | "inbox" | "done", leadRun: ShownRun | null, markBelowDone: boolean) => {
+      const { machine, project, session: s } = chat;
+      const element = (
         <SidebarSessionRow
           key={s.id}
           actions={sidebarActions}
+          machine={machine?.id ?? null}
           project={project}
           session={s}
           cardHover={cardHover}
           projectName={sidebarGrouping !== "projects" ? projectLabel(project) : undefined}
-          harnessLogo={sessionHarness?.logo}
-          modelName={modelName(s) ?? (sessionModel ? harnessModelLabel(sessionModel) : s.model)}
-          active={s.id === activeId && mainView === "chat"}
-          unread={unreadSessionIds.has(s.id)}
-          busy={sessionBusy(project, s)}
-          waiting={sessionWaiting(s)}
-          runs={runsBySession.get(s.id) ?? EMPTY_RUNS}
+          machineName={machine ? machine.host ?? undefined : sidebarMachines.length && runtime.kind === "ssh" ? runtime.session.host : undefined}
+          active={!machine && s.id === activeId && mainView === "chat"}
+          busy={chatBusy(chat)}
+          waiting={chatWaiting(chat)}
+          runs={chatRuns(chat)}
           leadRun={leadRun}
           markBelowDone={markBelowDone}
           variant={variant}
-          revealTitle={titleReveals.get(s.id)}
+          revealTitle={machine ? undefined : titleReveals.get(s.id)}
         />
       );
+      return machine ? <WorkspaceContext value={machine.workspace}>{element}</WorkspaceContext> : element;
     };
+    if (row.kind === "machine") return <MachineStatusRow key={sidebarRowKey(row)} index={index} machine={row.machine} onOpen={() => showOn(row.machine.id, "/")} />;
     const project = row.project;
     const s = row.kind === "chat" || row.kind === "inbox" || row.kind === "done" ? row.session : null;
     return (
@@ -9326,7 +7876,7 @@ export function ChatPanel({
           </div>
         ) : s ? (
           <div className={sidebarGrouping === "projects" && !project.unnamed ? "ms-5.5" : undefined}>
-            {sessionRow(project, s, row.kind === "inbox" ? "inbox" : row.kind === "done" ? "done" : "list", row.kind === "inbox" ? row.run : null, row.kind === "inbox" && row.section === "inbox")}
+            {sessionRow({ machine: row.kind === "inbox" || row.kind === "done" ? row.machine : null, project, session: s }, row.kind === "inbox" ? "inbox" : row.kind === "done" ? "done" : "list", row.kind === "inbox" ? row.run : null, row.kind === "inbox" && row.section === "inbox" && (!row.machine?.status || usable(row.machine.status)))}
           </div>
         ) : row.kind === "more" ? (
           <Button variant="ghost" size="small" className="ms-5.5 font-normal text-subtext" aria-expanded={sidebarGroup(project) in chatLimits} onClick={() => {
@@ -9549,7 +8099,7 @@ export function ChatPanel({
               ) : busy ? <Spinner /> : null}
               {activeSession.pendingProject ? <PendingProjectMove session={activeSession} />
                 : currentProject?.scratch && !embedded ? (
-                  <Button size="small" className="shrink-0 font-normal" onClick={() => createProject(currentProject, activeSession)}>
+                  <Button size="small" className="shrink-0 font-normal" onClick={() => showCreateProject(workspace, currentProject, activeSession)}>
                     <FolderPlus size={14} />{m.create_project_button()}
                   </Button>
                 ) : <>
@@ -9748,9 +8298,9 @@ export function ChatPanel({
                 </div>
               )}
               {/* Below everything the turn shows until its agent reads them; each then moves to where it did. */}
-              {unreadSteers.length > 0 && (
+              {pendingSent.length > 0 && (
                 <div className="msg-steer-pending flex flex-col gap-4">
-                  {unreadSteers.map((item) => item.orx ? (
+                  {pendingSent.map((item) => item.orx ? (
                     <ChatLinksContext key={item.id} value={chatLinks}>
                       <AgentMessageCard
                         part={{ id: item.id, type: "steer", text: item.text, orx: item.orx }}
@@ -9764,7 +8314,20 @@ export function ChatPanel({
                       {item.text}
                     </div>
                   ))}
-                  <span role="status" className="tool-running-shimmer -mt-3 ms-auto px-1 text-xs">{m.chat_steering()}</span>
+                  {unreadSteers.length > 0 || !sentBehindCompaction ? (
+                    <span role="status" className="tool-running-shimmer -mt-3 ms-auto px-1 text-xs">{m.chat_steering()}</span>
+                  ) : (
+                    <div className="-mt-3 ms-auto flex items-center gap-2 px-1 text-xs">
+                      <span role="status" className="tool-running-shimmer">{m.chat_sends_after_compacting()}</span>
+                      <button
+                        onClick={() => cancelQueued(sentBehindCompaction.id)}
+                        aria-label={m.a11y_remove_queued_message({ text: sentBehindCompaction.text })}
+                        className="p-0 border-0 text-muted bg-transparent cursor-pointer [&:hover]:text-text"
+                      >
+                        {m.chat_panel_remove()}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
               </ChatImageScope>
@@ -9819,6 +8382,20 @@ export function ChatPanel({
               onOpenRunPage={onOpenRunPage}
             />
           )}
+          {activeId && (
+            <ChatImageScope projectId={projectId} sessionId={activeId}>
+              <ChatLinksContext value={chatLinks}>
+                <StatusReport
+                  key={activeId}
+                  sessionId={activeId}
+                  onOpenFile={openFileInSession}
+                  onOpenRunPage={onOpenRunPage}
+                  onOpenSettings={() => onSelectMainView("agents")}
+                  onTurnOff={() => window.requestAnimationFrame(() => composerRef.current?.focus())}
+                />
+              </ChatLinksContext>
+            </ChatImageScope>
+          )}
           {!busy && activeId && <BackgroundTaskBanner sessionId={activeId} background={activeSession?.background} />}
           {/* Inside the composer so the composer's popovers (mode/model pickers,
             z 50 within this stacking context) layer above the strip — as a
@@ -9852,9 +8429,9 @@ export function ChatPanel({
               }}
             />
           )}
-          {queued.length > 0 && (
-            <div className="composer-queued flex flex-col gap-1 mb-1.5">
-              {queued.map((q, index) => (
+          {parked.length > 0 && (
+            <div className="composer-queued flex flex-col gap-1 mb-2.5">
+              {parked.map((q, index) => (
                 <div
                   key={q.id}
                   className="queued-chip flex flex-wrap items-center gap-x-2 gap-y-1 py-1.5 px-2.5 text-sm text-subtext bg-background border border-border rounded-sm"
@@ -9868,8 +8445,9 @@ export function ChatPanel({
                   </span>
                   {q.dispatchState !== "blocked" && (
                     <span className="shrink-0 text-sm text-muted">
-                      {q.dispatchState === "retrying"
-                        ? queuedRetryLabel(q.nextRetryAt, queueClock)
+                      {q.dispatchState === "retrying" ? queuedRetryLabel(q.nextRetryAt, queueClock)
+                        : limitTimerStopped ? m.chat_queued_waiting()
+                        : usageLimit ? m.chat_queued_sends_at({ time: fmtClock(usageLimit.resetAt) })
                         : m.chat_queued()}
                     </span>
                   )}
@@ -9889,21 +8467,33 @@ export function ChatPanel({
                       >
                         {m.chat_panel_remove()}
                       </button>
-                      {index === firstBlockedQueueIndex && index < queued.length - 1 && (
+                      {index === firstBlockedQueueIndex && index < parked.length - 1 && (
                         <span className="basis-full ps-5 text-sm text-muted">
                           {m.chat_panel_later_queued_messages_will_wait_until_this_is()}
                         </span>
                       )}
                     </>
                   ) : (
-                    <button
-                      title={m.chat_panel_remove_queued_message()}
-                      aria-label={m.chat_panel_remove_queued_message()}
-                      onClick={() => cancelQueued(q.id)}
-                      className="shrink-0 inline-flex items-center justify-center w-4 h-4 p-0 border-0 rounded-full text-muted cursor-pointer [&:hover]:bg-text [&:hover]:text-background"
-                    >
-                      <X size={12} />
-                    </button>
+                    <>
+                      {canSteerTurn && (q.dispatchState ?? "queued") === "queued" && q.canSteer === true && (
+                        <Button
+                          type="button"
+                          size="compact"
+                          onClick={() => steerQueued(q.id)}
+                          aria-label={m.a11y_steer_queued_message({ text: autoDir(q.text) })}
+                        >
+                          {m.chat_queued_steer()}
+                        </Button>
+                      )}
+                      <button
+                        title={m.chat_panel_remove_queued_message()}
+                        aria-label={m.chat_panel_remove_queued_message()}
+                        onClick={() => cancelQueued(q.id)}
+                        className="shrink-0 inline-flex items-center justify-center w-4 h-4 p-0 border-0 rounded-full text-muted cursor-pointer [&:hover]:bg-text [&:hover]:text-background"
+                      >
+                        <X size={12} />
+                      </button>
+                    </>
                   )}
                 </div>
               ))}
@@ -9962,6 +8552,16 @@ export function ChatPanel({
             />
           )}
           <RemoteConnectionStrip />
+          {agentName && (
+            <LimitBanner
+              agent={autoDir(agentName)}
+              resetAt={usageLimit?.resetAt ?? null}
+              sessionId={activeId ?? undefined}
+              stopped={limitTimerStopped}
+              queued={queued.length}
+              plan={usage?.plans?.find(accountOf)}
+            />
+          )}
           <div inert={connection !== null} className={`composer-frame flex flex-col min-h-0 rounded-xl bg-surface${connection ? " opacity-60" : ""}`} data-onboarding="composer">
             <div className={`composer-box relative flex flex-col min-h-0 rounded-xl border ${bashMode && !asking ? "border-accent-amber" : "border-border"} bg-background shadow-control-subtle`}>
               {draggingFiles && !asking && (
@@ -10192,6 +8792,21 @@ export function ChatPanel({
                       e.target.value = ""; // let the same file be re-picked
                     }}
                   />
+                  {autoCompactOffered && (
+                    <Tooltip interactive content={fullContext ? m.chat_full_context_tooltip() : m.chat_auto_compact_tooltip()}>
+                      <Button
+                        type="button"
+                        role="switch"
+                        aria-checked={!fullContext}
+                        variant={fullContext ? "default" : "warning"}
+                        className="rounded-full"
+                        onClick={() => setFullContextSessionId(fullContext ? null : activeId)}
+                      >
+                        <Minimize2 size={16} />
+                        {fullContext ? m.chat_full_context() : m.chat_auto_compact()}
+                      </Button>
+                    </Tooltip>
+                  )}
                   {!asking && (
                     <Tooltip interactive content={m.chat_panel_attach_files()}>
                       <IconButton
@@ -10359,10 +8974,9 @@ export function ChatPanel({
               <div className="min-w-0 flex-1" />
               <div className="flex min-w-0 items-center gap-0.5">
                 <ModelPicker
-                  sessionHarness={openSession?.harness.startsWith("acp:") ? activeHarness : undefined}
+                  sessionHarness={nativeSession?.harness.startsWith("acp:") ? activeHarness : undefined}
                   value={composerSelection}
                   onSelect={selectModel}
-                  onStartHarness={startHarness}
                   onOpenSettings={() => onSelectMainView("agents")}
                   permissionChoices={activeHarness?.agentReady ? withAutoReviewer(opts?.permissionModes ?? [], activeHarness, uiState?.opencodeReviewModel, composerSelection?.model) : []}
                   defaultPermissionId={opts?.defaultPermissionMode ?? null}
@@ -10370,10 +8984,7 @@ export function ChatPanel({
                   reasoningChoices={activeHarness?.agentReady ? reasoning.choices : []}
                   defaultReasoningId={reasoning.defaultId}
                   onSelectReasoning={setReasoningLevel}
-                  autonomy={openSession?.autonomy ?? draftAutonomy ?? preferredAutonomy}
-                  onSelectAutonomy={setAutonomy}
                   disabled={switchingAgent}
-                  lockHarness={busy || switchingAgent || (!openSession && !!sideParentSessionId)}
                   openRequest={modelPickerRequest}
                   canNudge={!embedded && !contentInert}
                   nativeOptions={openSession?.harness.startsWith("acp:") ? acpOptions.filter((option) => option.category !== "model") : []}

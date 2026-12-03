@@ -29,6 +29,7 @@ orx compute configure slurm --clear sbatch-arg --clear request-one-task
 orx compute connect slurm --host cluster
 orx compute configure k8s --context research --namespace experiments
 orx compute configure ray --address http://127.0.0.1:8265
+orx compute configure hf --namespace my-org                  # launch HF Jobs in an organization of the token
 orx compute default set slurm --flavor h100:1   # this chat's project only
 orx compute default clear                       # project follows the machine's default again
 orx compute default set modal --flavor A10G --machine   # every project without its own
@@ -106,8 +107,14 @@ Direct editor saves do not use the lock and can race with `set`; close or reload
 an editor before a CLI update rather than editing concurrently.
 Skill refreshes, upgrades, and session cleanup do not own or delete this file.
 
-Keep a short section for each backend/host: verified environment activation,
-data paths, relevant constraints, and documentation links. Example:
+Never write the file with file-edit tools or shell redirects. Preserve the
+user's guidance; replace obsolete steps instead of appending run logs. Never
+store credentials or invent cluster commands. Read linked cluster instructions
+before using unfamiliar scheduler options.
+
+Keep a short section for each backend/host: working commands, verified
+environment activation, data paths, relevant constraints, and documentation
+links. Example:
 
 ```markdown
 ## SSH: lab
@@ -119,7 +126,8 @@ data paths, relevant constraints, and documentation links. Example:
 
 Read current settings and the recipe each time; an earlier session prompt can
 be stale. Markdown is guidance, never an automatically executed setup script.
-Preserve the fixed run command and launch through `orx exp run`.
+Instructions do not change the configured backend or authorize bypassing the
+launch contract: preserve the fixed run command and launch through `orx exp run`.
 
 ## Slurm connection loss
 

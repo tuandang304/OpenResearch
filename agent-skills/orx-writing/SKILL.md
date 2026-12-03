@@ -1,6 +1,6 @@
 ---
 name: orx-writing
-description: "Write and revise prose that reads like a careful human wrote it, in English or Vietnamese: no puffery, stock AI vocabulary, rule-of-three padding, \"not X but Y\" framing, em dashes, chatbot preambles or hedging boilerplate. Use before drafting or editing a report, paper, summary, README, issue or long chat answer, and when the user asks to make text sound less like AI."
+description: "Write and revise prose that reads like a careful human wrote it, in English or Vietnamese. Use before drafting or editing a report, paper, README or long answer, or to make text sound less like AI."
 ---
 
 Readers distrust text that sounds machine-written, and they are usually right
@@ -14,9 +14,12 @@ This module distills Wikipedia's
 (WikiProject AI Cleanup) into rules for writing. Two references hold the full
 catalog; read the one for the language you are writing in:
 
-- `orx skill writing/english`: every sign with its words to watch, by model era.
-- `orx skill writing/vietnamese`: the same signs as they show up in Vietnamese,
+- `references/english.md`: every sign with its words to watch, by model era.
+- `references/vietnamese.md`: the same signs as they show up in Vietnamese,
   plus the calques that make translated Vietnamese read as machine output.
+
+If a reference beside this skill can't be read, `orx skill writing/<name>`
+prints it.
 
 Do not use this list to accuse a person of using AI. Humans write all of these
 patterns, detectors and people both guess badly, and the user's own text is

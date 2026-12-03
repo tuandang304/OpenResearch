@@ -205,7 +205,6 @@ export interface UiState {
   onboardingCompleted: boolean;
   tourCompleted: boolean;
   preferredAgent: AgentSelection | null;
-  preferredAutonomy: Autonomy | null;
   /** Whether sub-agents may start their own unless a delegation says otherwise. */
   nestedDelegation: boolean;
   /** Whether sub-agents start in their agent's broadest permission mode instead of one no broader than their delegator's. */
@@ -215,13 +214,15 @@ export interface UiState {
   opencodeFreeModels: boolean;
   /** Whether a cheap model looks at runs; absent from an older server, which has no watcher. */
   runWatching?: boolean;
+  /** Whether a chat without a status yet starts one by itself; absent from an older server, which has no status. */
+  statusForNewChats?: boolean;
   /** The `provider/model` that reviews OpenCode's Auto requests; null is the chat's own. */
   opencodeReviewModel: string | null;
   /** The model families the picker lists first. */
   favoriteModels: string[];
   /** Models turned off in Settings, by {@link ModelName.key}: the picker hides them and agents can't delegate to them. */
   hiddenModels: string[];
-  /** Agents found on this computer that are turned off, by harness id; `opencode` stands for the sign-ins made in OpenCode itself. */
+  /** Settings → Agents rows turned off: an agent's or account's id, or `opencode:` and a provider's id. A bare `opencode`, from older dashboards, turns off every provider found in OpenCode. */
   hiddenAgents: string[];
   /** The picker's lab sections in the user's order; labs it doesn't name follow in the picker's own. */
   modelSectionOrder: string[];
@@ -232,6 +233,8 @@ export interface UiState {
   seenNudges?: string[];
   /** When this copy first opened its store, in ms; null for one older than the field, absent from a server too old to say. */
   createdAt?: number | null;
+  /** The icon the user gave this machine; null for none, absent from a server too old to keep one. */
+  machineIcon?: AgentIcon | null;
 }
 
 /** What openresearch.sh features in the model picker, as `orx up` last fetched it. */
@@ -258,9 +261,35 @@ export interface ModelNudge {
 
 export type RunBannerLevel = "line" | "strip";
 
-/** How much of the research the agent owns before checking in. */
-export type Autonomy = "copilot" | "agentic";
-export const DEFAULT_AUTONOMY: Autonomy = "agentic";
+/** A chat's status: one Markdown document its cheap model rewrites at each milestone. */
+export interface ChatReport {
+  /** The first line is a one-sentence headline of what the agent is doing now; null until the first write. */
+  body: string | null;
+  /** The id of the version `body` holds; absent on older servers. */
+  version?: number | null;
+  /** The user marked this version read; the next one says only what changed since. Absent on older servers. */
+  read?: boolean;
+  updatedAt: number | null;
+  /** False once the user turned the status off for this chat; the body is kept. */
+  enabled: boolean;
+  /** Set once the status could open but no model can write it; `same` when the chat's own model can. */
+  needsModel: { same: boolean } | null;
+  /** An update is in flight. */
+  writing: boolean;
+  /** The last update that failed, cleared by the next success. */
+  error: { message: string; at: number } | null;
+}
+
+/** A model that can write a chat's status, as the agent lists it. */
+export interface ChatReportRoute {
+  harness: HarnessId;
+  profile: string | null;
+  model: string;
+}
+
+/** What writes a chat's status: the chat's own model, or one of its listed routes. */
+export type ChatReportChoice = { same: true } | ChatReportRoute;
+
 
 export interface ProjectPathStatus {
   gitVersion: string | null;
@@ -568,6 +597,13 @@ export interface HfSettings {
   jobsWrite: boolean | null;
   sourceStaging: boolean | null;
   sourceStagingError: string | null;
+  /** Where jobs launch and are billed; the account itself unless an organization was chosen.
+   * Absent from servers older than the namespace choice, like the three fields after it. */
+  namespace?: string | null;
+  /** "env" when orx's own process environment chooses it, which overrides anything saved here. */
+  namespaceSource?: "env" | "syncedEnv" | null;
+  namespaceError?: string | null;
+  orgs?: { name: string; plan: string | null; canPay: boolean | null; role: string | null }[];
 }
 
 export interface TinkerSettings {
@@ -614,6 +650,8 @@ export interface PendingAgent {
   sideParentId: string | null;
   harness: HarnessId;
   title: string | null;
+  /** Its turn goes on after a restart into an update; quitting still stops it. */
+  resumesAfterRestart: boolean;
 }
 
 export interface PendingRun {
@@ -660,6 +698,8 @@ export interface UpdateStatus {
   canRestart: boolean;
   /** Per-process id: changes when the server has relaunched. */
   instance: string;
+  /** This build, named the way `installedVersion` names a target. */
+  build: string;
 }
 
 export interface InstalledCli {
@@ -808,6 +848,9 @@ export type RemoteSessionStatus =
   | "needsUpdate"
   | "applying"
   | "connected"
+  /** Connected and usable while this computer's build installs beside the running host. */
+  | "updating"
+  | "restarting"
   | "reconnecting"
   | "disconnected";
 
@@ -825,6 +868,7 @@ export interface RemoteSessionInfo {
   version: string | null;
   /** The remote's version, or its canary tag; null when unknown. */
   buildId: string | null;
+  /** The remote API's level: a route added after the remote's level is missing there, so gate its entry point on this. */
   dashboardProtocol: number | null;
   gatewayUrl: string;
   error: string | null;
@@ -834,6 +878,8 @@ export interface RemoteSessionInfo {
   installPaths: RemoteInstallPaths | null;
   uiPreferences: { theme: string | null; locale: string | null };
   canStartNewHost: boolean;
+  /** The remote runs a build older than this computer's, which can install its own there. */
+  updateAvailable: boolean;
 }
 
 /** `production` only for an official release built by the project's CI. */
@@ -841,7 +887,7 @@ export type BuildChannel = "production" | "development";
 
 export type RuntimeInfo =
   | { kind: "local"; version: string; buildChannel: BuildChannel }
-  | { kind: "ssh"; version: string; buildChannel: BuildChannel; dashboardProtocol: number; session: RemoteSessionInfo };
+  | { kind: "ssh"; version: string; buildChannel: BuildChannel; session: RemoteSessionInfo };
 
 export interface RemoteStopPreview {
   instanceId: string;
@@ -1005,8 +1051,6 @@ export interface ProjectSettings {
   /** The agent new chats in the project start with. */
   agent?: AgentSelection;
   disabledLitSources?: LitSource[];
-  /** The autonomy new chats in the project start with. */
-  autonomy?: Autonomy;
   /** `#SBATCH` defaults over the machine's Slurm settings; each absent one follows them. */
   slurm?: SlurmDefaults;
   k8sNamespace?: string;
@@ -1037,8 +1081,12 @@ export interface LocalMachine {
   hostname: string;
   os: string;
   arch: string;
-  /** CPU brand string on macOS (e.g. "Apple M2 Pro"). */
+  /** The CPU's brand string, e.g. "Apple M2 Pro". */
   chip: string | null;
+  /** The OS and its version, e.g. "macOS 15.2". */
+  osName: string | null;
+  /** The computer's model, e.g. "MacBook Pro". */
+  model: string | null;
   cpuCount: number;
   memBytes: number | null;
   /** RAM a new run can use right now. */
@@ -1187,6 +1235,11 @@ export interface ProjectGitStatus {
   };
 }
 
+/** Where Report a bug files: Linear when true, GitHub otherwise. Shared by every checkout on the machine. */
+export interface BugReportSettings {
+  linear: boolean;
+}
+
 export interface TelemetrySettings {
   /** Whether usage analytics linked to the random installation ID is on. */
   enabled: boolean;
@@ -1216,7 +1269,10 @@ type UiEvent =
   | { name: "project_starter_clicked"; slot: number }
   | { name: "first_action"; surface: FirstActionSurface; action: FirstAction }
   | { name: "model_callout"; kind: "release" | "free"; action: "shown" | "opened" | "dismissed"; model: string; harness: string }
-  | { name: "model_picked"; section: "free" | "favorites" | "lab" | "older" | "search"; model: string; harness: string; new: boolean; free: boolean };
+  | { name: "model_picked"; section: "free" | "favorites" | "lab" | "older" | "search"; model: string; harness: string; new: boolean; free: boolean }
+  | { name: "pane_opened"; pane: WorkspacePane };
+
+export type WorkspacePane = "search" | "files" | "artifacts" | "experiments" | "terminal" | "compute" | "side_chat" | "changes" | "subagent" | "active_experiment";
 
 export type HarnessId =
   | "claude-code"
@@ -1669,7 +1725,7 @@ export interface ChatQuestionOption {
 /** An interactive request the user acts on before the harness continues. */
 export interface ChatPrompt {
   nativeChoices?: { id: string; label: string; kind: string }[];
-  kind: "plan" | "permission" | "question" | "env";
+  kind: "plan" | "permission" | "question" | "env" | "instructions";
   resolved: boolean;
   plan?: string;
   /** plan: card synthesized from the turn's final text (no ExitPlanMode call). */
@@ -1695,6 +1751,16 @@ export interface ChatPrompt {
   nativeId?: string;
   /** env: the variables the agent asks the user to set. `question` holds its reason. */
   variables?: EnvRequestVar[];
+  /** instructions: the version of the file the proposal replaces, and the change as a unified diff. */
+  instructionsVersion?: string;
+  diff?: string;
+}
+
+/** The OpenResearch instructions every agent follows, as saved on disk. */
+export interface Instructions {
+  content: string;
+  version: string;
+  path: string;
 }
 
 export type EnvScope = "global" | "project";
@@ -1759,6 +1825,10 @@ export interface ContextUsage {
   contextWindow?: number;
   /** Tokens at which the agent compacts on its own; absent when it doesn't say or has auto-compaction off. */
   compactAt?: number;
+  /** Seconds the provider keeps the chat's prompt cache after a request; absent when the agent doesn't say. */
+  cacheTtlSecs?: number;
+  /** Unix-ms timestamp of the latest model response that warmed or refreshed the prompt cache. */
+  cacheWarmedAt?: number;
 }
 
 /** `GET /api/usage`: the machine's agent plans and the last seven days of OpenResearch's spend. */
@@ -1770,8 +1840,18 @@ export interface UsageReport {
   /** Spend of accounts not on one of `plans`; empty while `plans` is null. */
   agents: AgentSpend[];
   compute: BackendSpend[];
+  /** Accounts that refused a turn on their usage limit; absent from an older orx up. */
+  limits?: UsageLimit[];
   /** The chat `?chat=` asked about. */
   chat?: ChatSpend;
+}
+
+/** An agent account out of usage: its chats wait for `resetAt` (epoch ms). */
+export interface UsageLimit {
+  harness: HarnessId;
+  /** The agent profile's id; null for the user's own sign-in. */
+  profile: string | null;
+  resetAt: number;
 }
 
 export interface ChatSpend {
@@ -1882,7 +1962,8 @@ export interface ChatSession {
   planMode: boolean;
   /** What `/goal` asked the agent to keep working toward; null when unset. */
   goal?: string | null;
-  autonomy: Autonomy;
+  /** The user stopped this chat's wait for its account's usage reset: nothing it holds sends on its own. */
+  limitTimerStopped?: boolean | null;
   reasoningLevel: string | null;
   /** Hidden from the default Recents list, but fully intact and resumable. */
   archived: boolean;
@@ -1935,7 +2016,6 @@ export interface ChatSessionPatch {
   planMode?: boolean;
   /** `null` clears the goal. */
   goal?: string | null;
-  autonomy?: Autonomy;
   agent?: AgentSelection;
   permissionMode?: string;
 }
@@ -1976,11 +2056,19 @@ export interface ChatSearchPage {
   requiresLongerQuery: boolean;
 }
 export interface SidebarChatCursor { updatedAt: number; id: string }
-/** `total` counts every chat the filter holds, past the loaded pages; a server too old to send it omits it. */
-export interface SidebarChatPage { sessions: ChatSession[]; next: SidebarChatCursor | null; total?: number }
+export interface SidebarChatTotals { active: number; archived: number }
+/** A chat's sidebar row as the server now reads it; null once the sidebar no longer lists it. `atWork` lists it first however old it is. */
+export interface SidebarCard { sessionId: string; session: ChatSession | null; atWork: boolean }
+/**
+ * `total` counts every chat the filter holds, past the loaded pages; a server too old to send it omits it.
+ * `totals` counts both sections; a server that sends it also streams each changed card as `chat.sidebar`.
+ */
+export interface SidebarChatPage { sessions: ChatSession[]; next: SidebarChatCursor | null; total?: number; totals?: SidebarChatTotals }
 
 /** Per-session (and per-turn) composer selections beyond the harness itself. */
 export interface TurnOptions {
+  /** Another agent takes the chat over: the running turn stops and this message runs next on it. */
+  agent?: AgentSelection;
   model?: string | null;
   serviceTier?: string | null;
   permissionMode?: string | null;
@@ -1997,6 +2085,7 @@ export interface QueuedMessage {
   text: string;
   orx?: OrxSource | null;
   planMode?: boolean;
+  canSteer?: boolean;
   dispatchState?: "queued" | "retrying" | "blocked" | "steering";
   nextRetryAt?: number | null;
   error?: string | null;
@@ -2484,9 +2573,9 @@ export function createApi(
   const runImageUrl = (runId: string, path: string, version: string) =>
     url(`/api/runs/${encodeURIComponent(runId)}/media?path=${encodeURIComponent(path)}&v=${encodeURIComponent(version)}`);
 
-  /** Image parts store a server-minted file name; this is where it's served. */
+  /** Image parts store a server-minted `<id>/<name>` (older ones a bare name); this is where it's served. */
   const chatAttachmentUrl = (name: string) =>
-    url(`/api/chat/attachments/${encodeURIComponent(name)}`);
+    url(`/api/chat/attachments/${name.split("/").map(encodeURIComponent).join("/")}`);
 
   const listProjects = (signal?: AbortSignal) =>
     get<{ projects: Project[] }>("/api/projects", signal).then((r) => r.projects);
@@ -2510,7 +2599,6 @@ export function createApi(
     workspace?: GlobalWorkspace;
     tourCompleted?: boolean;
     preferredAgent?: AgentSelection;
-    preferredAutonomy?: Autonomy;
     nestedDelegation?: boolean;
     delegateFullAccess?: boolean;
     harnessFailover?: HarnessFailover;
@@ -2524,7 +2612,10 @@ export function createApi(
     collapsedModelSections?: string[];
     runBanner?: RunBannerLevel;
     runWatching?: boolean;
+    statusForNewChats?: boolean;
     seenNudges?: string[];
+    /** Null clears it. */
+    machineIcon?: AgentIcon | null;
   }) => post<UiState>("/api/settings/ui-state", body);
 
   const completeOnboarding = (selection: OnboardingSelection) =>
@@ -2876,6 +2967,8 @@ export function createApi(
   const getHfSettings = (signal?: AbortSignal) => get<HfSettings>("/api/settings/hf", signal);
 
   const saveHfToken = (token: string) => post<HfSettings>("/api/settings/hf", { token });
+  /** `null` launches jobs in the token's own account. */
+  const saveHfNamespace = (namespace: string | null) => post<HfSettings>("/api/settings/hf/namespace", { namespace });
 
   const getTinkerSettings = (signal?: AbortSignal) => get<TinkerSettings>("/api/settings/tinker", signal);
   const saveTinkerKey = (key: string) => post<TinkerSettings>("/api/settings/tinker", { key });
@@ -3002,6 +3095,9 @@ export function createApi(
   const reconnectRemoteSession = (id: string) =>
     post<RemoteSessionInfo>(`/api/remote/sessions/${encodeURIComponent(id)}/reconnect`);
 
+  const updateRemoteSession = (id: string) =>
+    post<RemoteSessionInfo>(`/api/remote/sessions/${encodeURIComponent(id)}/update`);
+
   const disconnectRemoteSession = (id: string) =>
     post<RemoteSessionInfo>(`/api/remote/sessions/${encodeURIComponent(id)}/disconnect`);
 
@@ -3009,6 +3105,8 @@ export function createApi(
     post<RemoteSessionInfo>("/_orx/install", paths);
 
   const reconnectCurrentRemote = () => post<RemoteSessionInfo>("/_orx/reconnect");
+
+  const updateCurrentRemote = () => post<RemoteSessionInfo>("/_orx/update");
 
   const disconnectCurrentRemote = () => post<RemoteSessionInfo>("/_orx/disconnect");
 
@@ -3291,6 +3389,10 @@ export function createApi(
 
   const getTelemetry = (signal?: AbortSignal) => get<TelemetrySettings>("/api/settings/telemetry", signal);
 
+  const getBugReports = (signal?: AbortSignal) => get<BugReportSettings>("/api/settings/bug-reports", signal);
+
+  const setBugReports = (linear: boolean) => post<BugReportSettings>("/api/settings/bug-reports", { linear });
+
   const setTelemetry = (enabled: boolean) =>
     post<TelemetrySettings>("/api/settings/telemetry", { enabled });
 
@@ -3380,6 +3482,12 @@ export function createApi(
       `/api/user-skills/${encodeURIComponent(name)}`,
     ).then((r) => r.content);
 
+  const getInstructions = (signal?: AbortSignal) => get<Instructions>("/api/settings/instructions", signal);
+
+  /** Rejects with `FileChangedError` when the file is no longer at `baseVersion`. */
+  const saveInstructions = (content: string, baseVersion: string) =>
+    put<Instructions>("/api/settings/instructions", { content, baseVersion });
+
   const updateUserSkill = (name: string, content: string) =>
     put<{ skill: UserSkill }>(
       `/api/user-skills/${encodeURIComponent(name)}`,
@@ -3426,7 +3534,7 @@ export function createApi(
   const createChatSession = (
     projectId: string,
     harness: HarnessId,
-    opts: TurnOptions & { autonomy?: Autonomy; profile?: string | null; disabledLitSources?: LitSource[] } = {},
+    opts: TurnOptions & { profile?: string | null; disabledLitSources?: LitSource[] } = {},
   ) =>
     post<{ session: ChatSession }>("/api/chat/sessions", { projectId, harness, ...opts }).then(
       (r) => r.session,
@@ -3435,6 +3543,9 @@ export function createApi(
   const getChatSession = (sessionId: string) =>
     get<{ session: ChatSession }>(`/api/chat/sessions/${sessionId}`).then((r) => r.session);
 
+  const closeProjectTerminal = (projectId: string, terminalId: string) =>
+    writeResponse(`/api/projects/${encodeURIComponent(projectId)}/terminals/${encodeURIComponent(terminalId)}`, { method: "DELETE" })
+      .then((r) => json<{ ok: boolean }>(r));
   const deleteChatSession = (sessionId: string) =>
     writeResponse(`/api/chat/sessions/${sessionId}`, { method: "DELETE" }).then((r) =>
       json<{ ok: boolean }>(r).then((result) => { removeSession(sessionId); return result; }),
@@ -3448,9 +3559,9 @@ export function createApi(
   /** The message an agent cited by ref: where it lives, the agent that wrote it if one did, and its first words. */
   const citedMessage = (cited: string) => get<CitedMessage>(`/api/chat/messages/${encodeURIComponent(cited)}`);
 
-  /** Branch a persistent side chat off a snapshot of `sessionId`'s transcript. */
-  const openSideChat = (sessionId: string) =>
-    post<{ session: ChatSession }>(`/api/chat/sessions/${sessionId}/side`, {}).then(
+  /** Branch a persistent side chat off a snapshot of `sessionId`'s transcript, on `agent` or else the parent's agent. */
+  const openSideChat = (sessionId: string, agent?: AgentSelection) =>
+    post<{ session: ChatSession }>(`/api/chat/sessions/${sessionId}/side`, { agent }).then(
       (r) => r.session,
     );
 
@@ -3476,6 +3587,12 @@ export function createApi(
       `/api/chat/sessions/${sessionId}/queue/${encodeURIComponent(itemId)}`,
     );
 
+  /** Promote a parked queued message into the running turn as a live steer. */
+  const steerQueuedMessage = (sessionId: string, itemId: string) =>
+    post<{ ok: boolean; steered: boolean }>(
+      `/api/chat/sessions/${sessionId}/queue/${encodeURIComponent(itemId)}/steer`,
+    );
+
   /** Returns immediately; the turn streams over /api/events (chat.* events). */
   const sendChatMessage = (
     sessionId: string,
@@ -3487,9 +3604,10 @@ export function createApi(
     mode?: "steer",
   ) =>
     post<{ ok: boolean; turn?: ChatTurnResult; steered?: boolean }>(
-      `/api/chat/sessions/${sessionId}/message`, {
+      `/api/chat/sessions/${sessionId}/${opts.agent ? "takeover" : "message"}`, {
       text,
       clientTurnId,
+      agent: opts.agent,
       model: opts.model,
       serviceTier: opts.serviceTier,
       permissionMode: opts.permissionMode,
@@ -3539,6 +3657,10 @@ export function createApi(
   const interruptChat = (sessionId: string) =>
     post<{ ok: boolean }>(`/api/chat/sessions/${sessionId}/interrupt`);
 
+  /** Stops the chat's wait for its account's usage reset, or starts it; started after the reset, it sends what the chat holds. */
+  const setChatLimitTimer = (sessionId: string, stopped: boolean) =>
+    post<{ ok: boolean }>(`/api/chat/sessions/${sessionId}/limit-timer`, { stopped });
+
   const stopAndArchiveChat = (sessionId: string) =>
     post<ChatSession>(`/api/chat/sessions/${sessionId}/stop-and-archive`);
 
@@ -3587,6 +3709,31 @@ export function createApi(
     const data = await json<ChatShownRun[] | { runs: ChatShownRun[]; failedSessions: string[] }>(response);
     return Array.isArray(data) ? { runs: data } : data;
   };
+
+  /** Null until the chat reaches its first milestone or the user turns it on; false from an older server, which keeps no status. */
+  const getChatReport = async (sessionId: string, signal?: AbortSignal): Promise<ChatReport | null | false> => {
+    const response = await fetch(`/api/chat/sessions/${sessionId}/report`, { signal });
+    if (response.status === 404) return false;
+    return json<ChatReport | null>(response);
+  };
+
+  /** The models this user can run to write the chat's status. */
+  const listChatReportModels = (sessionId: string, signal?: AbortSignal) =>
+    get<{ models: ChatReportRoute[] }>(`/api/chat/sessions/${sessionId}/report/models`, signal).then((r) => r.models);
+
+  /** Picks the model that writes the chat's status, and watches its runs. */
+  const chooseChatReportModel = (sessionId: string, choice: ChatReportChoice) =>
+    post<ChatReport>(`/api/chat/sessions/${sessionId}/report/model`, choice);
+
+  /** Refused with a message the user can act on when this chat can't keep a status. */
+  const setChatReportEnabled = (sessionId: string, enabled: boolean) =>
+    post<ChatReport>(`/api/chat/sessions/${sessionId}/report/enabled`, { enabled });
+
+  const markChatReportRead = (sessionId: string, version: number) =>
+    post<ChatReport>(`/api/chat/sessions/${sessionId}/report/read`, { version });
+
+  const refreshChatReport = (sessionId: string) =>
+    post<ChatReport>(`/api/chat/sessions/${sessionId}/report/refresh`);
 
   const getRunMonitor = (runId: string, signal?: AbortSignal) =>
     get<RunMonitor>(`/api/runs/${encodeURIComponent(runId)}/monitor`, signal);
@@ -3772,6 +3919,7 @@ export function createApi(
     getSessionWorktree,
     getHfSettings,
     saveHfToken,
+    saveHfNamespace,
     getTinkerSettings,
     saveTinkerKey,
     getUpdateStatus,
@@ -3815,9 +3963,11 @@ export function createApi(
     listRemoteSessions,
     createRemoteSession,
     reconnectRemoteSession,
+    updateRemoteSession,
     disconnectRemoteSession,
     installRemoteSession,
     reconnectCurrentRemote,
+    updateCurrentRemote,
     disconnectCurrentRemote,
     startCurrentRemoteHost,
     getRemoteStopPreview,
@@ -3870,6 +4020,8 @@ export function createApi(
     importSharedProject,
     getTelemetry,
     setTelemetry,
+    getBugReports,
+    setBugReports,
     captureUiEvent,
     reportLocale,
     getHarnessSetupCommands,
@@ -3891,6 +4043,8 @@ export function createApi(
     deleteUserSkill,
     getUserSkillContent,
     updateUserSkill,
+    getInstructions,
+    saveInstructions,
     listChatSessions,
     listNativeChats,
     importNativeChat,
@@ -3900,12 +4054,14 @@ export function createApi(
     createChatSession,
     getChatSession,
     deleteChatSession,
+    closeProjectTerminal,
     patchChatSession,
     citedMessage,
     openSideChat,
     getChatMessages,
     cancelQueuedMessage,
     retryQueuedMessage,
+    steerQueuedMessage,
     sendChatMessage,
     getChatSubmission,
     compactChatSession,
@@ -3914,6 +4070,7 @@ export function createApi(
     forkChatTurn,
     selectChatBranch,
     interruptChat,
+    setChatLimitTimer,
     stopAndArchiveChat,
     stopBackgroundTask,
     respondChat,
@@ -3938,6 +4095,12 @@ export function createApi(
     cancelOpenCodeSignIn,
     listChatActiveRuns,
     listChatShownRuns,
+    getChatReport,
+    setChatReportEnabled,
+    listChatReportModels,
+    chooseChatReportModel,
+    refreshChatReport,
+    markChatReportRead,
     getRunMonitor,
     editRunChart,
     dismissShownRun,

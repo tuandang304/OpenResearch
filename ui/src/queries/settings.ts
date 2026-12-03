@@ -268,6 +268,11 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, events:
     staleTime: 300_000,
   });
 
+  const getBugReportsQuery = () => queryOptions({
+    queryKey: workspaceKey("getBugReports"),
+    queryFn: ({ signal }) => api.getBugReports(signal),
+  });
+
   const getHarnessSetupCommandsQuery = () => queryOptions({
     queryKey: workspaceKey("getHarnessSetupCommands"),
     queryFn: ({ signal }) => api.getHarnessSetupCommands(signal),
@@ -308,6 +313,12 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, events:
     queryFn: ({ signal }) => api.listLatexTemplates(signal),
     refetchInterval: 30_000,
     staleTime: 300_000,
+  });
+
+  const getInstructionsQuery = () => queryOptions({
+    queryKey: workspaceKey("getInstructions"),
+    queryFn: ({ signal }) => api.getInstructions(signal),
+    refetchInterval: 30_000,
   });
 
   const listUserSkillsQuery = () => queryOptions({
@@ -474,6 +485,7 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, events:
     getProjectDefaultsQuery,
     getProjectGitStatusQuery,
     getTelemetryQuery,
+    getBugReportsQuery,
     getHarnessSetupCommandsQuery,
     getHarnessesQuery,
     getSkillsQuery,
@@ -481,6 +493,7 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, events:
     listAcpHarnessesQuery,
     listLatexTemplatesQuery,
     listUserSkillsQuery,
+    getInstructionsQuery,
     refreshHarnesses,
     refreshHarness,
     readHarnesses,
@@ -605,6 +618,17 @@ export const mutSaveHfToken = mutations.define({
     onSuccess((saved) => ws.setScopedQueryData(ws.queries.getHfSettingsQuery().queryKey, saved));
   },
   describe: "save the Hugging Face token",
+  describeResult: null,
+  refetchOnSuccess: false,
+});
+
+export const mutSaveHfNamespace = mutations.define({
+  id: "settings/hf/namespace",
+  mutate: (ws: Workspace, namespace: string | null) => ws.api.saveHfNamespace(namespace),
+  optimistic({ args: [ws], onSuccess }) {
+    onSuccess((saved) => ws.setScopedQueryData(ws.queries.getHfSettingsQuery().queryKey, saved));
+  },
+  describe: "save where Hugging Face Jobs launch",
   describeResult: null,
   refetchOnSuccess: false,
 });
@@ -830,6 +854,20 @@ export const mutSetTelemetry = mutations.define({
   },
   key: ({ args: [ws] }) => [ws.identity, "telemetry"],
   describe: "change usage analytics",
+  describeResult: null,
+  refetchOnSuccess: false,
+});
+
+export const mutSetBugReports = mutations.define({
+  id: "settings/bug-reports",
+  mutate: (ws: Workspace, linear: boolean) => ws.api.setBugReports(linear),
+  optimistic({ helpers, args: [ws, linear], onSuccess }) {
+    const options = ws.queries.getBugReportsQuery();
+    helpers(ws.queryClient).updateExisting(options, () => ({ linear }));
+    onSuccess((saved) => ws.setScopedQueryData(options.queryKey, saved));
+  },
+  key: ({ args: [ws] }) => [ws.identity, "bug-reports"],
+  describe: "change where bug reports go",
   describeResult: null,
   refetchOnSuccess: false,
 });
@@ -1134,6 +1172,15 @@ export const mutInstallRemote = mutations.define({
   mutate: (ws: Workspace, paths: api.RemoteInstallPaths) => ws.api.installRemoteSession(paths),
   optimistic: () => {},
   describe: "install OpenResearch on the machine",
+  describeResult: null,
+});
+
+export const mutUpdateRemote = mutations.define({
+  id: "remote/update",
+  /** From this computer's workspace `id` names the machine; a remote's own workspace, as `orx up --remote` serves it, passes null. */
+  mutate: (ws: Workspace, id: string | null) => id === null ? ws.api.updateCurrentRemote() : ws.api.updateRemoteSession(id),
+  optimistic: () => {},
+  describe: "update OpenResearch on the machine",
   describeResult: null,
 });
 

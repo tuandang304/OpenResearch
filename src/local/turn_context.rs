@@ -1,5 +1,4 @@
-//! Context blocks that ride every turn: the goal, the copilot autonomy level,
-//! and the reply language.
+//! Context blocks that ride every turn: the goal and the reply language.
 //!
 //! A harness that keeps native history (Claude Code `--resume`, Codex threads,
 //! OpenCode sessions) keeps every copy of such a block for the rest of the
@@ -235,7 +234,6 @@ mod tests {
                 context_usage_json: None,
                 bootstrap_context: None,
                 goal: None,
-                autonomy: None,
                 active_leaf_id: None,
                 side_parent_session_id: None,
                 side_parent_leaf_id: None,

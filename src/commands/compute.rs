@@ -459,7 +459,7 @@ impl ConfigureArgs {
             ],
             "k8s" => &["context", "namespace"],
             "ray" => &["address"],
-            "hf" => &["token"],
+            "hf" => &["token", "namespace"],
             "tinker" => &["key"],
             "modal" => &["tokenId", "tokenSecret", "creditUsd", "clearCredit"],
             "kaggle" => &["account", "removeAccount", "token", "key", "username"],

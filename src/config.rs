@@ -97,6 +97,42 @@ pub(crate) fn config_dir() -> PathBuf {
     base.join("openresearch")
 }
 
+/// Present when the user's bug reports go to the team's Linear instead of GitHub.
+/// `ORX_SHARED_CONFIG_DIR` is the user's own config directory, which `dev.ts` names
+/// so that every dev checkout, each with a config directory of its own, shares the switch.
+pub(crate) fn linear_bug_reports_marker() -> PathBuf {
+    #[cfg(not(test))]
+    if let Some(dir) = std::env::var_os("ORX_SHARED_CONFIG_DIR") {
+        return PathBuf::from(dir).join(LINEAR_BUG_REPORTS);
+    }
+    config_dir().join(LINEAR_BUG_REPORTS)
+}
+
+const LINEAR_BUG_REPORTS: &str = "report-bugs-to-linear";
+
+pub(crate) fn linear_bug_reports() -> Result<bool> {
+    let marker = linear_bug_reports_marker();
+    marker
+        .try_exists()
+        .with_context(|| format!("could not check for {}", marker.display()))
+}
+
+pub(crate) fn set_linear_bug_reports(enabled: bool) -> Result<()> {
+    let marker = linear_bug_reports_marker();
+    let written = if enabled {
+        marker
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&marker, ""))
+    } else {
+        match std::fs::remove_file(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    };
+    written.with_context(|| format!("could not update {}", marker.display()))
+}
+
 pub(crate) use user_dirs::*;
 
 /// The user's directories. Callers go through these, never `dirs`, so that
@@ -255,7 +291,7 @@ pub(crate) const REDIRECT_VARS: [&str; 12] = [
 /// The credentials, endpoints and models agents and backends read, and the
 /// markers of an agent's shell; a test child sees only those its test sets.
 #[cfg(test)]
-pub(crate) const PROVIDER_VARS: [&str; 41] = [
+pub(crate) const PROVIDER_VARS: [&str; 42] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -283,6 +319,7 @@ pub(crate) const PROVIDER_VARS: [&str; 41] = [
     "OPENCODE_PASSWORD",
     "HF_TOKEN",
     "HF_ENDPOINT",
+    "ORX_HF_NAMESPACE",
     "MODAL_PROFILE",
     "MODAL_TOKEN_ID",
     "MODAL_TOKEN_SECRET",
@@ -375,17 +412,20 @@ pub(crate) fn paced(wait: std::time::Duration) -> std::time::Duration {
 /// directory per process, so no test reads or writes the user's config or data.
 /// Its name stays short: fixtures nest git objects under it, within Windows' 260-character paths.
 #[cfg(test)]
+static TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(test)]
 pub(crate) fn test_home() -> PathBuf {
-    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HOME.get_or_init(|| {
-        let home = std::env::temp_dir().join(format!(
-            "orx-test-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        ));
-        std::fs::create_dir_all(&home).unwrap();
-        home
-    })
-    .clone()
+    TEST_HOME
+        .get_or_init(|| {
+            let home = std::env::temp_dir().join(format!(
+                "orx-test-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..8]
+            ));
+            std::fs::create_dir_all(&home).unwrap();
+            home
+        })
+        .clone()
 }
 
 #[cfg(test)]
@@ -400,6 +440,54 @@ pub(crate) fn in_test_child(cleared: &[&str]) -> bool {
     let thread = std::thread::current();
     let test = thread.name().expect("libtest names each test's thread");
     if std::env::var_os(TEST_CHILD).is_some_and(|child| child == test) {
+        return true;
+    }
+    // Under cargo-nextest each test already runs in its own OS process; apply
+    // the same isolation in-process when no test home or multi-thread Tokio
+    // runtime has started yet, avoiding a redundant debug-binary re-exec.
+    static IN_PROCESS_ISOLATED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let multi_thread_runtime = tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+        matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+    });
+    if std::env::var_os("NEXTEST_RUN_ID").is_some()
+        && TEST_HOME.get().is_none()
+        && !multi_thread_runtime
+        && IN_PROCESS_ISOLATED
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        thread_local! {
+            static IN_PROCESS_TEMP: std::cell::RefCell<Option<TempDirGuard>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let temp = std::env::temp_dir().join(format!("orx-test-child-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp).unwrap();
+        IN_PROCESS_TEMP.with(|slot| *slot.borrow_mut() = Some(TempDirGuard(temp.clone())));
+        std::env::set_var(TEST_CHILD, test);
+        for var in ["TMPDIR", "TMP", "TEMP"] {
+            std::env::set_var(var, &temp);
+        }
+        for (var, path) in home_vars(&temp.join("home")) {
+            std::env::set_var(var, path);
+        }
+        for var in REDIRECT_VARS.iter().chain(&PROVIDER_VARS).chain(cleared) {
+            std::env::remove_var(var);
+        }
         return true;
     }
     let temp = std::env::temp_dir().join(format!("orx-test-child-{}", uuid::Uuid::new_v4()));
@@ -1022,4 +1110,17 @@ pub fn set_ssh_host(host: String, options: SshHostSettings) -> Result<()> {
 pub fn set_ssh_default(host: Option<String>) -> Result<()> {
     crate::telemetry::set_ssh_default(host)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod linear_bug_reports_tests {
+    #[test]
+    fn the_switch_persists_and_turning_it_off_twice_is_fine() {
+        assert!(!super::linear_bug_reports().unwrap());
+        super::set_linear_bug_reports(true).unwrap();
+        assert!(super::linear_bug_reports().unwrap());
+        super::set_linear_bug_reports(false).unwrap();
+        super::set_linear_bug_reports(false).unwrap();
+        assert!(!super::linear_bug_reports().unwrap());
+    }
 }

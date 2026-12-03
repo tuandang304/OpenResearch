@@ -32,13 +32,12 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::commands::remote_host::{DashboardLock, HostDescriptor, RemoteAuth};
 use crate::commands::up_remote::{self, RemoteSessionStatus};
 use crate::error::{anyhow, Result};
 use crate::local;
-use crate::local::autonomy::Autonomy;
 use crate::local::chat::ChatHost;
 use crate::local::is_terminal;
 use crate::local::opencode::AgentHost;
@@ -49,7 +48,7 @@ use crate::updates;
 use crate::workspace_state::{GlobalWorkspaceState, WorkspaceState};
 use crate::{browser, UpArgs};
 
-mod agent_tools;
+pub(crate) mod agent_tools;
 pub(crate) mod api_v2;
 pub(crate) mod compute_settings;
 mod fork_compute;
@@ -61,10 +60,16 @@ mod network;
 mod project_settings;
 mod research_tools;
 mod search;
+mod terminals;
 mod usage;
 use compute_settings::*;
 
 pub async fn run(args: UpArgs) -> Result<()> {
+    if args.app_window {
+        if let Err(error) = relay_stderr() {
+            eprintln!("orx up: could not relay stderr to the app window: {error}");
+        }
+    }
     // orx's own clients reach the server on 127.0.0.1, which both of these binds serve.
     let reach = match args.host {
         std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) => up_remote::Reach::Loopback,
@@ -75,7 +80,7 @@ pub async fn run(args: UpArgs) -> Result<()> {
             ))
         }
     };
-    if !args.desktop_app && !args.remote_host && !args.headless {
+    if !args.app_window && !args.remote_host && !args.headless {
         let data_dir = crate::commands::remote_host::canonical_data_dir()?;
         if let Some(server) =
             crate::commands::remote_host::ServerDescriptor::live(&data_dir).await?
@@ -97,10 +102,6 @@ pub async fn run(args: UpArgs) -> Result<()> {
     updates::note_startup_image();
     let port = args.port;
     let persistent_host = args.remote_host;
-    // Agent sessions and the CLI present this bearer to the server's API.
-    let token = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    local::chat::set_up_auth_token(token.clone());
-    let remote_auth = persistent_host.then(|| RemoteAuth::new(&token));
     let data_dir = crate::commands::remote_host::canonical_data_dir()?;
     // The engine lock: one engine per data directory.
     let dashboard_lock = DashboardLock::acquire(&data_dir)?;
@@ -119,23 +120,58 @@ pub async fn run(args: UpArgs) -> Result<()> {
     // An install that finished while this process waited replaced the image it was started from.
     if backend_lock.is_some() && updates::updated_exe_on_disk().await {
         drop(backend_lock);
-        let err = updates::relaunch(port);
+        let err = updates::relaunch();
         return Err(anyhow!("orx up: could not restart: {err}"));
     }
-    let listener = tokio::net::TcpListener::bind((args.host, port))
-        .await
-        .map_err(|error| {
-            anyhow!(
-                "Could not bind {}: {}",
-                SocketAddr::new(args.host, port),
-                error
-            )
-        })?;
+    let inherited = Lineage::inherited()?;
+    // The desktop app chose its port already, preferring this one.
+    let recorded = inherited
+        .as_ref()
+        .map(|lineage| lineage.port)
+        .filter(|recorded| *recorded != port && !args.app_window);
+    let taken_back = match recorded {
+        Some(recorded) => {
+            match tokio::net::TcpListener::bind((args.host, recorded)).await {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    eprintln!("orx up: could not take back port {recorded}, which kept agents call: {error}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let listener = match taken_back {
+        Some(listener) => listener,
+        None => tokio::net::TcpListener::bind((args.host, port))
+            .await
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::AddrInUse => {
+                    anyhow!("Another program is using port {port}. Quit it and try again.")
+                }
+                _ => anyhow!(
+                    "Could not bind {}: {}",
+                    SocketAddr::new(args.host, port),
+                    error
+                ),
+            })?,
+    };
     let actual_port = listener.local_addr()?.port();
+    // Kept agents call the port and bearer in their environment, so only their own lineage reaches them.
+    let inherited = inherited.filter(|lineage| lineage.port == actual_port);
+    let reachable = inherited.is_some();
+    let lineage = inherited.unwrap_or_else(|| Lineage::fresh(actual_port));
+    if let Err(error) = lineage.record() {
+        eprintln!("orx up: agents started now will not survive a restart: {error:#}");
+    }
+    // Agent sessions and the CLI present this bearer to the server's API.
+    let token = lineage.token.clone();
+    local::chat::set_up_auth_token(token.clone());
+    local::chat::delegation::set_agent_key(lineage.agent_key);
+    let remote_auth = persistent_host.then(|| RemoteAuth::new(&token));
     // Open early so the schema exists before any request or agent spawn.
     {
         let store = Store::open()?;
-        local::chat::reconcile_unfinished_turns(&store)?;
         // Under the engine lock, before any notice can be produced.
         store.migrate_run_wakeups()?;
     }
@@ -156,6 +192,7 @@ pub async fn run(args: UpArgs) -> Result<()> {
     // Harnesses spawn lazily on the first message to one of their sessions;
     // no eager agent bring-up. (--no-agent is now a no-op kept for compat.)
     let agent = Arc::new(AgentHost::new(args.model.clone()));
+    agent.start_reaper();
     let codex = Arc::new(local::codex::CodexHost::new());
     let claude = Arc::new(local::claude::ClaudeHost::new());
     claude.start_reaper();
@@ -177,7 +214,7 @@ pub async fn run(args: UpArgs) -> Result<()> {
     )?);
     api_v2::install(api.clone())?;
 
-    let remote_instance_id = persistent_host.then(|| uuid::Uuid::new_v4().to_string());
+    let remote_instance_id = persistent_host.then(crate::commands::remote_host::instance_id);
     let state = AppState {
         agent: agent.clone(),
         chat: chat.clone(),
@@ -196,12 +233,19 @@ pub async fn run(args: UpArgs) -> Result<()> {
         stopping: stopping.clone(),
         dashboard_locks: Arc::new(std::sync::Mutex::new(vec![dashboard_lock])),
         restart: Arc::new(tokio::sync::Notify::new()),
+        app_window: args.app_window,
         reopen: Arc::default(),
         trackio: Arc::default(),
         opencode_signins: Arc::default(),
+        terminals: Arc::default(),
     };
+    state.terminals.adopt(crate::keep::entries()?).await;
+    if let Err(error) = state.remote_sessions.restore().await {
+        eprintln!("orx up: {error:#}");
+    }
     // Plan-mode turns hand this port to the `orx mcp` permission bridge.
     state.chat.set_up_port(actual_port);
+    end_terminals_with_their_chats(&state);
     {
         let lifecycle = state.project_lifecycle.clone();
         let moving = state.data_dir_move_in_progress.clone();
@@ -224,6 +268,8 @@ pub async fn run(args: UpArgs) -> Result<()> {
     if let Err(error) = recovered.await {
         eprintln!("orx up: recovering interrupted project moves stopped: {error}");
     }
+    // Before serving: agents' calls must find their chats and turns taken back.
+    local::chat::adopt_kept_work(&state.chat, reachable).await?;
     // Before any queue, notice or lease sweep can take a quit turn's slot.
     state.chat.resume_quit_turns().await;
     {
@@ -242,7 +288,7 @@ pub async fn run(args: UpArgs) -> Result<()> {
                 if moving.load(std::sync::atomic::Ordering::SeqCst) {
                     continue;
                 }
-                if let Err(err) = chat.reconcile_expired_turn_leases() {
+                if let Err(err) = chat.reconcile_expired_turn_leases().await {
                     eprintln!("orx up: could not reconcile expired chat turns: {err}");
                 }
                 // Also picks up moves waiting from before a restart.
@@ -265,6 +311,11 @@ pub async fn run(args: UpArgs) -> Result<()> {
         let gate = state.data_dir_gate.clone();
         tokio::task::spawn_blocking(move || local::demo::prewarm(move_in_progress, gate));
     }
+    tokio::spawn(publish_sidebar_rows(
+        state.clone(),
+        state.chat.subscribe(),
+        engine.bus.subscribe(),
+    ));
     tokio::spawn(local::chat::keep_turn_leases(
         state.chat.clone(),
         state.data_dir_move_in_progress.clone(),
@@ -291,7 +342,7 @@ pub async fn run(args: UpArgs) -> Result<()> {
         state.harness_fill_in_flight.clone(),
     );
     spawn_background_tasks(remote_auth.is_none());
-    if !persistent_host && !args.desktop_app {
+    if !persistent_host && !args.app_window {
         spawn_restart_when_idle(state.clone());
     }
     let live_events = state.chat.clone();
@@ -336,6 +387,7 @@ pub async fn run(args: UpArgs) -> Result<()> {
             crate::commands::remote_host::start_control_server(
                 HostDescriptor {
                     instance_id: remote_instance_id.clone().expect("persistent instance id"),
+                    restarting_until: None,
                     hostname: crate::commands::remote_host::hostname(),
                     port: actual_port,
                     version: env!("CARGO_PKG_VERSION").into(),
@@ -368,13 +420,13 @@ pub async fn run(args: UpArgs) -> Result<()> {
         if let Some(warning) = crate::local::bash::missing_toolchain() {
             eprintln!("orx up: warning: {warning}");
         }
-        if !args.desktop_app && !persistent_host && std::io::stderr().is_terminal() {
+        if !args.app_window && !persistent_host && std::io::stderr().is_terminal() {
             eprintln!(
                 "orx up: the OpenResearch desktop app opens these same projects: {}",
                 crate::updates::desktop_app_download_url()
             );
         }
-        if !args.no_browser {
+        if !args.no_browser && !args.app_window {
             browser::open_dashboard(&url, crate::telemetry::UpLaunchMode::of(&args));
         }
     }
@@ -386,11 +438,51 @@ pub async fn run(args: UpArgs) -> Result<()> {
     // over SSH by `orx up --remote`, closing that tunnel (the launcher's Ctrl-C)
     // delivers SIGHUP here as the channel tears down — without handling it the
     // remote server would leak, staying bound to its port after the tunnel dies.
+    if persistent_host {
+        let state = state.clone();
+        tokio::spawn(async move {
+            crate::commands::remote_host::RESTART.notified().await;
+            loop {
+                if begin_restart(&state, 0, true).await.is_ok() {
+                    state.restart.notify_one();
+                    return;
+                }
+                tokio::time::sleep(crate::config::paced(Duration::from_millis(100))).await;
+            }
+        });
+    }
     let restart = state.restart.clone();
     let (stop_monitoring, stop) = tokio::sync::watch::channel(());
     let monitor = tokio::spawn(crate::engine::monitor::keep_current(engine, stop.clone()));
-    let watcher = tokio::spawn(crate::engine::watch::keep_watching(stop));
+    let reporter = tokio::spawn(crate::engine::watch::report::keep_reporting(
+        state.chat.clone(),
+        stop.clone(),
+    ));
+    let watcher = tokio::spawn(crate::engine::watch::keep_watching(
+        {
+            let state = state.clone();
+            move || {
+                let state = state.clone();
+                async move {
+                    let cached = state
+                        .harnesses
+                        .lock()
+                        .await
+                        .as_ref()
+                        .map(|(_, payload)| payload.clone());
+                    match cached {
+                        Some(payload) => payload,
+                        // Nothing detected yet, as when no page has opened: this starts detection.
+                        None => detected_harnesses(&state, &HarnessQuery::default()).await,
+                    }
+                }
+            }
+        },
+        stop,
+    ));
     let mut restarting = false;
+    // A development rebuild, or a window gone without quitting, hands off like an update and exits.
+    let mut handing_off = false;
     let mut explicit_stop = false;
     let served = tokio::select! {
         result = axum::serve(listener, app) => result,
@@ -399,6 +491,8 @@ pub async fn run(args: UpArgs) -> Result<()> {
             Ok(())
         }
         _ = restart.notified() => { restarting = true; Ok(()) }
+        _ = hand_off_signal(), if !persistent_host => { handing_off = true; Ok(()) }
+        _ = window_closed(), if args.app_window => { handing_off = true; Ok(()) }
         _ = async {
             if persistent_host {
                 persistent_shutdown_signal().await;
@@ -408,39 +502,65 @@ pub async fn run(args: UpArgs) -> Result<()> {
             }
         } => Ok(()),
     };
+    // Reopening into another data directory leaves no successor to take its children back.
+    let hand_off = handing_off || restarting && !state.reopen.load(Ordering::SeqCst);
     if persistent_host {
         stopping.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     // Before agents go down: a turn their shutdown ends must not start the next queued message.
     state.chat.stop_admitting();
     drop(stop_monitoring);
-    for (name, task) in [("run monitor", monitor), ("watcher", watcher)] {
+    for (name, task) in [
+        ("run monitor", monitor),
+        ("watcher", watcher),
+        ("report writer", reporter),
+    ] {
         if let Err(error) = task.await {
             eprintln!("orx up: shutting down the {name}: {error}");
         }
     }
-    if explicit_stop {
+    if hand_off {
+        local::harness::ONE_SHOTS.finish().await;
+        state.chat.hand_off().await;
+    } else if explicit_stop {
         state.chat.interrupt_all().await;
     } else {
         state.chat.stop_for_shutdown().await;
     }
     state.opencode_signins.shutdown().await;
     state.remote_sessions.shutdown().await;
-    agent.shutdown().await;
-    tokio::join!(codex.shutdown(), claude.shutdown());
-    state.chat.acp.shutdown().await;
+    state.terminals.shutdown().await;
+    if !hand_off {
+        agent.shutdown().await;
+        tokio::join!(codex.shutdown(), claude.shutdown());
+        state.chat.acp.shutdown().await;
+        local::chat::stop_kept(|_| true, "orx up stopped").await;
+    }
+    // At once, so the next server resumes the turns this one let go.
     state.chat.release_turn_leases();
     if let Some(server) = control_server {
         server.shutdown().await;
     }
     state.dashboard_locks.lock().unwrap().clear();
     served.map_err(|error| anyhow!("orx up: server error: {error}"))?;
+    if hand_off {
+        if let Err(error) =
+            crate::commands::remote_host::ServerDescriptor::announce_relaunch(&data_dir, None)
+        {
+            eprintln!("orx up: the CLI will not wait out this restart: {error:#}");
+        }
+    }
     if restarting {
         drop(backend_lock);
         if let Err(error) = crate::commands::remote_host::ServerDescriptor::withdraw(&data_dir) {
             eprintln!(
                 "orx up: could not withdraw the server descriptor before restarting: {error:#}"
             );
+        }
+        #[cfg(unix)]
+        if let Some(instance) = remote_instance_id.as_deref() {
+            let error = crate::commands::remote_host::relaunch(instance, actual_port);
+            return Err(anyhow!("Could not restart the remote host: {error}"));
         }
         if !state.reopen.load(Ordering::SeqCst) && !updates::updated_exe_on_disk().await {
             eprintln!("orx up: installing the update before restarting");
@@ -458,25 +578,127 @@ pub async fn run(args: UpArgs) -> Result<()> {
             }
         }
         eprintln!("orx up: restarting");
-        let err = updates::relaunch(actual_port);
+        let err = updates::relaunch();
         return Err(anyhow!("orx up: could not restart: {err}"));
     }
     Ok(())
 }
 
-/// The desktop app's quit. A stored permit covers a quit that lands before the
-/// server is waiting for one.
-static SHUTDOWN_REQUESTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
-#[cfg(desktop_app)]
-pub(crate) fn request_shutdown() {
-    SHUTDOWN_REQUESTED.notify_one();
+/// What a server's agents carry in their environment to call it, kept per data directory
+/// beside its keepers so the successor that takes the agents back is the server they name.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Lineage {
+    token: String,
+    /// What `orx mcp` tokens derive from (`delegation::agent_token`).
+    agent_key: String,
+    port: u16,
 }
+
+impl Lineage {
+    fn path() -> std::path::PathBuf {
+        crate::keep::root().join("lineage.json")
+    }
+
+    fn fresh(port: u16) -> Self {
+        let secret = || format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        Self {
+            token: secret(),
+            agent_key: secret(),
+            port,
+        }
+    }
+
+    /// The lineage the kept agents still running were started under, if any runs. A keeper
+    /// that might be an agent still running counts: drawing a fresh lineage would cut it off.
+    fn inherited() -> Result<Option<Self>> {
+        use crate::keep::{Liveness, Owner, Record};
+        let survives = crate::keep::entries()?.into_iter().any(|entry| {
+            entry.liveness != Liveness::Dead
+                && matches!(
+                    entry.owner,
+                    Record::Known(Owner::Agent { .. } | Owner::AgentCommand { .. })
+                        | Record::Unreadable
+                )
+        });
+        if !survives {
+            return Ok(None);
+        }
+        let path = Self::path();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "orx up: {} is missing, so the agents kept running cannot call this server",
+                    path.display()
+                );
+                return Ok(None);
+            }
+            // Starting without it would stop agents that may still be working.
+            Err(error) => {
+                return Err(anyhow!(
+                    "Could not read {}, which agents still running need to reach OpenResearch: {error}. Fix its permissions and start again.",
+                    path.display()
+                ))
+            }
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            anyhow!(
+                "{} is damaged ({error}), so agents still running cannot reach OpenResearch. Delete it to stop them, then start again.",
+                path.display()
+            )
+        })
+    }
+
+    fn record(&self) -> Result<()> {
+        let path = Self::path();
+        let dir = crate::keep::root();
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| anyhow!("Could not create {}: {error}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| anyhow!("Could not restrict {}: {error}", dir.display()))?;
+        }
+        crate::local::git::atomic_write_with_mode(&path, &serde_json::to_vec(self)?, Some(0o600))
+            .map_err(|error| anyhow!("Could not write {}: {error:#}", path.display()))
+    }
+}
+
+/// A chat deleted from anywhere (its page, its parent's deletion, an agent) takes its terminals.
+fn end_terminals_with_their_chats(state: &AppState) {
+    let terminals = state.terminals.clone();
+    state.chat.set_session_teardown(Box::new(move |session_id| {
+        let terminals = terminals.clone();
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            terminals
+                .close_where(|_, session| session == Some(session_id.as_str()))
+                .await;
+        })
+    }));
+}
+
+/// The port kept agents call, for the desktop app to serve on while any survives.
+#[cfg(desktop_app)]
+pub(crate) fn kept_agents_port() -> Option<u16> {
+    Lineage::inherited()
+        .unwrap_or_else(|error| {
+            eprintln!("orx up: {error:#}");
+            None
+        })
+        .map(|lineage| lineage.port)
+}
+
+/// A quit from the desktop window or an idle headless server. A stored permit covers a
+/// quit that lands before the server is waiting for one.
+static SHUTDOWN_REQUESTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Resolves when the process is asked to stop: SIGINT everywhere; on Unix also
 /// SIGTERM and SIGHUP (SIGHUP is what an SSH tunnel delivers on disconnect, so
 /// a `--remote`-launched server exits with its tunnel instead of leaking); and
-/// [`request_shutdown`].
+/// [`SHUTDOWN_REQUESTED`].
 async fn shutdown_signal() {
     tokio::select! {
         _ = SHUTDOWN_REQUESTED.notified() => {}
@@ -510,6 +732,181 @@ async fn os_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+/// Resolves once the desktop window that started this server is gone: it holds the other end of
+/// stdin and never writes, so end of input, or a broken pipe, is its exit.
+async fn window_closed() {
+    let (closed, gone) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut stdin = std::io::stdin();
+        let mut buffer = [0; 256];
+        while matches!(stdin.read(&mut buffer), Ok(read) if read > 0) {}
+        let _ = closed.send(());
+    });
+    let _ = gone.await;
+}
+
+/// A `--app-window` server's stderr, which the window reads.
+struct StderrRelay {
+    /// The window's end, which a successor inherits in place of the relay's pipe.
+    window: std::fs::File,
+    /// The relay's end, which fd 2 is again after a failed exec.
+    #[cfg(unix)]
+    writer: std::io::PipeWriter,
+    /// How many [`FLUSH`] markers the relay has passed.
+    flushed: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+}
+
+static STDERR_RELAY: std::sync::OnceLock<StderrRelay> = std::sync::OnceLock::new();
+
+/// Written by [`flush_stderr`]; the relay drops it once all written before it is passed on.
+const FLUSH: &[u8] = b"\0orx: stderr flushed\n";
+
+/// Points stderr at a pipe of this process's own and relays it to the window's until a write
+/// there fails, then drains it: `eprintln!` panics on a write to a closed pipe.
+fn relay_stderr() -> std::io::Result<()> {
+    use std::io::{BufRead as _, Write as _};
+
+    if STDERR_RELAY.get().is_some() {
+        return Err(std::io::Error::other("stderr is relayed already"));
+    }
+    let (reader, writer) = std::io::pipe()?;
+    #[cfg(unix)]
+    let window = std::os::fd::AsFd::as_fd(&std::io::stderr()).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let window =
+        std::os::windows::io::AsHandle::as_handle(&std::io::stderr()).try_clone_to_owned()?;
+    let window = std::fs::File::from(window);
+    let flushed = std::sync::Arc::<(std::sync::Mutex<u64>, std::sync::Condvar)>::default();
+
+    // Before stderr is the pipe: until then a failure leaves stderr as it was.
+    let mut to = Some(window.try_clone()?);
+    let passed = flushed.clone();
+    std::thread::Builder::new().spawn(move || {
+        let mut reader = std::io::BufReader::new(reader);
+        let mut line = Vec::new();
+        while reader
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
+        {
+            let flush = line.ends_with(FLUSH);
+            if flush {
+                line.truncate(line.len() - FLUSH.len());
+            }
+            if to.as_mut().is_some_and(|to| to.write_all(&line).is_err()) {
+                to = None;
+            }
+            if flush {
+                let (count, passed) = &*passed;
+                *count
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                passed.notify_all();
+            }
+            line.clear();
+        }
+    })?;
+
+    // SAFETY: a plain syscall on descriptors this process owns.
+    #[cfg(unix)]
+    if unsafe {
+        libc::dup2(
+            std::os::fd::AsRawFd::as_raw_fd(&writer),
+            libc::STDERR_FILENO,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _};
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
+        // SAFETY: a plain syscall; on success the handle is released to stay open as stderr.
+        if unsafe { SetStdHandle(STD_ERROR_HANDLE, writer.as_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _ = writer.into_raw_handle();
+    }
+
+    let relay = StderrRelay {
+        window,
+        #[cfg(unix)]
+        writer,
+        flushed,
+    };
+    if STDERR_RELAY.set(relay).is_err() {
+        return Err(std::io::Error::other("stderr is relayed already"));
+    }
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        flush_stderr();
+    }));
+    Ok(())
+}
+
+/// Waits, up to a second, for the relay to pass on what stderr has had so far, which an exit or
+/// an exec would lose.
+pub(crate) fn flush_stderr() {
+    use std::io::Write as _;
+
+    let Some(relay) = STDERR_RELAY.get() else {
+        return;
+    };
+    let (count, passed) = &*relay.flushed;
+    let lock = || {
+        count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let before = *lock();
+    if std::io::stderr().write_all(FLUSH).is_ok() {
+        let _ = passed.wait_timeout_while(lock(), Duration::from_secs(1), |count| *count == before);
+    }
+}
+
+/// Execs `command` in place with the window's stderr, as the relay ends with this process; a
+/// failed exec leaves stderr the relay's again.
+#[cfg(unix)]
+pub(crate) fn exec(command: &mut std::process::Command) -> std::io::Error {
+    use std::os::unix::process::CommandExt as _;
+
+    flush_stderr();
+    let error = command.stderr(successor_stderr()).exec();
+    if let Some(relay) = STDERR_RELAY.get() {
+        // SAFETY: a plain syscall on descriptors this process owns.
+        unsafe {
+            libc::dup2(
+                std::os::fd::AsRawFd::as_raw_fd(&relay.writer),
+                libc::STDERR_FILENO,
+            )
+        };
+    }
+    error
+}
+
+/// The stderr for a successor this server starts: the window's, which outlives the relay.
+pub(crate) fn successor_stderr() -> std::process::Stdio {
+    STDERR_RELAY
+        .get()
+        .and_then(|relay| relay.window.try_clone().ok())
+        .map_or_else(std::process::Stdio::inherit, std::process::Stdio::from)
+}
+
+/// `node dev.ts restart` asks with SIGUSR2 for its next build to take this server's work back.
+async fn hand_off_signal() {
+    #[cfg(unix)]
+    if let Ok(mut signal) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined2())
+    {
+        signal.recv().await;
+        eprintln!("orx up: handing off to the next build");
+        return;
+    }
+    std::future::pending::<()>().await
 }
 
 async fn persistent_shutdown_signal() {
@@ -565,11 +962,14 @@ struct AppState {
     dashboard_locks: Arc<std::sync::Mutex<Vec<DashboardLock>>>,
     /// Fired by `POST /api/update/restart`; the serve loop relaunches on it.
     restart: Arc<tokio::sync::Notify>,
+    /// Serving a desktop window, which controls it through `/api/app-window`.
+    app_window: bool,
     /// Set with `restart` when the data directory changed: the engine reopens there, and no
     /// update is installed first.
     reopen: Arc<AtomicBool>,
     trackio: Arc<crate::local::trackio::LocalServer>,
     opencode_signins: Arc<local::opencode_signin::SignIns>,
+    terminals: Arc<terminals::Terminals>,
 }
 
 async fn project_publication_lock(
@@ -837,12 +1237,17 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
             post(reveal_artifact_file),
         )
         .route("/api/projects/{id}/terminal", get(project_terminal))
+        .route(
+            "/api/projects/{id}/terminals/{terminal_id}",
+            axum::routing::delete(close_project_terminal),
+        )
         .route("/api/events", get(events))
         .route(
             "/api/settings/run-engine",
             get(run_engine_settings).post(set_run_engine),
         )
         .route("/api/settings/hf", get(hf_settings).post(set_hf_token))
+        .route("/api/settings/hf/namespace", post(set_hf_namespace))
         .route(
             "/api/settings/tinker",
             get(tinker_settings).post(set_tinker_key),
@@ -882,6 +1287,10 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
         .route(
             "/api/settings/telemetry",
             get(telemetry_settings).post(set_telemetry_settings),
+        )
+        .route(
+            "/api/settings/bug-reports",
+            get(bug_report_settings).post(set_bug_report_settings),
         )
         .route("/api/telemetry/event", post(record_ui_event))
         .route("/api/telemetry/locale", post(set_dashboard_locale))
@@ -929,6 +1338,10 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
         .route(
             "/api/remote/sessions/{id}/reconnect",
             post(reconnect_remote_session),
+        )
+        .route(
+            "/api/remote/sessions/{id}/update",
+            post(update_remote_session),
         )
         .route(
             "/api/remote/sessions/{id}/disconnect",
@@ -1065,6 +1478,10 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
             get(get_user_skill).put(update_user_skill),
         )
         .route(
+            "/api/settings/instructions",
+            get(get_instructions).put(save_instructions),
+        )
+        .route(
             "/api/latex-templates",
             get(list_latex_templates)
                 .post(upload_latex_template)
@@ -1101,6 +1518,7 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
         )
         .route("/api/chat/sessions/{id}/worktree", get(session_worktree))
         .route("/api/chat/sessions/{id}/message", post(send_chat_message))
+        .route("/api/chat/sessions/{id}/takeover", post(take_over_chat))
         .route("/api/chat/sessions/{id}/shell", post(run_shell_command))
         .route(
             "/api/chat/sessions/{id}/project",
@@ -1109,6 +1527,27 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
         .route(
             "/api/chat/sessions/{id}/compact",
             post(compact_chat_session),
+        )
+        .route("/api/chat/sessions/{id}/report", get(chat_report))
+        .route(
+            "/api/chat/sessions/{id}/report/refresh",
+            post(refresh_chat_report),
+        )
+        .route(
+            "/api/chat/sessions/{id}/report/read",
+            post(mark_chat_report_read),
+        )
+        .route(
+            "/api/chat/sessions/{id}/report/enabled",
+            post(set_chat_report_enabled),
+        )
+        .route(
+            "/api/chat/sessions/{id}/report/models",
+            get(chat_report_models),
+        )
+        .route(
+            "/api/chat/sessions/{id}/report/model",
+            post(set_chat_report_model),
         )
         .route("/api/chat/active-runs", get(chat_active_runs))
         .route("/api/chat/shown-runs", get(chat_shown_runs))
@@ -1131,6 +1570,10 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
         .route("/api/chat/sessions/{id}/branch", post(select_chat_branch))
         .route("/api/chat/sessions/{id}/interrupt", post(interrupt_chat))
         .route(
+            "/api/chat/sessions/{id}/limit-timer",
+            post(set_chat_limit_timer),
+        )
+        .route(
             "/api/chat/sessions/{id}/stop-and-archive",
             post(stop_and_archive_chat),
         )
@@ -1142,6 +1585,10 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
             "/api/chat/sessions/{id}/queue/{itemId}",
             axum::routing::delete(cancel_queued_chat).post(retry_queued_chat),
         )
+        .route(
+            "/api/chat/sessions/{id}/queue/{itemId}/steer",
+            post(steer_queued_chat),
+        )
         .route("/api/chat/sessions/{id}/respond", post(respond_chat))
         // Internal: the `orx mcp` permission bridge's long-poll (plan
         // mode). Token-authenticated in the handler; blocks until the surfaced
@@ -1150,8 +1597,16 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
         // Internal: the orchestration tools `orx mcp` relays for an agent,
         // authenticated in the handler by that chat's agent token.
         .route("/api/internal/mcp", post(agent_tools::agent_tools))
-        .route("/api/chat/attachments/{name}", get(chat_attachment))
-        .route("/api/agent/status", get(agent_status))
+        .route("/api/chat/attachments/{*name}", get(chat_attachment))
+        .route("/api/agent/status", get(agent_status));
+    // The window's control API, a contract with every window shipped (src/commands/app/FROZEN.md).
+    let app = if state.app_window {
+        app.route("/api/app-window", get(app_window_state))
+            .route("/api/app-window/quit", post(quit_app_window))
+    } else {
+        app
+    };
+    let app = app
         .fallback(spa)
         // Chat attachments (PDFs, images) ride as base64 in the send-message
         // JSON body; the 2 MB axum default rejects any real paper. Cap it well
@@ -1250,6 +1705,8 @@ fn remote_route_forbidden(path: &str) -> bool {
             | "/api/update"
             | "/api/update/apply"
             | "/api/update/restart"
+            | "/api/app-window"
+            | "/api/app-window/quit"
             | "/api/update/auto"
             | "/api/update/channel"
             | "/api/update/install-cli"
@@ -1301,13 +1758,12 @@ impl IntoResponse for ApiError {
     }
 }
 
+const DB_BUSY: &str = "OpenResearch's database is busy. Try again in a moment.";
+
 impl From<crate::error::Error> for ApiError {
     fn from(err: crate::error::Error) -> Self {
         if crate::store::is_db_locked(&err) {
-            return Self(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "OpenResearch's database is busy. Try again in a moment.".into(),
-            );
+            return Self(StatusCode::SERVICE_UNAVAILABLE, DB_BUSY.into());
         }
         Self(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
     }
@@ -1821,6 +2277,60 @@ async fn update_user_skill(Path(name): Path<String>, Json(req): Json<UpdateSkill
     .map_err(|e| ApiError::from(anyhow!(e)))?
     .map_err(bad_request)?;
     Ok(Json(json!({ "skill": user_skill_json(&saved) })))
+}
+
+fn instructions_json(
+    path: &std::path::Path,
+    snapshot: &crate::local::chat::instructions::Snapshot,
+) -> Value {
+    json!({ "content": snapshot.content, "version": snapshot.version, "path": path })
+}
+
+async fn get_instructions() -> ApiResult {
+    use crate::local::chat::instructions;
+    let path = instructions::path();
+    let snapshot = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || instructions::read(&path)
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow!(e)))?
+    .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    Ok(Json(instructions_json(&path, &snapshot)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveInstructionsReq {
+    content: String,
+    base_version: String,
+}
+
+async fn save_instructions(
+    Json(req): Json<SaveInstructionsReq>,
+) -> std::result::Result<Response, ApiError> {
+    use crate::local::chat::instructions;
+    let path = instructions::path();
+    let written = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || instructions::write(&path, &req.content, &req.base_version)
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow!(e)))?
+    .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")))?;
+    Ok(match written {
+        Ok(saved) => Json(instructions_json(&path, &saved)).into_response(),
+        Err(current) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Your OpenResearch instructions changed since you opened them. Your edits are kept; review the saved version before saving again.",
+                "code": "fileChanged",
+                "currentVersion": current.version,
+                "exists": current.exists,
+            })),
+        )
+            .into_response(),
+    })
 }
 
 fn latex_template_json(t: &crate::local::latex_templates::LatexTemplate) -> Value {
@@ -2368,15 +2878,13 @@ async fn create_independent_project_repository(
     organization: Option<&str>,
 ) -> Result<local::model::LocalProject> {
     let store = Store::open()?;
-    let legacy = store
-        .list_chat_sessions_by_project(&project.id)?
-        .into_iter()
-        .map(|session| session.id)
-        .filter(|id| {
-            local::git::existing_session_worktree_path(&project, id)
-                != local::git::session_worktree_path(&project.id, id)
-        })
-        .collect::<Vec<_>>();
+    let mut legacy = Vec::new();
+    for session in store.list_chat_sessions_by_project(&project.id)? {
+        let worktree = local::git::existing_session_worktree_path(&store, &project, &session.id)?;
+        if worktree != local::git::session_worktree_path(&project.id, &session.id) {
+            legacy.push(session.id);
+        }
+    }
     // `git worktree move` would pull a running turn's checkout out from under it.
     chat.while_idle(&legacy, || {
         local::git::migrate_legacy_project_worktrees(&project, &legacy)
@@ -3183,6 +3691,10 @@ async fn delete_project_inner(state: AppState, id: String, query: DeleteProjectQ
                 .ok_or_else(|| bad_request("a chat session deletion is already in progress"))?,
         );
     }
+    state
+        .terminals
+        .close_where(|project, _| project == id)
+        .await;
     for session in &sessions {
         state.chat.clear_queue(&session.id)?;
         let _ = state.chat.interrupt(&session.id).await;
@@ -3270,22 +3782,43 @@ async fn set_experiment_archive(
 
 async fn delete_experiment(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     reject_if_moving(&state)?;
+    let chat = state.chat.clone();
     // Deletion can wait up to RUN_ARTIFACTS_WAIT for the run-artifacts lock.
-    blocking_api(move || {
-        let store = Store::open()?;
-        let experiment = store
-            .get_local_experiment(&id)?
-            .ok_or_else(|| not_found("experiment"))?;
-        let _admission = state
-            .project_lifecycle
-            .admit(&experiment.project_id)
-            .ok_or_else(|| bad_request("project deletion is in progress"))?;
-        let deleted = local::experiments::delete_experiment(&store, &id).map_err(bad_request)?;
-        Ok(Json(
-            json!({ "ok": true, "branchCommit": deleted.branch_commit }),
-        ))
-    })
-    .await
+    let (response, chats) =
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, ApiError> {
+            let store = Store::open()?;
+            let experiment = store
+                .get_local_experiment(&id)?
+                .ok_or_else(|| not_found("experiment"))?;
+            let _admission = state
+                .project_lifecycle
+                .admit(&experiment.project_id)
+                .ok_or_else(|| bad_request("project deletion is in progress"))?;
+            let mut chats = HashSet::new();
+            for run in store.list_runs_by_experiment(&id)? {
+                chats.extend(store.run_subscribers(&run.id)?);
+            }
+            let deleted =
+                local::experiments::delete_experiment(&store, &id).map_err(bad_request)?;
+            Ok((
+                Json(json!({ "ok": true, "branchCommit": deleted.branch_commit })),
+                chats,
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::from(anyhow!("Request worker failed: {e}")))??;
+    // Their sidebar cards showed the deleted runs; the deletion stands either way.
+    for id in chats {
+        match Store::open().and_then(|store| store.get_chat_session(&id)) {
+            Ok(session) => {
+                chat.emit_session(session).await;
+            }
+            Err(error) => eprintln!(
+                "orx up: could not refresh chat {id}'s sidebar card after deleting its runs: {error:#}"
+            ),
+        }
+    }
+    Ok(response)
 }
 
 async fn list_project_runs(Path(id): Path<String>) -> ApiResult {
@@ -3961,7 +4494,7 @@ fn resolve_checkout_root(
                 .get_chat_session(s)?
                 .filter(|sess| sess.project_id == project.id)
                 .ok_or_else(|| not_found("chat session"))?;
-            let dir = local::git::existing_session_worktree_path(project, &session.id);
+            let dir = local::git::existing_session_worktree_path(store, project, &session.id)?;
             match crate::paths::canonicalize(&dir) {
                 Ok(p) => Some(p),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -5612,7 +6145,11 @@ fn spawn_background_tasks(check_updates: bool) {
         tokio::spawn(async {
             loop {
                 updates::periodic_update_pass().await;
-                tokio::time::sleep(updates::PERIODIC_CHECK_INTERVAL).await;
+                // Re-read each minute, so flipping the channel or the Linear switch takes effect now.
+                let checked = tokio::time::Instant::now();
+                while checked.elapsed() < updates::periodic_check_interval() {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
             }
         });
     }
@@ -5671,12 +6208,33 @@ pub(crate) async fn track_active(request: axum::extract::Request, next: Next) ->
     if IDLE_EXIT.load(Ordering::SeqCst) {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    // A held approval is posted again by its tool call and finds its card, so a restart carries it over.
     if matches!(
         request.uri().path(),
-        "/api/events" | "/api/v2/events" | "/api/v2/hello"
+        "/api/events" | "/api/v2/events" | "/api/v2/hello" | "/api/internal/permissions"
     ) {
         return next.run(request).await;
     }
+    let request = if request.uri().path() == "/api/internal/mcp" {
+        let (parts, body) = request.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 2 * 1024 * 1024).await else {
+            return ApiError(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "The agent's tool call is too large or was cut off.".into(),
+            )
+            .into_response();
+        };
+        // `orx mcp` sends a cut `wait` to the next server, so its long poll holds off no restart.
+        let waits = serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|call| call["method"] == "tools/call" && call["params"]["name"] == "wait");
+        let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        if waits {
+            return next.run(request).await;
+        }
+        request
+    } else {
+        request
+    };
     // Count first, then check: paired with the drain's set-then-count, one side always sees the other.
     let active = loop {
         let active = Active::new();
@@ -5867,9 +6425,6 @@ fn spawn_restart_when_idle(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(UPDATE_SAMPLE_INTERVAL).await;
-            if crate::commands::app::windowless() {
-                continue;
-            }
             let status = updates::status();
             // The cache can claim an install the exec target doesn't have; never restart in a loop.
             if !(status.auto_update
@@ -5878,7 +6433,7 @@ fn spawn_restart_when_idle(state: AppState) {
             {
                 continue;
             }
-            if begin_restart(&state, 0, false).await {
+            if begin_restart(&state, 0, false).await.is_ok() {
                 state.restart.notify_one();
                 return;
             }
@@ -5889,32 +6444,45 @@ fn spawn_restart_when_idle(state: AppState) {
 /// Serializes restart attempts; true once one committed, after which nothing reopens admission.
 static RESTART_COMMITTED: tokio::sync::Mutex<bool> = tokio::sync::Mutex::const_new(false);
 
-/// Stop admitting work and commit to a restart if nothing is in flight beyond
-/// `own_requests` (the caller's), save for chat turns when `stop_agents`. Returns false, and admits again, otherwise.
-async fn begin_restart(state: &AppState, own_requests: usize, stop_agents: bool) -> bool {
+/// Stop admitting work and commit to a restart if nothing it would cut off is in flight
+/// beyond `own_requests` (the caller's), save for chat turns when `stop_agents`. Turns the next
+/// server resumes, terminals and remote sessions carry over. Otherwise admits again and says
+/// what holds the restart back.
+async fn begin_restart(
+    state: &AppState,
+    own_requests: usize,
+    stop_agents: bool,
+) -> std::result::Result<(), &'static str> {
     let mut committed = RESTART_COMMITTED.lock().await;
     if *committed {
-        return true;
+        return Ok(());
     }
     DRAINING.store(true, Ordering::SeqCst);
-    if ACTIVE.load(Ordering::SeqCst) <= own_requests
-        && !state.data_dir_move_in_progress.load(Ordering::SeqCst)
-        && state.remote_sessions.list().await.iter().all(|session| {
-            matches!(
-                session.status,
-                RemoteSessionStatus::Disconnected
-                    | RemoteSessionStatus::NeedsInstall
-                    | RemoteSessionStatus::NeedsUpdate
-            )
-        })
-        && (stop_agents || state.chat.stop_admitting_if_idle().await)
-    {
-        state.chat.stop_admitting();
-        *committed = true;
-        return true;
+    let blocked = if ACTIVE.load(Ordering::SeqCst) > own_requests {
+        Some("a request, a sign-in, a terminal or an import is still in progress.")
+    } else if state.data_dir_move_in_progress.load(Ordering::SeqCst) {
+        Some("the data directory is moving.")
+    } else if state.opencode_signins.in_progress() {
+        Some("an OpenCode sign-in is still open.")
+    } else if state.remote_sessions.list().await.iter().any(|session| {
+        matches!(
+            session.status,
+            RemoteSessionStatus::Applying | RemoteSessionStatus::Updating
+        )
+    }) {
+        Some("OpenResearch is installing on a remote machine.")
+    } else if !stop_agents && !state.chat.stop_admitting_unless_restart_stops().await {
+        Some("an agent is working that a restart would stop.")
+    } else {
+        None
+    };
+    if let Some(blocked) = blocked {
+        DRAINING.store(false, Ordering::SeqCst);
+        return Err(blocked);
     }
-    DRAINING.store(false, Ordering::SeqCst);
-    false
+    state.chat.stop_admitting();
+    *committed = true;
+    Ok(())
 }
 
 /// Once a day, keep each agent orx can install current: through the user's own
@@ -6191,7 +6759,7 @@ pub(super) fn env_key_error(key: &str) -> Option<String> {
     })
 }
 
-async fn set_env_var(Json(req): Json<SetEnvVarReq>) -> ApiResult {
+async fn set_env_var(State(state): State<AppState>, Json(req): Json<SetEnvVarReq>) -> ApiResult {
     let key = req.key.trim().to_string();
     if let Some(error) = env_key_error(&key) {
         return Err(bad_request(error));
@@ -6203,7 +6771,9 @@ async fn set_env_var(Json(req): Json<SetEnvVarReq>) -> ApiResult {
     if value.is_none() && req.description.is_none() {
         return Err(bad_request("give a value, a description, or both"));
     }
-    tokio::task::spawn_blocking(move || {
+
+    let rechecks = req.project_id.is_none() && value.is_some();
+    let response = tokio::task::spawn_blocking(move || -> ApiResult {
         let store = Store::open()?;
         let project = req.project_id.as_deref();
         if let Some(project) = project {
@@ -6230,14 +6800,25 @@ async fn set_env_var(Json(req): Json<SetEnvVarReq>) -> ApiResult {
         Ok(Json(env_settings_json(project)?))
     })
     .await
-    .map_err(|e| ApiError::from(anyhow!("env task failed: {e}")))?
+    .map_err(|e| ApiError::from(anyhow!("env task failed: {e}")))??;
+    // OpenCode turns providers on from keys in its environment.
+    if rechecks {
+        recheck_opencode(&state).await;
+    }
+    Ok(response)
 }
 
-async fn delete_env_var(Path(key): Path<String>, Query(scope): Query<EnvQuery>) -> ApiResult {
+async fn delete_env_var(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Query(scope): Query<EnvQuery>,
+) -> ApiResult {
     if !valid_env_key(&key) {
         return Err(bad_request("invalid key"));
     }
-    tokio::task::spawn_blocking(move || {
+
+    let rechecks = scope.project_id.is_none();
+    let response = tokio::task::spawn_blocking(move || -> ApiResult {
         let store = Store::open()?;
         let project = scope.project_id.as_deref();
         match project {
@@ -6250,7 +6831,11 @@ async fn delete_env_var(Path(key): Path<String>, Query(scope): Query<EnvQuery>) 
         Ok(Json(env_settings_json(project)?))
     })
     .await
-    .map_err(|e| ApiError::from(anyhow!("env task failed: {e}")))?
+    .map_err(|e| ApiError::from(anyhow!("env task failed: {e}")))??;
+    if rechecks {
+        recheck_opencode(&state).await;
+    }
+    Ok(response)
 }
 
 // --- data directory ---------------------------------------------------------
@@ -6476,6 +7061,39 @@ async fn move_data_dir(State(state): State<AppState>, Json(req): Json<DataDirReq
         .into_response();
     }
 
+    // A terminal's keeper lives in the data directory; moving it would cut the shell off.
+    let entries = match crate::keep::entries() {
+        Ok(entries) => entries,
+        Err(error) => {
+            release_move_claim(&move_token);
+            release(&state);
+            return ApiError::from(error).into_response();
+        }
+    };
+    let terminals = entries
+        .into_iter()
+        .filter(|entry| {
+            use crate::keep::{Liveness, Owner, Record};
+            entry.liveness != Liveness::Dead
+                && matches!(
+                    entry.owner,
+                    Record::Known(Owner::Terminal { .. }) | Record::Unreadable
+                )
+        })
+        .count();
+    if terminals > 0 {
+        release_move_claim(&move_token);
+        release(&state);
+        return ApiError(
+            StatusCode::CONFLICT,
+            format!(
+                "Can't move while project terminals are open ({terminals} open). \
+                 Close them, then retry."
+            ),
+        )
+        .into_response();
+    }
+
     // Validate before kicking off the background move.
     let vpath = path.clone();
     let validated = tokio::task::spawn_blocking(move || {
@@ -6517,6 +7135,11 @@ async fn move_data_dir(State(state): State<AppState>, Json(req): Json<DataDirReq
     // Provider-native SQLite/session stores now live inside this directory.
     // Close every idle harness child before the filesystem begins moving it.
     chat.shutdown_harnesses().await;
+    local::chat::stop_kept(
+        |owner| !matches!(owner, Some(crate::keep::Owner::Terminal { .. })),
+        "the data directory moved",
+    )
+    .await;
 
     // Spawn the move on a blocking task (it does synchronous FS work); forward
     // throttled progress onto the SSE broadcast, clear the flag when done.
@@ -6778,6 +7401,8 @@ struct UiEventReq {
     new: Option<bool>,
     #[serde(default)]
     free: Option<bool>,
+    #[serde(default)]
+    pane: Option<String>,
 }
 
 async fn record_ui_event(Json(req): Json<UiEventReq>) -> ApiResult {
@@ -6822,6 +7447,11 @@ async fn record_ui_event(Json(req): Json<UiEventReq>) -> ApiResult {
                 crate::telemetry::capture_model_picked(section, model, harness, new, free);
             }
         }
+        "pane_opened" => {
+            if let Some(pane) = req.pane.as_deref() {
+                crate::telemetry::capture_pane_opened(pane);
+            }
+        }
         _ => return Ok(Json(json!({ "ok": false }))),
     }
     Ok(Json(json!({ "ok": true })))
@@ -6842,6 +7472,29 @@ async fn set_telemetry_settings(Json(req): Json<SetTelemetryReq>) -> ApiResult {
     })
     .await
     .map_err(|e| ApiError::from(anyhow!("telemetry task failed: {e}")))?
+}
+
+async fn bug_report_settings() -> ApiResult {
+    tokio::task::spawn_blocking(|| {
+        let linear = crate::config::linear_bug_reports().map_err(ApiError::from)?;
+        Ok(Json(json!({ "linear": linear })))
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow!("bug report settings task failed: {e}")))?
+}
+
+#[derive(Deserialize)]
+struct SetBugReportsReq {
+    linear: bool,
+}
+
+async fn set_bug_report_settings(Json(req): Json<SetBugReportsReq>) -> ApiResult {
+    tokio::task::spawn_blocking(move || {
+        crate::config::set_linear_bug_reports(req.linear).map_err(ApiError::from)?;
+        Ok(Json(json!({ "linear": req.linear })))
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow!("bug report settings task failed: {e}")))?
 }
 
 #[derive(Deserialize)]
@@ -6952,6 +7605,21 @@ async fn apply_update() -> ApiResult {
     Ok(Json(json!(updates::status())))
 }
 
+/// Whether quitting would interrupt work or close a page someone has open.
+async fn app_window_state() -> ApiResult {
+    Ok(Json(json!({ "busy": api_v2::busy().await? })))
+}
+
+/// The window's quit, once nothing pending holds it or the user chose to quit anyway: asks the
+/// runs that need OpenResearch open to stop, then stops everything else and exits. Answers first.
+async fn quit_app_window() -> StatusCode {
+    tokio::spawn(async {
+        api_v2::force_stop_runs().await;
+        SHUTDOWN_REQUESTED.notify_one();
+    });
+    StatusCode::NO_CONTENT
+}
+
 /// Relaunch into the copy the updater already installed. Answers first, then
 /// restarts, so the dashboard learns the request landed before the connection
 /// drops; it reloads once the new server is up.
@@ -6977,20 +7645,18 @@ async fn restart_after_update(
         ));
     };
     // A dashboard poll landing alongside the click is not work worth refusing over.
-    let mut began = false;
+    let mut began = Err("");
     for _ in 0..10 {
         began = begin_restart(&state, 1, stop_agents).await;
-        if began {
+        if began.is_ok() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    if !began {
+    if let Err(blocked) = began {
         return Err(ApiError(
             StatusCode::CONFLICT,
-            "OpenResearch is busy: a chat turn, queued message, approval, open terminal, \
-             remote session, or request is still in progress. Try again once it finishes."
-                .into(),
+            format!("OpenResearch can't restart yet: {blocked} Try again once it finishes."),
         ));
     }
     let restart = state.restart.clone();
@@ -7134,7 +7800,6 @@ struct SetUiStateReq {
     #[serde(default)]
     preferred_agent: Option<StoredAgentSelectionReq>,
     workspace: Option<GlobalWorkspaceState>,
-    preferred_autonomy: Option<Autonomy>,
     harness_failover: Option<local::harness::HarnessFailover>,
     nested_delegation: Option<bool>,
     delegate_full_access: Option<bool>,
@@ -7149,7 +7814,10 @@ struct SetUiStateReq {
     model_sightings: Option<Value>,
     run_banner: Option<String>,
     run_watching: Option<bool>,
+    status_for_new_chats: Option<bool>,
     seen_nudges: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    machine_icon: Option<Option<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -7220,6 +7888,9 @@ async fn set_ui_state(
     }
     if let Some(workspace) = &req.workspace {
         workspace.validate().map_err(bad_request)?;
+    }
+    if let Some(Some(icon)) = &req.machine_icon {
+        local::agent_profiles::validate_icon(icon).map_err(bad_request)?;
     }
     let review_model = req
         .opencode_review_model
@@ -7318,9 +7989,6 @@ async fn set_ui_state(
         if let Some(selection) = selection {
             store.set_preferred_agent(&selection)?;
         }
-        if let Some(autonomy) = req.preferred_autonomy {
-            store.set_preferred_autonomy(autonomy)?;
-        }
         if let Some(failover) = failover {
             store.set_harness_failover(&failover)?;
         }
@@ -7354,6 +8022,12 @@ async fn set_ui_state(
         }
         if let Some(on) = req.run_watching {
             store.set_run_watching(on)?;
+        }
+        if let Some(on) = req.status_for_new_chats {
+            store.set_status_for_new_chats(on)?;
+        }
+        if let Some(icon) = &req.machine_icon {
+            store.set_machine_icon(icon.as_ref())?;
         }
         Ok(Json(json!(store.ui_state()?)))
     })
@@ -7592,15 +8266,12 @@ fn start_pty_with_env(
         command.env("PATH", path);
     }
     local::shell_env::export_to(|key, value| command.env(key, value));
-    for (key, value) in local::shell_env::host_gui_env() {
+    for (key, value) in terminal_env() {
         match value {
             Some(value) => command.env(key, value),
             None => command.env_remove(key),
         }
     }
-    command.env("TERM", "xterm-256color");
-    command.env_remove("NO_COLOR");
-    command.env_remove("FORCE_COLOR");
     if let Some(cwd) = cwd {
         command.cwd(cwd);
     }
@@ -7691,6 +8362,17 @@ fn start_pty_with_env(
         events: event_rx,
         kill: kill_tx,
     })
+}
+
+/// What a terminal's child sees beyond orx's own environment.
+fn terminal_env() -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    let mut env = local::shell_env::host_gui_env();
+    env.extend([
+        ("TERM", Some("xterm-256color".into())),
+        ("NO_COLOR", None),
+        ("FORCE_COLOR", None),
+    ]);
+    env
 }
 
 /// The dashboard's Connect: the engine logs in through its own connection, and each
@@ -8007,9 +8689,13 @@ async fn relay_pty(
 #[serde(rename_all = "camelCase")]
 struct ProjectTerminalReq {
     session_id: Option<String>,
+    /// The page's id for a terminal that outlives its socket; without one (an older page), the
+    /// shell ends with the socket.
+    terminal_id: Option<String>,
 }
 
 async fn project_terminal(
+    State(state): State<AppState>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     Path(id): Path<String>,
@@ -8017,6 +8703,22 @@ async fn project_terminal(
 ) -> Response {
     if let Some(rejected) = reject_cross_origin(&headers) {
         return rejected;
+    }
+    if let Some(terminal_id) = req.terminal_id {
+        if !crate::workspace_state::valid_terminal_id(&terminal_id) {
+            return bad_request(format!("{terminal_id:?} is not a terminal id")).into_response();
+        }
+        let session_id = req
+            .session_id
+            .map(|session| session.trim().to_string())
+            .filter(|session| !session.is_empty());
+        return ws.on_upgrade(move |socket| async move {
+            let shell = interactive_shell();
+            state
+                .terminals
+                .serve(&state, socket, id, session_id, terminal_id, shell)
+                .await
+        });
     }
     let active = Active::new();
     ws.on_upgrade(move |mut socket| async move {
@@ -8051,6 +8753,16 @@ async fn project_terminal(
     })
 }
 
+async fn close_project_terminal(
+    State(state): State<AppState>,
+    Path((project_id, terminal_id)): Path<(String, String)>,
+) -> ApiResult {
+    if !state.terminals.close(&project_id, &terminal_id).await {
+        return Err(not_found("terminal"));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// The session worktree or, without a session, the project clone.
 fn project_terminal_root(project_id: &str, session_id: Option<&str>) -> Result<std::path::PathBuf> {
     let store = Store::open()?;
@@ -8078,7 +8790,7 @@ fn session_checkout_root(
     project: &local::model::LocalProject,
     session_id: &str,
 ) -> std::result::Result<std::path::PathBuf, ApiError> {
-    match local::git::ensure_session_worktree(project, session_id) {
+    match local::git::ensure_session_worktree(store, project, session_id) {
         Ok(dir) => Ok(crate::paths::canonicalize(&dir).unwrap_or(dir)),
         Err(error) => {
             eprintln!("orx up: session worktree unavailable, using the clone: {error}");
@@ -8509,6 +9221,15 @@ async fn reconnect_remote_session(
     Ok(Json(json!(state.remote_sessions.reconnect(&id).await?)))
 }
 
+async fn update_remote_session(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let session = state
+        .remote_sessions
+        .update(&id)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(json!(session)))
+}
+
 async fn disconnect_remote_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -8691,6 +9412,33 @@ async fn remove_found_provider(State(state): State<AppState>, Path(id): Path<Str
             "OpenResearch added this provider. Remove it from its own row in Settings → Agents.",
         ));
     }
+
+    let env_key = state
+        .harnesses
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|(_, payload)| {
+            let opencode = payload["harnesses"]
+                .as_array()?
+                .iter()
+                .find(|h| h["id"] == "opencode")?;
+            let found = opencode["foundProviders"]
+                .as_array()?
+                .iter()
+                .find(|found| found["id"] == id.as_str())?;
+            let from_env = found["sources"]
+                .as_array()?
+                .iter()
+                .any(|source| source == "env");
+            from_env.then(|| found["env"][0].as_str().map(str::to_owned))?
+        });
+    if let Some(var) = env_key {
+        return Err(bad_request(format!(
+            "`{var}` in your environment provides {id}. Remove it there, or turn this provider off."
+        )));
+    }
+
     let key = format!("opencode:{id}");
     tokio::task::spawn_blocking(move || {
         local::harness::opencode::delete_found_provider(&id)?;
@@ -9818,6 +10566,199 @@ fn sidebar_session_json(
     Ok(value)
 }
 
+/// A chat's sidebar card: the session, what it is doing, and its newest run.
+fn sidebar_row_json(
+    store: &Store,
+    session: &StoredChatSession,
+    busy: bool,
+    background: Option<&Value>,
+    catalog: &Value,
+) -> Result<Value> {
+    let mut value = sidebar_session_json(store, session, busy, background, catalog)?;
+    value["lastRun"] = last_run_json(store, &session.id)?;
+    Ok(value)
+}
+
+fn sidebar_totals(store: &Store) -> Result<Value> {
+    Ok(json!({
+        "active": store.count_sidebar_chat_sessions(Some(false))?,
+        "archived": store.count_sidebar_chat_sessions(Some(true))?,
+    }))
+}
+
+/// The chat whose sidebar card a chat event may change.
+fn sidebar_change(name: &str, data: &Value) -> Option<String> {
+    let id = match name {
+        "chat.session" => &data["session"]["id"],
+        "chat.session.deleted" | "chat.busy" | "chat.background" | "chat.branch" => {
+            &data["sessionId"]
+        }
+        // A prompt card opening or being answered can change whether the chat waits on the user.
+        "chat.message"
+            if data["message"]["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "prompt")) =>
+        {
+            &data["sessionId"]
+        }
+        _ => return None,
+    };
+    id.as_str().map(str::to_owned)
+}
+
+/// What a burst of events changed: chats by id, and runs whose chat is looked up with the rest.
+#[derive(Default)]
+struct SidebarChanges {
+    chats: HashSet<String>,
+    runs: HashSet<String>,
+    lagged: bool,
+}
+
+impl SidebarChanges {
+    fn is_empty(&self) -> bool {
+        self.chats.is_empty() && self.runs.is_empty() && !self.lagged
+    }
+
+    fn chat_event(
+        &mut self,
+        event: std::result::Result<(&'static str, Value), broadcast::error::RecvError>,
+    ) -> bool {
+        match event {
+            Ok((name, data)) => self.chats.extend(sidebar_change(name, &data)),
+            Err(broadcast::error::RecvError::Lagged(_)) => self.lagged = true,
+            Err(broadcast::error::RecvError::Closed) => return false,
+        }
+        true
+    }
+
+    fn run_event(
+        &mut self,
+        event: std::result::Result<crate::engine::bus::RunEvent, broadcast::error::RecvError>,
+    ) {
+        match event {
+            Ok(crate::engine::bus::RunEvent::Changed { run_id, .. }) => {
+                self.runs.insert(run_id);
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => self.lagged = true,
+            _ => {}
+        }
+    }
+}
+
+/// Sends the sidebar cards of the chats a burst of events changed, with the sidebar's counts, so a
+/// dashboard updates those rows instead of re-reading its lists. A missed or unreadable change asks dashboards to resync.
+async fn publish_sidebar_rows(
+    state: AppState,
+    mut events: broadcast::Receiver<(&'static str, Value)>,
+    mut runs: broadcast::Receiver<crate::engine::bus::RunEvent>,
+) {
+    loop {
+        let mut changes = SidebarChanges::default();
+        while changes.is_empty() {
+            tokio::select! {
+                event = events.recv() => if !changes.chat_event(event) { return },
+                event = runs.recv() => changes.run_event(event),
+            }
+        }
+        // Coalesces a burst, such as a turn's busy, session and message events, into one read.
+        let window = tokio::time::sleep(crate::config::paced(Duration::from_millis(50)));
+        tokio::pin!(window);
+        loop {
+            tokio::select! {
+                _ = &mut window => break,
+                event = events.recv() => if !changes.chat_event(event) { return },
+                event = runs.recv() => changes.run_event(event),
+            }
+        }
+        // A data-directory move holds the gate until it ends, so cards and resyncs wait for it.
+        let _data_dir_guard = state.data_dir_gate.lock().await;
+        if changes.lagged {
+            state.chat.emit_event("resync.required", json!({}));
+            continue;
+        }
+        let busy = state.chat.busy_sessions().await;
+        let background = match state.chat.waiting_on().await {
+            Ok(background) => background,
+            Err(error) => {
+                eprintln!(
+                    "orx up: could not read chats' background work for the sidebar: {error:#}"
+                );
+                state.chat.emit_event("resync.required", json!({}));
+                continue;
+            }
+        };
+        let catalog = state
+            .harnesses
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, catalog)| catalog.clone())
+            .unwrap_or(Value::Null);
+        let batch = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let store = Store::open()?;
+            let mut chats = changes.chats;
+            for run_id in &changes.runs {
+                chats.extend(store.run_subscribers(run_id)?);
+            }
+            // A delegate's work shows on the cards of the chats above it.
+            let mut climbing: Vec<String> = chats.iter().cloned().collect();
+            while let Some(id) = climbing.pop() {
+                if let Some(parent) = store.delegation(&id)?.parent {
+                    if chats.insert(parent.clone()) {
+                        climbing.push(parent);
+                    }
+                }
+            }
+            let totals = sidebar_totals(&store)?;
+            // The chats a page lists first however old they are, so a card can say where it goes.
+            let live: Vec<&str> = busy
+                .iter()
+                .chain(background.keys())
+                .map(String::as_str)
+                .collect();
+            let at_work: HashSet<String> = store
+                .sidebar_chat_sessions_at_work(None, &live)?
+                .into_iter()
+                .map(|session| session.id)
+                .collect();
+            let cards = chats
+                .into_iter()
+                .map(|id| {
+                    let row = store
+                        .get_sidebar_chat_session(&id)?
+                        .map(|session| {
+                            sidebar_row_json(
+                                &store,
+                                &session,
+                                busy.contains(&session.id),
+                                background.get(&session.id),
+                                &catalog,
+                            )
+                        })
+                        .transpose()?;
+                    Ok(json!({
+                        "sessionId": id,
+                        "session": row,
+                        "atWork": at_work.contains(&id),
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // One event per read, so the counts arrive with every card they include.
+            Ok(json!({ "cards": cards, "totals": totals }))
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|batch| batch);
+        match batch {
+            Ok(batch) => state.chat.emit_event("chat.sidebar", batch),
+            Err(error) => {
+                eprintln!("orx up: could not read changed sidebar rows: {error:#}");
+                state.chat.emit_event("resync.required", json!({}));
+            }
+        }
+    }
+}
+
 /// The newest run a chat launched, for its sidebar card; a run that cannot be shown costs the card a line, not the page.
 fn last_run_json(store: &Store, session_id: &str) -> Result<Value> {
     let Some(run) = store.latest_chat_run(session_id)? else {
@@ -9850,6 +10791,7 @@ fn chat_active_runs_json(store: &Store) -> Result<Value> {
     Ok(json!(rows))
 }
 
+/// Active runs only, as older pages read it; `chat_shown_runs` is the projection that keeps ended ones.
 async fn chat_active_runs() -> ApiResult {
     Ok(Json(chat_active_runs_json(&Store::open()?)?))
 }
@@ -9982,15 +10924,13 @@ async fn list_chat_sessions(
         let sessions: Vec<Value> = sessions
             .iter()
             .map(|session| {
-                let mut value = sidebar_session_json(
+                sidebar_row_json(
                     &store,
                     session,
                     busy.contains(&session.id),
                     background.get(&session.id),
                     &catalog,
-                )?;
-                value["lastRun"] = last_run_json(&store, &session.id)?;
-                Ok(value)
+                )
             })
             .collect::<Result<_>>()?;
         // A folded section still says how many chats it holds, however many pages they run to.
@@ -9998,6 +10938,7 @@ async fn list_chat_sessions(
             "sessions": sessions,
             "next": next,
             "total": store.count_sidebar_chat_sessions(q.archived)?,
+            "totals": sidebar_totals(&store)?,
         })));
     }
     let sessions = match (q.project_id.as_deref(), q.scope.as_deref()) {
@@ -10034,7 +10975,6 @@ struct CreateChatSessionReq {
     #[serde(default)]
     plan_mode: bool,
     reasoning_level: Option<String>,
-    autonomy: Option<Autonomy>,
     /// An agent is creating this chat (`orx agent spawn`), so the user's
     /// sub-agent limits apply to its harness, model and effort.
     #[serde(default)]
@@ -10042,17 +10982,6 @@ struct CreateChatSessionReq {
     /// Sources a draft turned off before its first message.
     #[serde(default)]
     disabled_lit_sources: Option<Vec<String>>,
-}
-
-/// The autonomy a new chat gets when its request names none: its project's, else the last one used.
-fn project_autonomy(store: &Store, project_id: &str) -> Result<String> {
-    let own = store.project_settings(project_id)?.autonomy;
-    let autonomy = own
-        .as_deref()
-        .and_then(Autonomy::from_id)
-        .or(store.ui_state()?.preferred_autonomy)
-        .unwrap_or_default();
-    Ok(autonomy.id().to_string())
 }
 
 async fn selected_chat_model(
@@ -10161,7 +11090,6 @@ fn new_chat_settings(
         permission_mode,
         plan_mode: false,
         reasoning_level,
-        autonomy: Some(preferences.preferred_autonomy.unwrap_or(Autonomy::Agentic)),
         delegated: false,
         disabled_lit_sources: None,
     })
@@ -10175,6 +11103,158 @@ async fn get_chat_session(State(state): State<AppState>, Path(id): Path<String>)
     Ok(Json(
         json!({ "session": state.chat.session_json(&session, busy).await }),
     ))
+}
+
+async fn chat_report(Path(id): Path<String>) -> ApiResult {
+    blocking_api(move || {
+        let store = Store::open()?;
+        store
+            .get_chat_session(&id)?
+            .ok_or_else(|| not_found("chat session"))?;
+        Ok(Json(crate::engine::watch::report::report_json(
+            &store, &id,
+        )?))
+    })
+    .await
+}
+
+/// Retry: the error goes at once, and the report is due as at a milestone, updating once the gap
+/// since its last update has passed.
+async fn refresh_chat_report(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    blocking_api(move || {
+        let store = Store::open()?;
+        let chat = store
+            .get_chat_session(&id)?
+            .ok_or_else(|| not_found("chat session"))?;
+        crate::engine::watch::report::retry(&state.chat, &store, &chat)?
+            .map(Json)
+            .map_err(|why| ApiError(StatusCode::CONFLICT, why))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ReportReadReq {
+    version: i64,
+}
+
+/// The user marks the version of the status they read.
+async fn mark_chat_report_read(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReportReadReq>,
+) -> ApiResult {
+    blocking_api(move || {
+        let store = Store::open()?;
+        store
+            .get_chat_session(&id)?
+            .ok_or_else(|| not_found("chat session"))?;
+        crate::engine::watch::report::mark_read(&state.chat, &store, &id, req.version)?
+            .map(Json)
+            .map_err(|why| ApiError(StatusCode::CONFLICT, why))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ReportEnabledReq {
+    enabled: bool,
+}
+
+/// The user turns this chat's status report on or off.
+async fn set_chat_report_enabled(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReportEnabledReq>,
+) -> ApiResult {
+    blocking_api(move || {
+        let store = Store::open()?;
+        let chat = store
+            .get_chat_session(&id)?
+            .ok_or_else(|| not_found("chat session"))?;
+        crate::engine::watch::report::set_enabled(&state.chat, &store, &chat, req.enabled)?
+            .map(Json)
+            .map_err(|why| ApiError(StatusCode::CONFLICT, why))
+    })
+    .await
+}
+
+/// The models this chat's report and run watching can be picked to run on, the most suitable first.
+async fn chat_report_models(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let catalog = harnesses_payload(&state, &HarnessQuery::default()).await;
+    blocking_api(move || {
+        let store = Store::open()?;
+        store
+            .get_chat_session(&id)?
+            .ok_or_else(|| not_found("chat session"))?;
+        let models: Vec<Value> = report_routes(&store, &catalog)?
+            .iter()
+            .map(|route| json!({"harness": route.harness, "profile": route.profile, "model": route.model}))
+            .collect();
+        Ok(Json(json!({ "models": models })))
+    })
+    .await
+}
+
+/// The models a chat's report and run watching can run on, as `catalog` offers them.
+fn report_routes(
+    store: &Store,
+    catalog: &Value,
+) -> std::result::Result<Vec<crate::engine::watch::WatchRoute>, ApiError> {
+    crate::engine::watch::watch_routes(catalog, &store.ui_state()?)?.ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "orx is still reading which models your agents offer. Try again in a moment.".into(),
+        )
+    })
+}
+
+#[derive(Deserialize)]
+struct ReportModelReq {
+    #[serde(default)]
+    same: bool,
+    harness: Option<String>,
+    profile: Option<String>,
+    model: Option<String>,
+}
+
+/// The user picks the model this chat's report and run watching run on: its own, or one of
+/// [`chat_report_models`].
+async fn set_chat_report_model(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReportModelReq>,
+) -> ApiResult {
+    let pick = match (req.same, req.harness, req.model) {
+        (true, None, None) => None,
+        (false, Some(harness), Some(model)) => Some(crate::engine::watch::route_id(
+            &harness,
+            req.profile.as_deref(),
+            &model,
+        )),
+        _ => {
+            return Err(bad_request(
+                "Send either `same: true` or a `harness` and `model`.",
+            ))
+        }
+    };
+    let catalog = harnesses_payload(&state, &HarnessQuery::default()).await;
+    blocking_api(move || {
+        let store = Store::open()?;
+        let chat = store
+            .get_chat_session(&id)?
+            .ok_or_else(|| not_found("chat session"))?;
+        let routes = report_routes(&store, &catalog)?;
+        crate::engine::watch::check_pick(&chat, pick.as_deref(), &routes).map_err(bad_request)?;
+        store.set_chat_watch_route(&chat.id, pick.as_deref())?;
+        crate::engine::watch::remember_routes(&catalog);
+        Ok(Json(crate::engine::watch::report::picked_model(
+            &state.chat,
+            &store,
+            &chat.id,
+        )?))
+    })
+    .await
 }
 
 async fn chat_session_experiments(Path(id): Path<String>) -> ApiResult {
@@ -10249,9 +11329,6 @@ async fn create_chat_session(
         let explicit_harness = req.harness.is_some();
         if !explicit_harness {
             let project = store.project_settings(&req.project_id)?;
-            if let Some(autonomy) = project.autonomy.as_deref().and_then(Autonomy::from_id) {
-                preferences.preferred_autonomy = Some(autonomy);
-            }
             let pinned = project.agent;
             let from_project = pinned.is_some();
             if pinned.is_some() {
@@ -10294,7 +11371,7 @@ async fn create_chat_session(
         .map(project_settings::lit_sources)
         .transpose()
         .map_err(bad_request)?;
-    let session = build_chat_session(&store, &catalog, req)?;
+    let session = build_chat_session(&catalog, req)?;
     store.create_chat_session(&session)?;
     if let Some(disabled) = &disabled_lit_sources {
         store.set_chat_lit_sources(&session.id, Some(disabled))?;
@@ -10307,8 +11384,7 @@ async fn create_chat_session(
 }
 
 /// Fit an agent-created chat to the user's sub-agent limits. A harness the
-/// limits switch to starts from its own defaults; only the autonomy carries
-/// over from New Chat, as with `orx agent spawn --harness`.
+/// limits switch to starts from its own defaults, as with `orx agent spawn --harness`.
 fn apply_delegation_policy(
     policy: &crate::local::delegation::DelegationPolicy,
     mut req: CreateChatSessionReq,
@@ -10344,9 +11420,6 @@ fn apply_delegation_policy(
         req.service_tier = None;
         req.permission_mode = None;
         req.plan_mode = false;
-        req.autonomy = req.autonomy.or(Some(
-            preferences.preferred_autonomy.unwrap_or(Autonomy::Agentic),
-        ));
     }
     req.harness = Some(decision.harness);
     req.model = decision.model;
@@ -10357,7 +11430,6 @@ fn apply_delegation_policy(
 /// Validate a new chat's settings against its harness and resolve its model.
 /// Shared by fresh chats and harness handoffs; the caller inserts the row.
 fn build_chat_session(
-    store: &Store,
     catalog: &Value,
     req: CreateChatSessionReq,
 ) -> std::result::Result<StoredChatSession, ApiError> {
@@ -10410,10 +11482,6 @@ fn build_chat_session(
         requested.as_deref(),
     )
     .map_err(bad_request)?;
-    let autonomy = match req.autonomy {
-        Some(autonomy) => autonomy.id().to_string(),
-        None => project_autonomy(store, &req.project_id)?,
-    };
     Ok(StoredChatSession {
         profile_id: req.profile,
         id: format!("chat_{}", uuid::Uuid::new_v4()),
@@ -10433,7 +11501,6 @@ fn build_chat_session(
         context_usage_json: None,
         bootstrap_context: None,
         goal: None,
-        autonomy: Some(autonomy),
         active_leaf_id: None,
         side_parent_session_id: None,
         side_parent_leaf_id: None,
@@ -10544,8 +11611,21 @@ async fn import_native_chat(
     ))
 }
 
-async fn open_side_chat(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+#[derive(Deserialize)]
+struct OpenSideChatReq {
+    /// Absent, the side chat starts on the parent's agent.
+    agent: Option<crate::store::StoredAgentSelection>,
+}
+
+async fn open_side_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<OpenSideChatReq>,
+) -> ApiResult {
     reject_if_moving(&state)?;
+    if let Some(agent) = &req.agent {
+        check_agent(agent)?;
+    }
     let parent = Store::open()?
         .get_chat_session(&id)?
         .ok_or_else(|| not_found("chat session"))?;
@@ -10557,13 +11637,17 @@ async fn open_side_chat(State(state): State<AppState>, Path(id): Path<String>) -
         .admit(&parent.project_id)
         .ok_or_else(|| bad_request("project deletion is in progress"))?;
     harnesses_payload(&state, &HarnessQuery::default()).await;
-    let session = state.chat.open_side_chat(&parent).await.map_err(|error| {
-        if error.is::<local::harness::ModelSelectionError>() {
-            bad_request(error)
-        } else {
-            ApiError::from(error)
-        }
-    })?;
+    let session = state
+        .chat
+        .open_side_chat(&parent, req.agent)
+        .await
+        .map_err(|error| {
+            if error.is::<local::harness::ModelSelectionError>() {
+                bad_request(error)
+            } else {
+                ApiError::from(error)
+            }
+        })?;
     Ok(Json(
         json!({ "session": state.chat.session_json(&session, false).await }),
     ))
@@ -10605,7 +11689,6 @@ async fn handoff_chat_session(
         .ok_or_else(|| bad_request("project deletion is in progress"))?;
     let catalog = harnesses_payload(&state, &HarnessQuery::default()).await;
     let session = build_chat_session(
-        &Store::open()?,
         &catalog,
         CreateChatSessionReq {
             profile: None,
@@ -10616,7 +11699,6 @@ async fn handoff_chat_session(
             permission_mode: req.permission_mode,
             plan_mode: false,
             reasoning_level: req.reasoning_level,
-            autonomy: parent.autonomy.as_deref().and_then(Autonomy::from_id),
             delegated: false,
             disabled_lit_sources: None,
         },
@@ -10690,7 +11772,8 @@ struct UpdateChatSessionReq {
     /// Present-and-null clears the goal, which is why it is doubly wrapped.
     #[serde(default, deserialize_with = "present_nullable_string")]
     goal: Option<Option<String>>,
-    autonomy: Option<Autonomy>,
+    /// Sent alone by older dashboards; accepted and ignored.
+    autonomy: Option<serde::de::IgnoredAny>,
     /// `false` keeps a delegate for the user: see `release_delegate`.
     notify_parent: Option<bool>,
 }
@@ -10785,6 +11868,33 @@ async fn set_chat_configuration(
     ))
 }
 
+/// Rejects an agent selection whose account, permission mode or speed doesn't belong to its agent.
+fn check_agent(agent: &crate::store::StoredAgentSelection) -> Result<(), ApiError> {
+    if !local::harness::is_chat_harness(&agent.harness) {
+        return Err(bad_request("Choose an available agent"));
+    }
+    if let Some(profile) = &agent.profile {
+        local::agent_profiles::home(profile, &agent.harness).map_err(bad_request)?;
+    }
+    if agent
+        .permission_mode
+        .as_deref()
+        .is_some_and(|mode| local::harness::permission_mode_for(&agent.harness, mode).is_none())
+    {
+        return Err(bad_request(
+            "invalid permission mode for the selected agent",
+        ));
+    }
+    if agent
+        .service_tier
+        .as_deref()
+        .is_some_and(|tier| local::harness::service_tier_for(&agent.harness, tier).is_none())
+    {
+        return Err(bad_request("invalid speed for the selected agent"));
+    }
+    Ok(())
+}
+
 async fn update_chat_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -10799,9 +11909,6 @@ async fn update_chat_session(
             agent
         } else {
             let harness = req.harness.unwrap_or_else(|| current.harness.clone());
-            if !local::harness::is_chat_harness(&harness) {
-                return Err(bad_request("Choose an available agent"));
-            }
             let same_harness = harness == current.harness;
             let profile = req.profile.unwrap_or_else(|| {
                 if same_harness {
@@ -10844,9 +11951,7 @@ async fn update_chat_session(
                 }),
             }
         };
-        if let Some(profile) = &selection.profile {
-            local::agent_profiles::home(profile, &selection.harness).map_err(bad_request)?;
-        }
+        check_agent(&selection)?;
         let catalog = harnesses_payload(&state, &HarnessQuery::default()).await;
         selection.model = local::harness::selected_model(
             &catalog,
@@ -10855,36 +11960,9 @@ async fn update_chat_session(
             selection.model.as_deref(),
         )
         .map_err(bad_request)?;
-        if selection.permission_mode.as_deref().is_some_and(|mode| {
-            local::harness::permission_mode_for(&selection.harness, mode).is_none()
-        }) {
-            return Err(bad_request(
-                "invalid permission mode for the selected agent",
-            ));
-        }
-        if selection.service_tier.as_deref().is_some_and(|tier| {
-            local::harness::service_tier_for(&selection.harness, tier).is_none()
-        }) {
-            return Err(bad_request("invalid speed for the selected agent"));
-        }
-        let window = catalog["harnesses"]
-            .as_array()
-            .and_then(|entries| {
-                entries.iter().find(|entry| {
-                    entry["id"].as_str() == Some(&selection.harness)
-                        && entry["profile"]["id"].as_str() == selection.profile.as_deref()
-                })
-            })
-            .and_then(|entry| entry["models"].as_array())
-            .and_then(|models| {
-                models
-                    .iter()
-                    .find(|model| model["id"].as_str() == selection.model.as_deref())
-            })
-            .and_then(|model| model["contextWindow"].as_u64());
         state
             .chat
-            .set_agent(&id, selection, window)
+            .set_agent(&id, selection)
             .await
             .map_err(bad_request)?
     } else if let Some(title) = req.title {
@@ -10937,16 +12015,22 @@ async fn update_chat_session(
             .set_permission_mode(&id, &permission_mode)
             .await?
             .ok_or_else(|| not_found("chat session"))?
-    } else if let Some(autonomy) = req.autonomy {
-        state
-            .chat
-            .set_autonomy(&id, autonomy)
-            .await?
+    } else if req.autonomy.is_some() {
+        Store::open()?
+            .get_chat_session(&id)?
             .ok_or_else(|| not_found("chat session"))?
     } else if req.notify_parent == Some(false) {
-        let session = local::chat::delegation::release_delegate(&Store::open()?, &id)?
+        let store = Store::open()?;
+        let parent = store.delegation(&id)?.parent;
+        let session = local::chat::delegation::release_delegate(&store, &id)?
             .ok_or_else(|| not_found("chat session"))?;
         state.chat.emit_session(Some(session.clone())).await;
+        // The chat it worked for no longer waits on it.
+        if let Some(parent) = parent {
+            state
+                .chat
+                .emit_event("chat.background", json!({ "sessionId": parent }));
+        }
         session
     } else {
         return Err(bad_request("nothing to update"));
@@ -11064,6 +12148,13 @@ struct SendChatReq {
 }
 
 #[derive(Deserialize)]
+struct TakeOverChatReq {
+    agent: crate::store::StoredAgentSelection,
+    #[serde(flatten)]
+    message: SendChatReq,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum SendMode {
     Steer,
@@ -11140,6 +12231,25 @@ async fn send_chat_message(
     Path(id): Path<String>,
     Json(req): Json<SendChatReq>,
 ) -> ApiResult {
+    submit_chat_message(state, id, req, None).await
+}
+
+/// Another agent takes the chat over: the running turn stops and this message
+/// runs next on that agent, whatever `mode` says.
+async fn take_over_chat(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TakeOverChatReq>,
+) -> ApiResult {
+    submit_chat_message(state, id, req.message, Some(req.agent)).await
+}
+
+async fn submit_chat_message(
+    state: AppState,
+    id: String,
+    req: SendChatReq,
+    agent: Option<crate::store::StoredAgentSelection>,
+) -> ApiResult {
     reject_if_stopping(&state)?;
     reject_if_moving(&state)?;
     let store = Store::open()?;
@@ -11149,8 +12259,11 @@ async fn send_chat_message(
     let project = store
         .get_local_project(&session.project_id)?
         .ok_or_else(|| not_found("project"))?;
-    let harness = session.harness;
-    let autonomy = local::autonomy::Autonomy::from_stored(session.autonomy.as_deref());
+    let takeover = agent
+        .filter(|agent| agent.harness != session.harness || agent.profile != session.profile_id);
+    let harness = takeover
+        .as_ref()
+        .map_or(session.harness, |agent| agent.harness.clone());
     let slash_skills = local::chat::builtin_slash_skill_names(&project, &req.text);
     let text = req.text.trim().to_string();
     let annotations = req
@@ -11171,8 +12284,41 @@ async fn send_chat_message(
         plan_revision: None,
         reasoning_level: req.reasoning_level,
     };
+    let conflict_or = |error: anyhow::Error| {
+        if local::chat::is_client_turn_conflict(&error) {
+            ApiError(StatusCode::CONFLICT, error.to_string())
+        } else {
+            ApiError::from(error)
+        }
+    };
     // The turn runs in the background; progress streams over /api/events.
-    let (response, capture_message) = if matches!(req.mode, Some(SendMode::Steer)) {
+    let (response, capture_message) = if let Some(mut agent) = takeover {
+        check_agent(&agent)?;
+        local::chat::refuse_acp_switch(&store, &id, &agent.harness).map_err(bad_request)?;
+        let catalog = harnesses_payload(&state, &HarnessQuery::default()).await;
+        agent.model = local::harness::selected_model(
+            &catalog,
+            &agent.harness,
+            agent.profile.as_deref(),
+            agent.model.as_deref(),
+        )
+        .map_err(bad_request)?;
+        let result = state
+            .chat
+            .take_over(
+                &id,
+                agent,
+                text,
+                overrides,
+                req.images,
+                annotations,
+                req.client_turn_id,
+            )
+            .await
+            .map_err(conflict_or)?;
+        let capture = !result.existing;
+        (json!({ "ok": true, "turn": result }), capture)
+    } else if matches!(req.mode, Some(SendMode::Steer)) {
         let result = state
             .chat
             .steer_message(
@@ -11185,14 +12331,8 @@ async fn send_chat_message(
                 None,
             )
             .await
-            .map_err(|error| {
-                if local::chat::is_client_turn_conflict(&error) {
-                    ApiError(StatusCode::CONFLICT, error.to_string())
-                } else {
-                    // A failure can occur after the message was admitted.
-                    ApiError::from(error)
-                }
-            })?;
+            // A failure can occur after the message was admitted.
+            .map_err(conflict_or)?;
         match result {
             Some(turn) => {
                 let capture = !turn.existing;
@@ -11213,18 +12353,12 @@ async fn send_chat_message(
                 None,
             )
             .await
-            .map_err(|error| {
-                if local::chat::is_client_turn_conflict(&error) {
-                    ApiError(StatusCode::CONFLICT, error.to_string())
-                } else {
-                    ApiError::from(error)
-                }
-            })?;
+            .map_err(conflict_or)?;
         let capture = !result.existing;
         (json!({ "ok": true, "turn": result }), capture)
     };
     if capture_message {
-        crate::telemetry::capture_chat_message_sent(&harness, autonomy);
+        crate::telemetry::capture_chat_message_sent(&harness);
         for skill in slash_skills {
             crate::telemetry::capture_skill_invoked(skill, "slash", Some(&harness));
         }
@@ -11322,8 +12456,7 @@ async fn fork_chat_turn(
             .get_local_project(&session.project_id)?
             .ok_or_else(|| not_found("project"))?;
         let skills = local::chat::builtin_slash_skill_names(&project, text);
-        let autonomy = local::autonomy::Autonomy::from_stored(session.autonomy.as_deref());
-        Some((session.harness, autonomy, skills))
+        Some((session.harness, skills))
     } else {
         None
     };
@@ -11338,8 +12471,8 @@ async fn fork_chat_turn(
         .await
         .map_err(bad_request)?;
     if started {
-        if let Some((harness, autonomy, skills)) = invocation {
-            crate::telemetry::capture_chat_message_sent(&harness, autonomy);
+        if let Some((harness, skills)) = invocation {
+            crate::telemetry::capture_chat_message_sent(&harness);
             for skill in skills {
                 crate::telemetry::capture_skill_invoked(skill, "slash", Some(&harness));
             }
@@ -11369,22 +12502,17 @@ async fn select_chat_branch(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Raw bytes of a chat attachment, by bare file name.
+/// Raw bytes of a chat attachment, by its server-minted file name.
 async fn chat_attachment(
     Path(name): Path<String>,
     method: Method,
     headers: HeaderMap,
 ) -> std::result::Result<Response, ApiError> {
-    // Names are server-minted (att-<uuid>__<name>[.<ext>]); anything else is rejected.
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        || name.contains("..")
-    {
+    if !local::chat::stays_in_attachments_dir(&name) {
         return Err(bad_request("invalid attachment name"));
     }
     let (type_path, file) = tokio::task::spawn_blocking(move || {
-        let path = local::chat::attachments_dir()?.join(&name);
+        let path = local::chat::attachment_path(&local::chat::attachments_dir()?, &name);
         let file = std::fs::File::open(&path).map_err(|_| not_found("attachment"))?;
         let metadata = file.metadata().map_err(|_| not_found("attachment"))?;
         if !metadata.is_file() {
@@ -11409,6 +12537,25 @@ async fn chat_attachment(
 
 async fn interrupt_chat(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     state.chat.interrupt_by_user(&id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct LimitTimerReq {
+    stopped: bool,
+}
+
+/// Stops the chat's wait for its account's usage reset, or starts it again.
+async fn set_chat_limit_timer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<LimitTimerReq>,
+) -> ApiResult {
+    reject_if_stopping(&state)?;
+    Store::open()?
+        .get_chat_session(&id)?
+        .ok_or_else(|| not_found("chat session"))?;
+    state.chat.set_limit_timer(&id, req.stopped).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -11506,6 +12653,23 @@ async fn retry_queued_chat(
     Ok(Json(json!({ "ok": true, "retried": retried })))
 }
 
+/// Promote one parked queued message into the running turn as a live steer.
+async fn steer_queued_chat(
+    State(state): State<AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+) -> ApiResult {
+    reject_if_stopping(&state)?;
+    reject_if_moving(&state)?;
+    match state.chat.steer_queued(&id, &item_id).await? {
+        local::chat::SteerQueuedOutcome::Steered => {
+            Ok(Json(json!({ "ok": true, "steered": true })))
+        }
+        local::chat::SteerQueuedOutcome::Conflict(reason) => {
+            Err(ApiError(StatusCode::CONFLICT, reason.into()))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RespondReq {
@@ -11568,7 +12732,13 @@ async fn bridge_permission(
 ) -> ApiResult {
     let decision = state
         .chat
-        .request_permission(&req.session_id, &req.token, &req.tool_name, req.tool_input)
+        .request_permission(
+            &req.session_id,
+            &req.token,
+            &req.tool_name,
+            req.tool_input,
+            req.tool_use_id.as_deref(),
+        )
         .await
         .map_err(bad_request)?;
     Ok(Json(serde_json::to_value(decision).map_err(bad_request)?))
@@ -11582,6 +12752,8 @@ struct BridgePermissionReq {
     tool_name: String,
     #[serde(default)]
     tool_input: Value,
+    #[serde(default)]
+    tool_use_id: Option<String>,
 }
 
 // --- agent ----------------------------------------------------------------
@@ -12060,11 +13232,111 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn saving_instructions_over_a_newer_file_is_a_conflict_that_names_it() {
+        let read = || async {
+            let Json(body) = get_instructions().await.unwrap();
+            body
+        };
+        let save = |content: &str, base: &Value| {
+            save_instructions(Json(SaveInstructionsReq {
+                content: content.into(),
+                base_version: base.as_str().unwrap().into(),
+            }))
+        };
+        let empty = read().await;
+        assert_eq!(empty["content"], "");
+        let saved = save("Name runs after the idea.", &empty["version"])
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(read().await["content"], "Name runs after the idea.");
+
+        let stale = save("Mine.", &empty["version"]).await.unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(stale.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "fileChanged");
+        assert_eq!(body["currentVersion"], read().await["version"]);
+        assert_eq!(read().await["content"], "Name runs after the idea.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_servers_secrets_and_port_outlive_it_only_while_a_kept_agent_does() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let first = Lineage::fresh(4321);
+            first.record().unwrap();
+            assert!(Lineage::inherited().unwrap().is_none());
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(Lineage::path())
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+
+            let command = crate::process::command("cat");
+            let kept = crate::keep::spawn(crate::keep::Keep {
+                command: &command,
+                io: crate::keep::Io::Pipes { stderr: None },
+                retain: crate::keep::LOSSLESS,
+                owner: crate::keep::Owner::Agent {
+                    harness: "codex".into(),
+                    session_id: "chat".into(),
+                    state: Value::Null,
+                }
+                .to_value(),
+            })
+            .await
+            .unwrap();
+            let inherited = Lineage::inherited().unwrap().unwrap();
+            assert_eq!(
+                (inherited.token, inherited.agent_key, inherited.port),
+                (first.token, first.agent_key, 4321)
+            );
+
+            // Unknown is not absent: a damaged record leaves the agent to the user, not stopped.
+            std::fs::write(Lineage::path(), b"{").unwrap();
+            let Err(damaged) = Lineage::inherited() else {
+                panic!("a damaged lineage was read as valid");
+            };
+            let damaged = damaged.to_string();
+            assert!(damaged.contains("lineage.json"), "{damaged}");
+            std::fs::remove_file(Lineage::path()).unwrap();
+            assert!(Lineage::inherited().unwrap().is_none());
+
+            kept.handle().stop(Duration::from_secs(10)).await.unwrap();
+            let id = kept.handle().id().to_string();
+            let stopped =
+                async {
+                    while crate::keep::entries().unwrap().iter().any(|entry| {
+                        entry.id == id && entry.liveness == crate::keep::Liveness::Alive
+                    }) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                };
+            tokio::time::timeout(Duration::from_secs(10), stopped)
+                .await
+                .unwrap();
+            assert!(Lineage::inherited().unwrap().is_none());
+        });
+    }
+
+    #[tokio::test]
     async fn shown_runs_reports_a_busy_database_without_blocking_the_worker() {
         if !crate::config::in_test_child(&[]) {
             return;
         }
         let store = Store::open().unwrap();
+        crate::store::tests::set_up_by_another_build(store.data_dir());
         let writer = store.begin_immediate().unwrap();
         let start = std::time::Instant::now();
         let request = chat_shown_runs(Query(ChatShownRunsQuery::default()));
@@ -12092,13 +13364,17 @@ mod tests {
             .unwrap()
             .create_local_project(&crate::store::tests::local_project_fixture(&project))
             .unwrap();
+        let state = test_state();
         let set = |value: Option<&str>, description: Option<&str>, project_id: Option<&str>| {
-            set_env_var(Json(SetEnvVarReq {
-                key: key.clone(),
-                value: value.map(str::to_string),
-                description: description.map(str::to_string),
-                project_id: project_id.map(str::to_string),
-            }))
+            set_env_var(
+                State(state.clone()),
+                Json(SetEnvVarReq {
+                    key: key.clone(),
+                    value: value.map(str::to_string),
+                    description: description.map(str::to_string),
+                    project_id: project_id.map(str::to_string),
+                }),
+            )
         };
         let row = |body: &Value, list: &str| {
             body[list]
@@ -12145,6 +13421,7 @@ mod tests {
         assert!(row(&body, "vars").is_some() && row(&body, "projectVars").is_some());
 
         let Json(body) = delete_env_var(
+            State(state.clone()),
             Path(key.clone()),
             Query(EnvQuery {
                 project_id: Some(project.clone()),
@@ -12157,9 +13434,13 @@ mod tests {
             row(&body, "vars").is_some(),
             "deleting the project's copy keeps every project's"
         );
-        let Json(body) = delete_env_var(Path(key.clone()), Query(EnvQuery { project_id: None }))
-            .await
-            .unwrap();
+        let Json(body) = delete_env_var(
+            State(state),
+            Path(key.clone()),
+            Query(EnvQuery { project_id: None }),
+        )
+        .await
+        .unwrap();
         assert!(row(&body, "vars").is_none());
         assert!(!Store::open()
             .unwrap()
@@ -12513,7 +13794,6 @@ mod tests {
             context_usage_json: None,
             bootstrap_context: None,
             goal: None,
-            autonomy: None,
             active_leaf_id: None,
             side_parent_session_id: None,
             side_parent_leaf_id: None,
@@ -12579,7 +13859,6 @@ mod tests {
             tour_completed: true,
             workspace: None,
             harness_failover: Default::default(),
-            preferred_autonomy: Some(Autonomy::Copilot),
             nested_delegation: false,
             delegate_full_access: true,
             opencode_free_models: true,
@@ -12594,6 +13873,8 @@ mod tests {
             run_watching: true,
             seen_nudges: Vec::new(),
             created_at: None,
+            status_for_new_chats: true,
+            machine_icon: None,
             preferred_agent: Some(StoredAgentSelection {
                 profile: None,
                 harness: "codex".into(),
@@ -12613,7 +13894,6 @@ mod tests {
         assert_eq!(req.reasoning_level.as_deref(), Some("default"));
         assert!(req.service_tier.is_none());
         assert_eq!(req.permission_mode.as_deref(), Some("full-access"));
-        assert_eq!(req.autonomy, Some(Autonomy::Copilot));
         assert!(!req.plan_mode);
     }
 
@@ -12624,7 +13904,6 @@ mod tests {
             tour_completed: false,
             workspace: None,
             harness_failover: Default::default(),
-            preferred_autonomy: None,
             preferred_agent: None,
             nested_delegation: false,
             delegate_full_access: true,
@@ -12640,6 +13919,8 @@ mod tests {
             run_watching: true,
             seen_nudges: Vec::new(),
             created_at: None,
+            status_for_new_chats: true,
+            machine_icon: None,
         };
         let catalog = json!({"harnesses": [{"id":"claude-code", "agentReady":true,"defaultModel":"opus",
             "models":[{"id":"opus"}], "options":{"defaultPermissionMode":"plan", "reasoningLevels":[{"id":"default"}]}}]});
@@ -12647,7 +13928,6 @@ mod tests {
         assert_eq!(req.harness.as_deref(), Some("claude-code"));
         assert_eq!(req.model.as_deref(), Some("opus"));
         assert_eq!(req.permission_mode.as_deref(), Some("plan"));
-        assert_eq!(req.autonomy, Some(Autonomy::Agentic));
         preferences.preferred_agent = Some(StoredAgentSelection {
             profile: None,
             harness: "claude-code".into(),
@@ -12686,7 +13966,6 @@ mod tests {
                 reasoning_level: None,
             }),
             workspace: None,
-            preferred_autonomy: None,
             harness_failover: Default::default(),
             nested_delegation: false,
             delegate_full_access: true,
@@ -12702,6 +13981,8 @@ mod tests {
             run_watching: true,
             seen_nudges: Vec::new(),
             created_at: None,
+            status_for_new_chats: true,
+            machine_icon: None,
         };
         let catalog = json!({"harnesses":[
             {"id":"codex", "agentReady":true, "models":[], "options":{}},
@@ -12846,6 +14127,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_approval_or_agent_wait_does_not_hold_off_a_restart() {
+        use tower::ServiceExt;
+
+        let _guard = ACTIVE_TEST_LOCK.lock().await;
+        let app = Router::new()
+            .route(
+                "/api/internal/permissions",
+                post(std::future::pending::<()>),
+            )
+            .route("/api/internal/mcp", post(std::future::pending::<()>))
+            .route("/api/other", post(std::future::pending::<()>))
+            .layer(middleware::from_fn(track_active));
+        let call = |name: &str| {
+            json!({ "sessionId": "chat", "token": "t", "method": "tools/call", "params": { "name": name } })
+                .to_string()
+        };
+        for (path, body, counted) in [
+            ("/api/internal/permissions", String::new(), 0),
+            ("/api/internal/mcp", call("wait"), 0),
+            ("/api/internal/mcp", call("delegate"), 1),
+            ("/api/other", String::new(), 1),
+        ] {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(axum::body::Body::from(body.clone()))
+                .unwrap();
+            let mut held = Box::pin(app.clone().oneshot(request));
+            for _ in 0..10 {
+                assert!(futures::poll!(&mut held).is_pending());
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(ACTIVE.load(Ordering::SeqCst), counted, "{path} {body}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_streaming_response_stays_active_until_its_body_is_sent() {
         let _guard = ACTIVE_TEST_LOCK.lock().await;
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -12959,7 +14277,6 @@ mod tests {
                 tour_completed: Some(true),
                 preferred_agent: None,
                 workspace: Some(invalid),
-                preferred_autonomy: None,
                 harness_failover: None,
                 nested_delegation: None,
                 delegate_full_access: None,
@@ -12973,6 +14290,8 @@ mod tests {
                 model_sightings: None,
                 run_banner: None,
                 run_watching: None,
+                status_for_new_chats: None,
+                machine_icon: None,
                 seen_nudges: None,
             }),
         )
@@ -13834,7 +15153,7 @@ mod tests {
         }
     }
 
-    fn test_state() -> AppState {
+    pub(super) fn test_state() -> AppState {
         let agent = Arc::new(AgentHost::new(None));
         let codex = Arc::new(local::codex::CodexHost::new());
         let claude = Arc::new(local::claude::ClaudeHost::new());
@@ -13857,10 +15176,379 @@ mod tests {
             stopping: Default::default(),
             dashboard_locks: Default::default(),
             restart: Default::default(),
+            app_window: false,
             reopen: Default::default(),
             trackio: Default::default(),
             opencode_signins: Arc::default(),
+            terminals: Arc::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn sidebar_cards_follow_a_chat_marked_done_and_its_runs() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let state = test_state();
+        let _store = Store::open().unwrap();
+        rusqlite::Connection::open(crate::store::data_dir().join("orx.db"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO local_projects (id, name, slug, github_owner, github_repo, repo_path, created_at, updated_at)
+                 VALUES ('p', 'Project', 'p', '', '', '/unused', 1, 1);
+                 INSERT INTO chat_sessions (id, project_id, harness, created_at, updated_at)
+                 VALUES ('finished', 'p', 'codex', 1, 1), ('open', 'p', 'codex', 1, 2), ('helper', 'p', 'codex', 1, 3);
+                 INSERT INTO chat_delegates (session_id, parent_session_id, may_delegate, created_at)
+                 VALUES ('helper', 'open', 0, 1);
+                 INSERT INTO local_experiments (id, project_id, slug, branch_name, run_command, created_at, updated_at)
+                 VALUES ('exp-1', 'p', 'exp-1', 'main', '', 5, 5), ('exp-2', 'p', 'exp-2', 'main', '', 4, 4);
+                 INSERT INTO runs (id, experiment_id, project_id, status, backend_json, created_at, updated_at, chat_session_id)
+                 VALUES ('run-1', 'exp-1', 'p', 'running', '{}', 5, 5, 'open'),
+                        ('run-2', 'exp-2', 'p', 'done', '{}', 6, 6, 'open');",
+            )
+            .unwrap();
+        let (runs, runs_rx) = broadcast::channel(16);
+        let mut events = state.chat.subscribe();
+        tokio::spawn(publish_sidebar_rows(
+            state.clone(),
+            state.chat.subscribe(),
+            runs_rx,
+        ));
+        let mut next_batch = async || loop {
+            let (name, data) = events.recv().await.unwrap();
+            if name == "chat.sidebar" {
+                return data;
+            }
+        };
+        let card = |batch: &Value, id: &str| {
+            batch["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["sessionId"] == id)
+                .cloned()
+                .unwrap()
+        };
+
+        let page = list_chat_sessions(
+            State(state.clone()),
+            Query(serde_json::from_value(json!({"scope": "sidebar", "archived": false})).unwrap()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(page["totals"], json!({"active": 2, "archived": 0}));
+
+        let _ = update_chat_session(
+            State(state.clone()),
+            Path("finished".into()),
+            Json(serde_json::from_value(json!({"archived": true})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let batch = next_batch().await;
+        assert_eq!(card(&batch, "finished")["session"]["archived"], true);
+        assert_eq!(batch["totals"], json!({"active": 1, "archived": 1}));
+
+        // A delegate has no card of its own; its work shows on the card of the chat it works for.
+        state
+            .chat
+            .emit_event("chat.busy", json!({"sessionId": "helper", "busy": false}));
+        let batch = next_batch().await;
+        assert!(card(&batch, "helper")["session"].is_null());
+        assert_eq!(card(&batch, "open")["session"]["id"], "open");
+
+        runs.send(crate::engine::bus::RunEvent::Changed {
+            run_id: "run-1".into(),
+            phase: crate::engine::Phase::Running,
+            contact: crate::store::Contact::Live,
+            cancelling: false,
+        })
+        .unwrap();
+        let batch = next_batch().await;
+        assert_eq!(card(&batch, "open")["session"]["lastRun"]["id"], "run-2");
+        assert_eq!(card(&batch, "open")["atWork"], true);
+
+        // Deleting an experiment takes its finished run off the card.
+        let _ = delete_experiment(State(state.clone()), Path("exp-2".into()))
+            .await
+            .unwrap();
+        let batch = next_batch().await;
+        assert_eq!(card(&batch, "open")["session"]["lastRun"]["id"], "run-1");
+    }
+
+    #[tokio::test]
+    async fn report_routes_answer_for_known_chats_and_say_why_they_refuse() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let state = test_state();
+        let store = Store::open().unwrap();
+        let unknown = chat_report(Path("missing".into())).await.unwrap_err();
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+        let unknown = refresh_chat_report(State(state.clone()), Path("missing".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+
+        store.put_chat_session("chat", "opencode");
+        assert_eq!(
+            chat_report(Path("chat".into())).await.unwrap().0,
+            Value::Null
+        );
+        let closed = refresh_chat_report(State(state.clone()), Path("chat".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(closed.0, StatusCode::CONFLICT);
+        assert!(closed.1.contains("off for this chat"), "{}", closed.1);
+
+        store.put_chat_session("claude", "claude-code");
+        let closed = refresh_chat_report(State(state.clone()), Path("claude".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(closed.0, StatusCode::CONFLICT);
+        let on = set_chat_report_enabled(
+            State(state.clone()),
+            Path("claude".into()),
+            Json(ReportEnabledReq { enabled: true }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            on,
+            json!({"body": null, "version": null, "read": false, "updatedAt": null, "enabled": true, "writing": false, "error": null, "needsModel": null})
+        );
+        let unknown = mark_chat_report_read(
+            State(state.clone()),
+            Path("missing".into()),
+            Json(ReportReadReq { version: 1 }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+        let missing = mark_chat_report_read(
+            State(state.clone()),
+            Path("claude".into()),
+            Json(ReportReadReq { version: 1 }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.0, StatusCode::CONFLICT);
+        store
+            .chat_report_blocked("claude", "Sign in to Claude Code to update the report.", 2)
+            .unwrap();
+        let mut events = state.chat.subscribe();
+        let retried = refresh_chat_report(State(state.clone()), Path("claude".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(retried, on, "Retry drops the error at once");
+        let (name, event) = events.try_recv().unwrap();
+        assert_eq!(
+            (name, &event["report"]),
+            ("chat.report", &on),
+            "and tells the page"
+        );
+        store
+            .set_chat_session_model("chat", "deepseek/deepseek-v4")
+            .unwrap();
+        let catalog = json!({"harnesses": [{"id": "opencode", "name": "OpenCode", "agentReady": true, "models": [
+            {"id": "opencode/big-pickle-free", "displayName": "Big Pickle"},
+            {"id": "deepseek/deepseek-v4", "displayName": "DeepSeek V4"},
+        ]}]});
+        crate::engine::watch::remember_routes(&catalog);
+        let unpicked = set_chat_report_enabled(
+            State(state.clone()),
+            Path("chat".into()),
+            Json(ReportEnabledReq { enabled: true }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(unpicked["needsModel"]["same"], true);
+
+        *state.harnesses.lock().await = Some((std::time::Instant::now(), catalog));
+        let models = chat_report_models(State(state.clone()), Path("chat".into()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            models["models"],
+            json!([
+                {"harness": "opencode", "profile": null, "model": "opencode/big-pickle-free"},
+                {"harness": "opencode", "profile": null, "model": "deepseek/deepseek-v4"},
+            ])
+        );
+        let pick = |body: Value| {
+            set_chat_report_model(
+                State(state.clone()),
+                Path("chat".into()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let neither = pick(json!({})).await.unwrap_err();
+        assert_eq!(neither.0, StatusCode::BAD_REQUEST);
+        let gone = pick(json!({"harness": "opencode", "model": "gone/model"}))
+            .await
+            .unwrap_err();
+        assert_eq!(gone.0, StatusCode::BAD_REQUEST);
+        assert!(gone.1.contains("no longer offered"), "{}", gone.1);
+        let picked = pick(models["models"][0].clone()).await.unwrap().0;
+        assert_eq!(picked["needsModel"], Value::Null);
+        assert!(store.chat_report("chat").unwrap().unwrap().due_at.is_some());
+        let same = pick(json!({"same": true})).await.unwrap().0;
+        assert_eq!(same["needsModel"], Value::Null);
+        assert_eq!(store.chat_watch_route("chat").unwrap(), Some(None));
+
+        let saved = set_ui_state(
+            State(state),
+            Json(serde_json::from_value(json!({"statusForNewChats": false})).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.0["statusForNewChats"], false);
+        assert!(!store.ui_state().unwrap().status_for_new_chats);
+    }
+
+    #[tokio::test]
+    async fn a_machine_keeps_the_icon_the_user_gives_it() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let state = test_state();
+        let set = |body: Value| {
+            set_ui_state(
+                State(state.clone()),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        assert_eq!(
+            ui_state(State(state.clone())).await.unwrap().0["machineIcon"],
+            Value::Null,
+            "an icon-less machine says so"
+        );
+
+        let icon = json!({"emoji": "🛰️", "color": "blue"});
+        assert_eq!(
+            set(json!({"machineIcon": icon})).await.unwrap().0["machineIcon"],
+            icon
+        );
+        assert_eq!(
+            set(json!({"runWatching": true})).await.unwrap().0["machineIcon"],
+            icon,
+            "other settings leave it"
+        );
+
+        let refused = set(json!({"machineIcon": {"emoji": "🛰️", "color": "plaid"}}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            ui_state(State(state.clone())).await.unwrap().0["machineIcon"],
+            icon
+        );
+
+        assert_eq!(
+            set(json!({"machineIcon": null})).await.unwrap().0["machineIcon"],
+            Value::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_answers_only_a_delegates_question() {
+        if !crate::config::in_test_child(&[]) {
+            return;
+        }
+        let state = test_state();
+        let _store = Store::open().unwrap();
+        let connection =
+            rusqlite::Connection::open(crate::store::data_dir().join("orx.db")).unwrap();
+        let question = json!([{
+            "id": "q1", "type": "prompt", "text": "",
+            "prompt": {"kind": "question", "question": "Which backend?",
+                       "options": [{"label": "Modal"}]}
+        }])
+        .to_string();
+        for id in ["chat_agent", "chat_user", "chat_delegate"] {
+            connection
+                .execute(
+                    "INSERT INTO chat_sessions (id, project_id, harness, permission_mode, created_at, updated_at)
+                     VALUES (?1, 'proj', 'opencode', 'manual', 1, 1)",
+                    [id],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO chat_messages (id, session_id, role, parts_json, created_at)
+                     VALUES (?1 || '_msg', ?1, 'assistant', ?2, 1)",
+                    [id, question.as_str()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO chat_turns (id, session_id, assistant_message_id, client_turn_id,
+                         request_hash, prepared_input, settings_json, state, delivery_state,
+                         created_at, updated_at)
+                     VALUES (?1 || '_turn', ?1, ?1 || '_msg', 'ct', 'h', '', '{}', 'completed',
+                         'sent', 1, 1)",
+                    [id],
+                )
+                .unwrap();
+        }
+        Store::open()
+            .unwrap()
+            .record_chat_delegate("chat_delegate", "chat_agent", false)
+            .unwrap();
+        let answer = |target: &str| {
+            let request = serde_json::from_value(json!({
+                "sessionId": "chat_agent",
+                "token": local::chat::delegation::agent_token("chat_agent"),
+                "method": "tools/call",
+                "params": {"name": "answer", "arguments": {
+                    "chatId": target, "promptId": "q1", "choices": ["Modal"]
+                }},
+            }))
+            .unwrap();
+            let state = state.clone();
+            async move {
+                let Json(reply) = agent_tools::agent_tools(State(state), Json(request))
+                    .await
+                    .unwrap();
+                reply
+            }
+        };
+
+        let refused = answer("chat_user").await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        // No agent holds either turn, so a delegate's answer fails only in delivery.
+        let delegated = answer("chat_delegate").await;
+        assert_ne!(
+            refused["content"], delegated["content"],
+            "the user's chat refuses before delivery"
+        );
+    }
+
+    #[test]
+    fn a_takeover_reads_the_message_the_dashboard_sends_beside_its_agent() {
+        let req: TakeOverChatReq = serde_json::from_value(json!({
+            "agent": {"harness": "claude-code", "profile": null, "model": "opus",
+                "serviceTier": null, "permissionMode": "auto", "reasoningLevel": "default"},
+            "text": "take it from here",
+            "clientTurnId": "ct_1",
+            "model": null,
+            "reasoningLevel": "default",
+            "annotations": [],
+        }))
+        .unwrap();
+        assert_eq!(req.agent.harness, "claude-code");
+        assert_eq!(req.message.text, "take it from here");
+        assert_eq!(req.message.client_turn_id.as_deref(), Some("ct_1"));
+        assert_eq!(
+            req.message.model,
+            Some(None),
+            "a null model still clears it"
+        );
     }
 
     #[tokio::test]
@@ -13884,11 +15572,15 @@ mod tests {
                 "id":"codex","agentReady":false,"authState":"needsLogin"
             }]}),
         ));
-        let response = open_side_chat(State(state.clone()), Path("side-parent".into()))
-            .await
-            .err()
-            .unwrap()
-            .into_response();
+        let response = open_side_chat(
+            State(state.clone()),
+            Path("side-parent".into()),
+            Json(OpenSideChatReq { agent: None }),
+        )
+        .await
+        .err()
+        .unwrap()
+        .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(state.harnesses.try_lock().is_ok());
         *state.harnesses.lock().await = Some((
@@ -13897,21 +15589,82 @@ mod tests {
                 "id":"codex","agentReady":true,"defaultModel":"concrete-model"
             }]}),
         ));
-        let Json(response) = open_side_chat(State(state.clone()), Path("side-parent".into()))
-            .await
-            .unwrap_or_else(|error| panic!("{}", error.1));
+        let Json(response) = open_side_chat(
+            State(state.clone()),
+            Path("side-parent".into()),
+            Json(OpenSideChatReq { agent: None }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
         assert_eq!(response["session"]["model"], "concrete-model");
+        let claude = |permission_mode: &str| crate::store::StoredAgentSelection {
+            profile: None,
+            harness: "claude-code".into(),
+            model: Some("opus".into()),
+            service_tier: None,
+            permission_mode: Some(permission_mode.into()),
+            reasoning_level: Some("high".into()),
+        };
+        *state.harnesses.lock().await = Some((
+            std::time::Instant::now(),
+            json!({"harnesses":[
+                {"id":"codex","agentReady":true,"defaultModel":"concrete-model"},
+                {"id":"claude-code","agentReady":true}
+            ]}),
+        ));
+        let Json(response) = open_side_chat(
+            State(state.clone()),
+            Path("side-parent".into()),
+            Json(OpenSideChatReq {
+                agent: Some(claude("acceptEdits")),
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.1));
+        let side = &response["session"];
+        assert_eq!(
+            [
+                &side["harness"],
+                &side["model"],
+                &side["permissionMode"],
+                &side["reasoningLevel"],
+                &side["sideParentSessionId"]
+            ],
+            [
+                &json!("claude-code"),
+                &json!("opus"),
+                &json!("acceptEdits"),
+                &json!("high"),
+                &json!("side-parent")
+            ]
+        );
+        let response = open_side_chat(
+            State(state.clone()),
+            Path("side-parent".into()),
+            Json(OpenSideChatReq {
+                agent: Some(claude("never-a-mode")),
+            }),
+        )
+        .await
+        .err()
+        .unwrap()
+        .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         connection
             .execute_batch(
                 "CREATE TRIGGER fail_side_chat BEFORE INSERT ON chat_sessions
                 BEGIN SELECT RAISE(FAIL, 'side chat insert failed'); END;",
             )
             .unwrap();
-        let response = open_side_chat(State(state.clone()), Path("side-parent".into()))
-            .await
-            .err()
-            .unwrap()
-            .into_response();
+        let response = open_side_chat(
+            State(state.clone()),
+            Path("side-parent".into()),
+            Json(OpenSideChatReq { agent: None }),
+        )
+        .await
+        .err()
+        .unwrap()
+        .into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(state.harnesses.try_lock().is_ok());
     }
@@ -14412,7 +16165,6 @@ mod tests {
                 r#"{"openai":{"kind":"key","key":"sk-test","name":"Work OpenAI"}}"#,
             )
             .unwrap();
-            std::env::set_var("XAI_API_KEY", "fixture-only");
             let store = Store::open().unwrap();
             store
                 .set_ui_json("hidden_agents", &["opencode:tinker", "opencode:openai", "cursor"])
@@ -14474,6 +16226,16 @@ mod tests {
                        "logo":"thinkingmachines","baseUrl":"https://tinker.example/v1","npm":"@ai-sdk/openai-compatible","sources":["config"]})
             );
             assert_eq!(rows[1]["removable"], true);
+            let refused = http
+                .delete(format!("http://{address}/api/opencode/found-providers/xai"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status().as_u16(), 400);
+            assert_eq!(
+                refused.json::<Value>().await.unwrap()["error"],
+                "`XAI_API_KEY` in your environment provides xai. Remove it there, or turn this provider off."
+            );
 
             let named = agents::label(&dashboard, "opencode:tinker", json!({"name":"Tinker Prod"}))
                 .await
@@ -14525,7 +16287,6 @@ mod tests {
                     .send()
             };
             for (id, status, error) in [
-                ("xai", 400, "`XAI_API_KEY` in your environment provides xai. Remove it there, or turn this provider off."),
                 ("openai", 400, "OpenResearch added this provider. Remove it from its own row in Settings → Agents."),
                 ("opencode", 400, "Choose a provider your OpenCode has."),
                 ("mistral", 404, "OpenResearch can't find where your OpenCode sets up mistral. Remove it in OpenCode, or turn this provider off."),

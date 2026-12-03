@@ -65,7 +65,7 @@ async function mountRoot(element) {
 
 /** Mounts `element` on a local page showing `workspace` and its dialogs; every mount ends with its test. */
 export async function render(element, workspace = createWorkspace("test")) {
-  const machines = { owner: workspace, activeId: "local", sessions: [], hosts: [], hostsError: null, canSwitch: false, selectLocal() {}, async connect() {} };
+  const machines = { owner: workspace, activeId: "local", sessions: [], hosts: [], hostsError: null, canSwitch: false, machines: [{ id: "local", workspace, session: null }], selectLocal() {}, async connect() {}, async open() {} };
   const wrap = (next) => createElement(MachineSelectionContext, { value: machines }, createElement(WorkspaceContext, { value: workspace },
     createElement(QueryClientProvider, { client: workspace.queryClient }, next, createElement(workspace.dialogs.DialogManager))));
   const { container, show, unmount } = await mountRoot(wrap(element));
@@ -84,6 +84,7 @@ const emptyBackend = [
   [/^GET \/api\/remote\/sessions$/, () => ({ sessions: [] })],
   [/^POST \/api\/telemetry\/(locale|event)$/, (init) => JSON.parse(init.body)],
   [/^GET \/api\/chat\/sessions$/, () => ({ sessions: [] })],
+  [/^GET \/api\/chat\/sessions\/[^/]+\/report$/, () => null],
   [/^GET \/api\/projects\/[^/]+\/ui-state$/, () => null],
   [/^POST \/api\/(settings|projects\/[^/]+)\/ui-state$/, (init) => JSON.parse(init.body)],
   [/^GET \/api\/projects\/[^/]+\/experiments$/, () => ({ experiments: [] })],
