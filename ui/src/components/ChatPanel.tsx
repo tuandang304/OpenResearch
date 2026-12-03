@@ -985,6 +985,7 @@ const GUIDE_LABELS: Record<string, [done: () => string, progress: () => string]>
   "orx-paper": [m.activity_guide_paper, m.activity_guide_paper_progress],
   "orx-reports": [m.activity_guide_reports, m.activity_guide_reports_progress],
   "orx-results": [m.activity_guide_results, m.activity_guide_results_progress],
+  "orx-writing": [m.activity_guide_writing, m.activity_guide_writing_progress],
 };
 
 /** orx's own skills are the research guides it gives every agent, each named
