@@ -5,6 +5,7 @@ import {
   useContext,
   useCallback,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useRef,
@@ -14,7 +15,7 @@ import {
 import { WorkspaceDomContext } from "../WorkspaceDom";
 import { useWorkspace } from "../workspace";
 import { cn } from "./ui/cn";
-import { type DialogContentProps } from "../dialog";
+import type { DialogContentProps } from "../dialog";
 import { DialogContent, DialogTitle } from "./ui";
 import { SkillsTab } from "./SkillsTab";
 import { confirmDeleteProject } from "./ProjectInfoCard";
@@ -197,7 +198,6 @@ export const SETTINGS_CARD_CLASS_NAME = [
   "[&_>_.project-default-row:first-child]:pt-0 [&_>_.project-default-row:first-child]:border-t-0",
 ].join(" ");
 
-/** An agent row, its icon as far from the side as from the top. */
 const AGENT_ROW_CLASS_NAME = "flex min-h-15.5 items-center gap-3 rounded-lg px-3.75 py-2";
 const AGENT_CARD_CLASS_NAME = cn(SETTINGS_CARD_CLASS_NAME, "mb-3 p-0");
 
@@ -316,10 +316,6 @@ const SETTINGS_STACK_SECTION_CLASS_NAME = [
 export type SettingsTab = import("../workspaceState").SettingsSection;
 type Tab = SettingsTab;
 
-// --- runnable notes ----------------------------------------------------------
-
-/** Commands the server's settings allowlist accepts; keep in sync with
- * `SETTINGS_COMMANDS` in `src/commands/up.rs`. */
 const SETTINGS_COMMANDS = new Set(["gh auth login", "hf auth login", "claude auth status"]);
 
 function settingsCommandPath(command: string) {
@@ -328,8 +324,6 @@ function settingsCommandPath(command: string) {
 
 type CommandRun = { command: string; path: string; attempt: number; owner?: string };
 
-/** The run outlives the note that started it: a successful sign-in removes
- * the note (and often its whole card section), and the terminal must stay. */
 export function useCommandRun() {
   const [run, setRun] = useState<CommandRun | null>(null);
   const start = (command: string, path: string, owner?: string) =>
@@ -337,9 +331,6 @@ export function useCommandRun() {
   return { run, start, clear: () => setRun(null) };
 }
 
-/** A note whose backticked commands get a play button when `resolve` maps
- * them to a terminal route. `disabled` hides every button: remote workspaces
- * (the routes are local) or a tool that is not installed yet. */
 function RunnableNote({ note, className, disabled, resolve = settingsCommandPath, onRun }: {
   note: string | undefined;
   className: string;
@@ -379,8 +370,6 @@ export function CommandRunTerminal({ run, onComplete, onClose }: {
   );
 }
 
-// --- harnesses ---------------------------------------------------------------
-
 export function harnessStatus(h: Harness): { cls: string; variant: BadgeVariant; label: string } {
   if (h.catalogPending) return { cls: "warn", variant: "warning", label: m.onboarding_checking() };
   if (h.authCheckFailed) return { cls: "warn", variant: "warning", label: m.settings_page_unable_to_verify() };
@@ -388,13 +377,9 @@ export function harnessStatus(h: Harness): { cls: string; variant: BadgeVariant;
   if (h.id.startsWith("acp:") && h.authState === "ready") return { cls: "ok", variant: "success", label: h.authEnvKey ? m.onboarding_api_key() : m.settings_page_ready_to_use() };
   if (h.agentReady && !h.authenticated && h.authMethod !== "local") return { cls: "warn", variant: "warning", label: m.onboarding_not_signed_in() };
   if (h.agentReady) return { cls: "ok", variant: "success", label: h.authMethod === "thirdParty" || claudeProviderLabel(h) ? m.settings_page_ready_to_use() : h.authMethod === "local" ? m.onboarding_ready() : m.settings_page_signed_in() };
-  // Not installed — the same blocker whether or not there's saved auth: the
-  // CLI has to be installed before anything can run. Amber "action needed".
   if (!h.installed) return { cls: "warn", variant: "warning", label: m.settings_page_not_installed() };
   if (h.installBroken) return { cls: "warn", variant: "warning", label: m.settings_page_install_broken() };
   if (h.authMethod === "local") return { cls: "warn", variant: "warning", label: m.onboarding_server_unavailable() };
-  // A config fault reports `unsupported`, but no update repairs it; the note
-  // carries the actual repair, so the badge must not promise an update.
   if (h.needsConfigRepair || h.authState === "unknown") return { cls: "warn", variant: "warning", label: m.settings_page_unable_to_verify() };
   if (h.authState === "unsupported") return { cls: "warn", variant: "warning", label: m.settings_page_update_required() };
   return { cls: "warn", variant: "warning", label: m.settings_page_not_signed_in() };
@@ -423,20 +408,12 @@ function AgentsTab({ remote, onOpenEnvVar }: { remote: boolean; onOpenEnvVar: (n
   );
 }
 
-/**
- * Settings → Agents' rows, one list led by OpenCode's free models: agents and accounts, then the providers OpenCode
- * runs, whether OpenResearch keeps them or the user set them up in OpenCode. Each has a switch, and Remove where it can
- * go. The onboarding also offers the recommended agents not set up yet.
- */
 export function AgentList({ remote, onboarding, onOpenEnvVar }: {
   remote: boolean;
-  /** Opens the Environment tab on a variable; none where that tab isn't reachable. */
   onOpenEnvVar?: (name: string) => void;
   onboarding?: {
-    /** The remote machine being set up, which warns before a Claude sign-in there. */
     host?: string;
     onAdded: (added: AddedAgent) => void;
-    /** OpenCode's own install, which the onboarding runs for the free models while OpenCode is missing. */
     freeModels: FreeModelsInstall & { installing: boolean };
   };
 }) {
@@ -456,7 +433,6 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
   const endpoints = useQuery(endpointsOptions);
   const envVars = useQuery({ ...workspace.queries.getEnvVarsQuery(), enabled: Boolean(onOpenEnvVar) });
   const [active, setActive] = useState<string | null>(null);
-  /** The row an open Add agent dialog set up, which lists once the dialog finishes. */
   const [adding, setAdding] = useState<string | null>(null);
   const setupRun = useCommandRun();
   const signIn = useAgentSignIn();
@@ -476,10 +452,7 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
   const orderedHarnesses = sortHarnesses(harnesses ?? []);
   const opencode = orderedHarnesses.find((h) => h.id === "opencode");
   const records = [...(providers.data ?? [])].sort((a, b) => providerRank(a) - providerRank(b));
-  // What was added here shows with whatever is wrong with it; an agent merely found on this computer shows only while
-  // it works, and Add agent sets up the rest. OpenCode stands behind its providers, showing only for a fault they hit.
   const works = (h: Harness) => h.agentReady && !h.authCheckFailed;
-  // A server from before found providers names them only in OpenCode's account line and model ids.
   const recorded = (id: string) => id === "opencode"
     || records.some((record) => record.id === id || record.canonical === id)
     || Boolean(endpoints.data?.some((connection) => connection.id === id));
@@ -487,8 +460,6 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
   const found: FoundProvider[] = !opencode?.installed ? []
     : opencode.foundProviders ?? [...new Set(signIns)].filter((id) => id && !recorded(id)).map((id) => ({ id, sources: ["catalog"], removable: false }));
   const kept = (h: Harness) => Boolean(h.profile || keptInstall(h) || definitions.data?.some((definition) => definition.id === h.id));
-  // An account, or an agent research ran on here, stays while signed out with a way to sign in again. One that never
-  // ran any shows once Add agent signs it in.
   const signedIn = (h: Harness) => !(h.profile || keptInstall(h)) || h.authState !== "needsLogin" || listedSignedOut(h);
   const rows = orderedHarnesses
     .filter((h) => harnessKey(h) !== adding && signedIn(h))
@@ -497,7 +468,6 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
     .filter((h, index, all) => h.profile || !h.setupUrl || all.findIndex((other) => other.setupUrl === h.setupUrl) === index);
   const offersFreeModels = opencode?.installed && !opencode.installBroken;
   const freeModels = opencode?.models.filter((model) => model.id.startsWith("opencode/")) ?? [];
-  /** Whether an OpenCode provider or endpoint lists: not while the Add agent dialog that set it up is open. */
   const listed = (provider: string) => `opencode:${provider}` !== adding;
   const empty = rows.length === 0 && !records.length && !endpoints.data?.length && !found.length && !offersFreeModels;
 
@@ -560,26 +530,21 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
     onConfirm: async () => { await action(); },
     onCancel: "close",
   });
-  // Leaving goes only through its Cancel button, so a stray Escape or click loses no sign-in.
   const openAdd = (tile?: string) => showCustomDialog({
     component: AddAgentDialog,
     props: { remote, host: onboarding?.host, tile, hideRecommended: Boolean(onboarding), onCustomAcp: () => openAcp(), onEditAcp: openAcp, onAdding: setAdding },
     onConfirm: (added) => onboarding?.onAdded(added),
     onCancel: "disable",
   });
-  /** Saves, then waits for the list that shows it, so an edit never flickers back. */
   const saver = (write: (changes: RecordChanges) => Promise<unknown>, queryKey: readonly unknown[]) => async (changes: RecordChanges) => {
     await write(changes);
     await queryClient.refetchQueries({ queryKey });
   };
 
   const hidden = uiState?.hiddenAgents ?? [];
-  // `opencode` turned off every provider found in OpenCode at once, before each had its own switch.
   const legacyFound = hidden.includes("opencode") ? found.map((provider) => `opencode:${provider.id}`) : [];
   const turnedOff = new Set([...hidden, ...legacyFound]);
-  /** Whether an agent besides the free models can start a chat, counting `turningOff` as off already. */
   const othersOn = (turningOff?: string) => {
-    // By the switches as they stand, since the agents' own `off` trails a switch until they reload.
     const agents = pickerAgents((harnesses ?? []).map((h) => ({ ...h, off: false, offProviders: [] })), records, endpoints.data ?? []);
     return agents.some((agent) => agent.provider !== "opencode" && agent.key !== turningOff && !turnedOff.has(agent.key));
   };
@@ -588,14 +553,11 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
     const current = [...hidden.filter((id) => id !== "opencode" || !key.startsWith("opencode:")), ...(key.startsWith("opencode:") ? legacyFound : [])];
     const hiddenAgents = on ? current.filter((id) => id !== key) : [...new Set([...current, key])];
 
-    // Something always runs a chat: turning off the last other agent turns the free models back on.
     const freeModelsBack = !on && !othersOn(key) && !uiState.opencodeFreeModels;
-    // The agents say which are off, and the free models' list depends on their switch, so both reload.
     const reload = freeModelsBack ? () => load() : () => void queryClient.invalidateQueries({ queryKey: getHarnessesQuery().queryKey });
     mutUpdateUiState.runWithOptions(workspace, { hiddenAgents, ...(freeModelsBack ? { opencodeFreeModels: true } : {}) }, { onSuccessData: reload });
   };
   const freeModelsLocked = !othersOn();
-  /** A row's switch, once the switches have loaded. */
   const agentSwitch = (key: string, name: string) => uiState && (
     <Switch type="button" checked={!turnedOff.has(key)} aria-label={m.settings_agent_use({ name })} onClick={() => switchAgent(key, turnedOff.has(key))} />
   );
@@ -607,7 +569,6 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
     controls: elementId(`agent-details-${id}`),
     onToggle: () => setActive((current) => current === id ? null : id),
   });
-  /** A name the same as the agent's own is no name of the user's, so it clears. */
   const saveLabel = (key: string, ownName: string, queryKey: readonly unknown[], definition?: AcpDefinition) => saver(async ({ name, icon, logo }) => {
     if (definition && name !== undefined) {
       const { id, ...fields } = definition;
@@ -631,7 +592,7 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
       <Button size="small" onClick={openSignIn} aria-haspopup="dialog">{m.harness_setup_login()}</Button>
     );
     if (h.profile) {
-      const profile = h.profile;
+      const { profile } = h;
       const remove = () => confirmRemove(profile.name, () => api.removeAgentProfile(profile.id));
       const account = [h.accountName ?? h.account, h.plan].filter(Boolean).join(" · ") || status.label;
       return (
@@ -676,7 +637,6 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
         : `${account} · ${available}`;
     const ownName = presets.data?.find((preset) => preset.setupUrl === h.setupUrl)?.name ?? h.name;
     const name = h.label?.name ?? ownName;
-    // OpenCode's own row stands for a fault its providers hit; their rows carry the switches.
     const switchable = h.id !== "opencode";
     const replaceKey = h.id.startsWith("acp:") && Boolean(h.authEnvKey) && h.agentReady && !h.catalogPending;
     const remove = acp ? () => confirmRemove(name, () => mutRemoveAcpHarness.runAsHeadlessPromise(workspace, acp.id, {}))
@@ -756,7 +716,7 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
           onRun={(command, path) => setupRun.start(command, path, h.id)}
         />}
         {!h.installed && h.needsConnectionAdapter && <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{m.acp_adapter_help({ name: h.name })}</p>}
-        {!onboarding && !h.profile && ACCOUNT_HARNESSES.includes(h.id) && <HarnessAccountsCard harness={h} remote={remote} />}
+        {!onboarding && ACCOUNT_HARNESSES.includes(h.id) && <HarnessAccountsCard harness={h} remote={remote} />}
         {(replaceKey || (remove && !acp)) && (
           <div className="mt-3 flex items-center gap-2">
             {replaceKey && <Button size="small" onClick={() => openAuth(h)} aria-haspopup="dialog">{m.settings_replace_key()}</Button>}
@@ -897,7 +857,6 @@ export function AgentList({ remote, onboarding, onOpenEnvVar }: {
 
   const addButton = <Button onClick={() => openAdd()} disabled={!harnesses} aria-haspopup="dialog"><Plus size={14} />{m.harness_add()}</Button>;
   const anyAdded = rows.length > 0 || records.length > 0 || Boolean(endpoints.data?.length) || found.length > 0;
-  // A few of the providers Other providers offers, stacked like avatars.
   const otherProviders = (
     <span aria-hidden="true" className="flex shrink-0">
       {(["deepseek", "kimi", "grok"] as const).map((brand) => (
@@ -987,7 +946,6 @@ function AgentRowButton({ expanded, controls, onToggle, mark, name, detail, warn
 
 type RecordChanges = { name?: string; icon?: AgentIcon; logo?: string | null };
 
-/** How many models an agent offers, as the model picker counts them; hovering lists them. */
 function ModelCount({ harness, models }: { harness: string; models: HarnessModel[] }) {
   const lines = agentModelLines(harness, models);
   const shown = lines.slice(0, 15).map((line) => tidyModelName(line.label));
@@ -999,30 +957,23 @@ function ModelCount({ harness, models }: { harness: string; models: HarnessModel
   );
 }
 
-/** An agent OpenResearch keeps: its icon and name, which its details edit in place. */
 function RecordRow({ expandable, expanded, controls, onToggle, icon, brand, logo, name, detail, off = false, warn, action, onRemove, onSave, children }: {
-  /** Whether the row opens its details, or shows only its name and action unless it needs attention. */
   expandable: boolean;
   expanded: boolean;
   controls: string;
   onToggle: () => void;
   icon: AgentIcon;
   brand: Logo;
-  /** The logo pinned on this row. */
   logo?: string;
   name: string;
   detail: ReactNode;
-  /** Turned off, which its detail says in place of the rest. */
   off?: boolean;
   warn: boolean;
-  /** What the row needs first, beside its chevron. */
   action: ReactNode;
-  /** Removes the agent after a confirm; a row that doesn't open its details offers it beside the action. */
   onRemove?: () => void;
   onSave: (changes: RecordChanges) => Promise<void>;
   children: ReactNode;
 }) {
-  // Shown while a save is on its way, so a pick or a rename holds instead of flickering back.
   const [picked, setPicked] = useState<{ icon: AgentIcon; logo?: string | null } | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const latestIcon = useRef(0);
@@ -1043,7 +994,7 @@ function RecordRow({ expandable, expanded, controls, onToggle, icon, brand, logo
           <AgentIconTile icon={icon} brand={brand} outline={false} />
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="font-medium">{name}</span>
-            <span dir="auto" className={cn("wrap-anywhere text-sm", warn ? "text-accent-amber" : "text-subtext")}>{shownDetail}</span>
+            <span dir="auto" className="wrap-anywhere text-sm text-subtext">{shownDetail}</span>
           </span>
           {(action || onRemove) && (
             <div className="flex shrink-0 items-center gap-2">
@@ -1157,17 +1108,13 @@ function EndpointRow({ connection, harnessReady, availableModels, checking, unkn
   );
 }
 
-/** Labs whose free models the Free Models row names before others'. */
 const FEATURED_FREE_LABS: readonly string[] = ["deepseek", "thinkingmachines"];
 
-/** OpenCode's install for the free models while OpenCode is missing: what stopped it, and how to start it again. */
 type FreeModelsInstall = { error: string | null; onInstall: () => void };
 
-/** OpenCode's free models: on until switched off here, or as OpenCode Go is added. Until OpenCode is installed, `install` stands in for the switch. */
 function FreeModelsRow({ expandable = true, models, locked, install, onChange }: {
   expandable?: boolean;
   models: HarnessModel[];
-  /** Nothing else can start a chat, so the free models stay on. */
   locked: boolean;
   install?: FreeModelsInstall;
   onChange: () => void;
@@ -1175,10 +1122,8 @@ function FreeModelsRow({ expandable = true, models, locked, install, onChange }:
   const workspace = useWorkspace();
   const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
   if (!uiState) return null;
-  // Lines up with the switches of rows that also have a chevron.
   const end = expandable ? "me-6.5" : undefined;
 
-  // Two the user may know by their lab, featured labs first, named inline in the sentence the message words around them.
   const labRank = (model: HarnessModel) => {
     const rank = FEATURED_FREE_LABS.indexOf(modelLab(model, "opencode") ?? "");
     return rank < 0 ? FEATURED_FREE_LABS.length : rank;
@@ -1190,7 +1135,7 @@ function FreeModelsRow({ expandable = true, models, locked, install, onChange }:
   const slot = "\u0000";
   const sentence = m.settings_free_models_list({ first: slot, second: slot }).split(slot);
   const description = named.length === 2 ? sentence.flatMap((text, index) => {
-    const line = named[index];
+    const line = named.at(index);
     const model = line && (
       <span key={line.key} className="inline-flex items-center gap-1 align-bottom text-text">
         <ModelMark model={line.offers[0].model} harness="opencode" size={12} />{tidyModelName(line.label)}
@@ -1209,7 +1154,6 @@ function FreeModelsRow({ expandable = true, models, locked, install, onChange }:
         {install ? (
           <Button size="small" className={end} onClick={install.onInstall}>{install.error ? m.app_retry() : m.harness_setup_install()}</Button>
         ) : locked && uiState.opencodeFreeModels ? (
-          // Focusable and hoverable while it can't change, so the reason reaches the user.
           <Tooltip interactive content={m.settings_free_models_locked()} className={cn("rounded-full", end)}>
             <Switch type="button" className="cursor-default opacity-45" checked aria-disabled aria-label={m.settings_free_models()} aria-description={m.settings_free_models_locked()} />
           </Tooltip>
@@ -1261,7 +1205,6 @@ function SubagentRows() {
   );
 }
 
-/** Whether a cheap model watches runs and keeps chats' status, and whether new chats keep one; an older server has neither row. */
 export function RunWatchingRow() {
   const workspace = useWorkspace();
   const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
@@ -1300,7 +1243,6 @@ export function RunWatchingRow() {
   );
 }
 
-/** The model that reviews OpenCode's Auto requests; the chat's own until one is picked. */
 function AutoReviewerRow() {
   const workspace = useWorkspace();
   const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
@@ -1342,8 +1284,6 @@ function AutoReviewerRow() {
   );
 }
 
-// --- compute (kubernetes) -------------------------------------------------------
-
 function K8sHealthBadge({ s }: { s: K8sSettings }) {
   const p = s.preflight;
   if (!p.kubectlFound) return <Badge variant="error">{m.settings_page_kubectl_not_found()}</Badge>;
@@ -1379,7 +1319,7 @@ function K8sSection({
       context === (previous.context ?? "") && namespace.trim() === previous.namespace
     ))) {
       setContext(settings.context ?? "");
-      setNamespace(settings.namespace ?? "");
+      setNamespace(settings.namespace);
     }
   }, [settings, context, namespace]);
 
@@ -1446,7 +1386,7 @@ function K8sSection({
           {unchanged && !checking && !saving && settings.preflight.error && (
             <p className={`${COMPUTE_DIAGNOSTIC_CLASS_NAME} break-words`}>{settings.preflight.error}</p>
           )}
-          <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+          <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
             <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
               {m.settings_page_context()}
               <OptionPicker
@@ -1494,8 +1434,6 @@ function K8sSection({
     </>
   );
 }
-
-// --- compute (modal) ------------------------------------------------------------
 
 function ModalSection() {
   const workspace = useWorkspace();
@@ -1626,7 +1564,7 @@ function ModalSection() {
           <p className="mt-1.5 mb-0 text-sm text-subtext">{m.settings_modal_credit_hint()}</p>
         </div>
       )}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {s?.tokenConfigured ? m.settings_modal_replace_id() : m.settings_modal_token_id()}
           <Input type="password" value={tokenId} onChange={(event) => setTokenId(event.target.value)}
@@ -1654,9 +1592,6 @@ function ModalSection() {
   );
 }
 
-// --- compute (vercel) ------------------------------------------------------------
-
-/** Offered when the team has no project by this name; orx creates it on save. */
 const VERCEL_NEW_PROJECT = "openresearch";
 
 const VERCEL_PLAN_LIMITS: Record<VercelPlan, () => string> = {
@@ -1758,7 +1693,7 @@ function VercelSection() {
       </dl>
       {locked && <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_vercel_env_override()}</p>}
       {!locked && s.oidc && <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_vercel_replaces_oidc()}</p>}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {s.maskedToken ? m.settings_replace_token() : m.settings_vercel_access_token()}
           <Input
@@ -1824,8 +1759,6 @@ function VercelSection() {
   );
 }
 
-// --- compute (ssh) ---------------------------------------------------------------
-
 const CONNECTION_BADGE_IDLE_CLASS = "rounded-sm border-border-strong bg-surface text-subtext";
 const CONNECTION_BADGE_CONNECTING_CLASS = "rounded-sm border-accent-blue bg-accent-blue-subtle text-accent-blue";
 const SSH_MASTER_POLL_MS = 5_000;
@@ -1844,7 +1777,6 @@ function useSshMasterStatuses(hosts: string[]) {
   return [statuses, markRunning] as const;
 }
 
-/** The run engine's view of a host, when it has one worth showing over the last manual check. */
 function EngineHostCell({ host }: { host: EngineHost }) {
   let badge = <Badge className="rounded-sm" variant="success">{m.settings_host_connected()}</Badge>;
   let note: string | null = null;
@@ -1911,8 +1843,8 @@ function SshSection() {
   const hostsOptions = getSshSettingsQuery();
   const hostsQuery = useQuery(hostsOptions);
   const hosts = hostsQuery.data?.hosts ?? (hostsQuery.isError ? [] : null);
-  const [tests, setTests] = useState<Record<string, SshExecutionPreflight>>({});
-  const [drafts, setDrafts] = useState<Record<string, string | null>>({});
+  const [tests, setTests] = useState<Partial<Record<string, SshExecutionPreflight>>>({});
+  const [drafts, setDrafts] = useState<Partial<Record<string, string | null>>>({});
   const activeAttempt = useRef(0);
   const [probing, setProbing] = useState(false);
   const [expandedHosts, setExpandedHosts] = useState<Record<string, boolean>>({});
@@ -1940,7 +1872,6 @@ function SshSection() {
     setExpandedHosts((expanded) => ({ ...expanded, [host]: true }));
   }
 
-  // A run's Connect lands here: start that host's flow and bring its row into view.
   useEffect(() => {
     const take = () => {
       const host = takeHostConnect();
@@ -1950,9 +1881,8 @@ function SshSection() {
     };
     take();
     return onHostConnectRequest(take);
-  }, []);
+  }, [takeHostConnect, onHostConnectRequest, elementId]);
 
-  /** Retry and Test on key hosts: one request, its error shown under the host's row. */
   async function hostAction(host: string, action: () => Promise<void>) {
     setBusyHost(host);
     setHostError(null);
@@ -2002,8 +1932,8 @@ function SshSection() {
       ) : (
         <div className="border-y border-border-variant divide-y divide-border-variant">
           {hosts.map((h) => {
-            // Session-local result wins; the persisted one covers restarts.
-            const reference = drafts[h.host] === undefined ? h.container ?? null : drafts[h.host];
+            const draft = drafts[h.host];
+            const reference = draft === undefined ? h.container ?? null : draft;
             const executionTest = tests[h.host];
             const containerTest = reference !== null && executionTest?.container?.reference === reference.trim()
               ? executionTest : undefined;
@@ -2014,11 +1944,9 @@ function SshSection() {
             const connectionError = hostTest?.error || containerError;
             const connecting = connectingHost === h.host;
             const engine = engineByAlias.get(h.host);
-            // A Test run this session speaks for a connected host; trouble on the host outranks it.
             const engineShown = !connecting && engine !== undefined && ENGINE_HOST_SHOWN.has(engine.status)
               && !(engine.status === "live" && executionTest) ? engine : null;
             const keyHost = engine?.class === "key" && !engine.connectRequired;
-            // Key hosts need no Connect: Retry while backing off, otherwise Test.
             const keyAction = !keyHost || engineShown?.status === "needs_auth" ? null : engineShown?.status === "backoff" ? "retry" : "test";
             const open = expandedHosts[h.host] ?? false;
             const hasTerminal = connecting || Boolean(connectionError);
@@ -2168,9 +2096,6 @@ function SshSection() {
   );
 }
 
-// --- compute (slurm) --------------------------------------------------------------
-
-/** First failing check wins, like K8sHealthBadge. */
 function SlurmTestBadge({ test, connecting, masterRunning }: { test: SlurmPreflight | null; connecting: boolean; masterRunning: boolean | null | undefined }) {
   if (connecting) return <Badge className={CONNECTION_BADGE_CONNECTING_CLASS}>{m.settings_connecting()}</Badge>;
   if (test === null) return <Badge className={CONNECTION_BADGE_IDLE_CLASS}>{m.settings_page_not_checked()}</Badge>;
@@ -2181,10 +2106,8 @@ function SlurmTestBadge({ test, connecting, masterRunning }: { test: SlurmPrefli
   return <Badge className="rounded-sm" variant="success">{m.settings_page_ready()}</Badge>;
 }
 
-/** Save-request fields the Slurm form shows rejections under; any other goes by Save. */
 const SLURM_FIELDS_WITH_ERRORS = ["qos", "timeLimit", "mem", "sbatchArgs"];
 
-/** Not translated: an sbatch option is written the same in every language. */
 const SBATCH_OPTION_EXAMPLE = "--rsc p=1:g=1";
 
 function SlurmSection() {
@@ -2206,7 +2129,7 @@ function SlurmSection() {
   const [requestOneTask, setRequestOneTask] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<string, string[]>>>({});
   const [test, setTest] = useState<SlurmPreflight | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connectionFailed, setConnectionFailed] = useState(false);
@@ -2260,10 +2183,11 @@ function SlurmSection() {
   const launchOptions = settings?.sbatchArgs !== undefined;
 
   const previousSettings = useRef<SlurmSettings | null>(null);
+  const editsMatch = useEffectEvent(matchesSaved);
   useEffect(() => {
     const previous = previousSettings.current;
     previousSettings.current = settings;
-    if (settings && (!previous || matchesSaved(previous))) showSaved(settings);
+    if (settings && (!previous || editsMatch(previous))) showSaved(settings);
   }, [settings]);
 
   const unchanged = settings !== null && matchesSaved(settings);
@@ -2280,7 +2204,6 @@ function SlurmSection() {
         partition: partition.trim(),
         account: account.trim(),
         timeLimit: timeLimit.trim(),
-        // Blank means "clear it"; the API reads 0 as back-to-partition-default.
         cpusPerTask: Number(cpusPerTask.trim()) || 0,
         mem: mem.trim(),
         ...(launchOptions && { qos: qos.trim(), sbatchArgs: sbatchArgList, requestOneTask }),
@@ -2308,7 +2231,7 @@ function SlurmSection() {
       ) : (
         <>
           {!connecting && test?.error && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{test.error}</p>}
-          <form className={FORM_CLASS_NAME} onSubmit={submit}>
+          <form className={FORM_CLASS_NAME} onSubmit={(e) => void submit(e)}>
             <div className="max-w-xl">
               <label>
                 {m.settings_page_login_node()}
@@ -2590,7 +2513,7 @@ function RaySection() {
       ) : (
         <>
           {preflight?.error && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{preflight.error}</p>}
-          <form className={FORM_CLASS_NAME} onSubmit={submit}>
+          <form className={FORM_CLASS_NAME} onSubmit={(e) => void submit(e)}>
             <label>
               {m.settings_page_jobs_dashboard_url()}
               <Input
@@ -2657,8 +2580,6 @@ function localMachineSummary(hw: LocalMachine) {
     .join(" · ");
 }
 
-// --- compute (openresearch) ---------------------------------------------------------
-
 function OpenResearchSection({ remote }: { remote: boolean }) {
   const { getOpenResearchSettingsQuery } = useWorkspace().queries;
 
@@ -2667,7 +2588,6 @@ function OpenResearchSection({ remote }: { remote: boolean }) {
   const { useOpenResearchAccount, useAlphaXivFolders } = owner.queries;
   const openSignIn = useSignIn();
   const accountQuery = useOpenResearchAccount();
-  // A remote workspace's settings come from the remote host but its account from this machine; don't pair them.
   const account = remote ? undefined : accountQuery.data;
   const accountFailed = !remote && accountQuery.isError;
   const folders = useAlphaXivFolders();
@@ -2787,8 +2707,6 @@ function OpenResearchSection({ remote }: { remote: boolean }) {
   );
 }
 
-// --- compute -----------------------------------------------------------------
-
 const TARGET_CARD_DESCRIPTIONS: Record<ComputeTargetId, () => string> = {
   local: m.compute_description_local,
   ssh: m.compute_description_ssh,
@@ -2805,7 +2723,6 @@ const TARGET_CARD_DESCRIPTIONS: Record<ComputeTargetId, () => string> = {
   kaggle: m.compute_description_kaggle,
 };
 
-/** Kind strings from the runs table — reuses the instances-table logos. */
 export const TARGET_KIND: Record<ComputeTargetId, string> = {
   local: "local_job",
   tinker: "tinker_job",
@@ -2822,9 +2739,7 @@ export const TARGET_KIND: Record<ComputeTargetId, string> = {
   kaggle: "kaggle_job",
 };
 
-/** Backends whose launches take --flavor; mirrors the server's validation. */
 const FLAVORED_TARGETS: ComputeTargetId[] = ["hf", "modal", "colab", "slurm", "ray", "vercel", "openresearch", "gcp", "kaggle"];
-/** Of those, the ones where a launch *requires* a flavor. */
 const FLAVOR_REQUIRED: ComputeTargetId[] = ["hf", "modal", "openresearch"];
 
 const FLAVOR_SUGGESTIONS: Partial<Record<ComputeTargetId, string[]>> = {
@@ -2869,7 +2784,6 @@ function computeLabel(target: ComputeDefault) {
   return target.flavor ? `${destination} · ${target.flavor}` : destination;
 }
 
-/** A project setting that follows the default until the project sets its own. */
 function ProjectSettingRow({
   title,
   own,
@@ -2879,7 +2793,6 @@ function ProjectSettingRow({
 }: {
   title: string;
   own: boolean;
-  /** How the default reads, for the line under an overridden setting. */
   defaultValue: string;
   onReset: () => void;
   children: ReactNode;
@@ -2922,7 +2835,6 @@ function showSaveError(error: unknown) {
   showAlert(error instanceof Error ? error.message : String(error), "error");
 }
 
-/** Where new runs go: the project's own default when one is open, then the one for all projects. */
 function DefaultComputeSection({ settings, project }: { settings: ComputeSettings; project: Project | null }) {
   const workspace = useWorkspace();
   const saveMachine = (target: ComputeDefault | null) =>
@@ -2948,10 +2860,6 @@ function DefaultComputeSection({ settings, project }: { settings: ComputeSetting
 
 const DEFAULT_TARGET_ID = "__default__";
 
-/**
- * Picks a default compute target. With `fallback`, the first choice follows it and
- * saves as `null`; `value` is null while it does.
- */
 function DestinationPicker({
   settings,
   value,
@@ -3158,7 +3066,6 @@ function TargetTile({
   target: ComputeTargetSummary;
   isDefault: boolean;
   summary?: string;
-  /** A problem on this target that needs the user, such as a host waiting for Connect. */
   attention?: string;
   onOpen?: () => void;
   onOpenEnvironment: () => void;
@@ -3346,10 +3253,9 @@ function ComputeTab({
     const open = () => { if (pendingHostConnect()) setSelectedTarget("ssh"); };
     open();
     return onHostConnectRequest(open);
-  }, []);
+  }, [pendingHostConnect, onHostConnectRequest]);
   const needsConnect = [...worstPerAlias(useEngineHosts() ?? []).values()].filter((host) => host.status === "needs_auth");
 
-  // Preserve server order except for the selected default, which leads its section.
   const targets = settings ? settings.targets : null;
   const defaultBackend = settings ? (settings.projectDefault ?? machineDefault(settings)).backend : undefined;
   const orderedTargets = targets
@@ -3386,7 +3292,7 @@ function ComputeTab({
           },
           onConfirm: () => {},
           onCancel: () => {
-            if (editState.saving) return Promise.reject();
+            if (editState.saving) return Promise.reject(new Error("Quick setup is still saving"));
             if (!editState.dirty) return;
             return new Promise<void>((resolve, reject) => showConfirmDialog({
               title: TARGET_LABELS[target.id](),
@@ -3456,8 +3362,6 @@ function ComputeTab({
   );
 }
 
-// --- compute (tinker) ----------------------------------------------------------
-
 function TinkerSection({ target }: { target: ComputeTargetSummary }) {
   const workspace = useWorkspace();
   const { getTinkerSettingsQuery } = workspace.queries;
@@ -3520,7 +3424,7 @@ function TinkerSection({ target }: { target: ComputeTargetSummary }) {
         </p>
       )}
       {settings?.processEnv && <p className="mt-2 mb-0 text-sm text-subtext">{m.settings_tinker_env_override()}</p>}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {target.configured || (settings !== null && settings.validationStatus !== "missing") ? m.settings_replace_key() : m.onboarding_api_key()}
           <Input
@@ -3544,8 +3448,6 @@ function TinkerSection({ target }: { target: ComputeTargetSummary }) {
     </>
   );
 }
-
-// --- environment ---------------------------------------------------------------
 
 function HfStatusBadge({ settings }: { settings: HfSettings }) {
   if (settings.validationStatus === "missing") return <Badge variant="warning">{m.settings_page_not_configured()}</Badge>;
@@ -3719,7 +3621,7 @@ export function HfSection({ remote }: { remote: boolean }) {
           <CommandRunTerminal run={login.run} onComplete={() => void settingsQuery.refetch()} onClose={login.clear} />
         </>
       )}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {settings?.configured ? m.settings_replace_token() : m.settings_new_token()}
           <Input
@@ -3744,12 +3646,8 @@ export function HfSection({ remote }: { remote: boolean }) {
   );
 }
 
-// HF user access tokens are `hf_` + alphanumeric. Compute runs resolve the
-// token strictly by the name HF_TOKEN, so an hf_… value saved under any other
-// key is invisible to them — worth a (non-blocking) warning.
 const HF_TOKEN_RE = /^hf_[A-Za-z0-9]{10,}$/;
 
-/** The wrong-key warning shown when an hf_… value is headed somewhere else. */
 function HfHintRow() {
   return (
     <tr>
@@ -3764,8 +3662,6 @@ function HfHintRow() {
   );
 }
 
-// Keys runs typically need (HF_TOKEN is also read by orx itself), always
-// shown as rows alongside custom variables.
 const RECOMMENDED_ENV_KEYS = ["TINKER_API_KEY", "HF_TOKEN", "WANDB_API_KEY"];
 
 function showEnvError(name: string, err: unknown) {
@@ -3773,7 +3669,6 @@ function showEnvError(name: string, err: unknown) {
   showAlert(message.includes(name) ? message : `${name}: ${message}`, "error");
 }
 
-/** A saved variable's description, edited in place. */
 function EnvDescription({ name, description, projectId }: { name: string; description: string; projectId?: string }) {
   const workspace = useWorkspace();
 
@@ -3809,7 +3704,6 @@ function EnvDescription({ name, description, projectId }: { name: string; descri
   );
 }
 
-/** One variable row. Set: masked value + delete. Unset: inline value input. */
 function EnvRow({
   name,
   entry,
@@ -3818,9 +3712,7 @@ function EnvRow({
 }: {
   name: string;
   entry: EnvVar | undefined;
-  /** The project this row's variable belongs to; none for every project's. */
   projectId?: string;
-  /** The open project saves its own value under this name. */
   setInProject?: boolean;
 }) {
   const workspace = useWorkspace();
@@ -3844,7 +3736,6 @@ function EnvRow({
     setSaving(true);
     try {
       const saved = await mutSetEnvVar.runAsHeadlessPromise(workspace, { key: name, value: value.trim(), projectId }, {});
-      // The server may normalize a plain value back to what was already stored.
       const vars = projectId ? saved.projectVars : saved.vars;
       setValue(plain ? vars?.find((v) => v.key === name)?.value ?? "" : "");
     } catch (err) {
@@ -3893,8 +3784,8 @@ function EnvRow({
               disabled={saving}
             />
           )}
-          {plain && entry?.inProcessEnv && <Badge>{m.settings_page_overridden_by_env()}</Badge>}
-          {plain && !entry?.inProcessEnv && setInProject && <Badge>{m.settings_env_set_in_project()}</Badge>}
+          {plain && entry.inProcessEnv && <Badge>{m.settings_page_overridden_by_env()}</Badge>}
+          {plain && !entry.inProcessEnv && setInProject && <Badge>{m.settings_env_set_in_project()}</Badge>}
         </td>
         <td>
           {entry && !(plain && dirty && value.trim()) ? (
@@ -3922,7 +3813,6 @@ function EnvRow({
   );
 }
 
-/** The in-table row for a new custom variable (opened by "Add variable"). */
 function AddVarRow({ projectId, onDone }: { projectId?: string; onDone: () => void }) {
   const workspace = useWorkspace();
 
@@ -4010,7 +3900,6 @@ function AddVarRow({ projectId, onDone }: { projectId?: string; onDone: () => vo
 
 const ENV_TABLE_CLASS_NAME = "env-table w-full table-fixed border-collapse text-base [&_td:first-child]:w-[32%] [&_td:first-child]:wrap-anywhere [&_.badge]:ms-2 [&_td]:h-12 [&_td]:pt-0 [&_td]:pe-2.5 [&_td]:pb-0 [&_td]:ps-0 [&_td]:align-middle [&_td]:border-b [&_td]:border-b-border-variant [&_tr:last-child_td]:border-b-0 [&_td:last-child]:w-29 [&_td:last-child]:whitespace-nowrap [&_td:last-child]:text-end [&_td[colspan]]:whitespace-normal [&_td[colspan]]:text-start [&_.icon-btn]:ms-2 [&_.icon-btn]:align-middle";
 
-/** The variable an agent row opened Environment for, until its row takes focus. Each tab mounts its own view. */
 let pendingEnvFocus: string | null = null;
 
 function EnvVarsSection({ project }: { project: Project | null }) {
@@ -4026,13 +3915,12 @@ function EnvVarsSection({ project }: { project: Project | null }) {
     pendingEnvFocus = null;
     row?.focus({ preventScroll: true });
     row?.scrollIntoView({ block: "center" });
-  }, [loaded]);
+  }, [loaded, elementId]);
   const projectVars = settings?.projectVars ?? [];
   const loadError = settings ? null : varsQuery.error?.message ?? null;
   const [adding, setAdding] = useState(false);
   const [addingToProject, setAddingToProject] = useState(false);
 
-  // Recommended keys first (fixed order), then custom variables in file order.
   const customKeys =
     vars === null ? [] : vars.map((v) => v.key).filter((k) => !RECOMMENDED_ENV_KEYS.includes(k));
   const names = [...RECOMMENDED_ENV_KEYS, ...customKeys];
@@ -4075,7 +3963,6 @@ function EnvVarsSection({ project }: { project: Project | null }) {
           </table>
         )}
         {vars?.some((v) => v.key === "TRACKIO_SERVER_URL" || v.key === "TRACKIO_SPACE_ID") && (
-          // Any change to the saved Trackio values, from here or elsewhere, resets an old result.
           <TrackioCheck
             key={vars.filter((v) => v.key.startsWith("TRACKIO_")).map((v) => `${v.key}=${v.value ?? v.maskedValue}`).join()}
             space={vars.some((v) => v.key === "TRACKIO_SPACE_ID")}
@@ -4150,8 +4037,6 @@ function TrackioCheck({ space }: { space: boolean }) {
   );
 }
 
-// --- appearance ----------------------------------------------------------------
-
 const THEME_OPTIONS: {
   value: ThemePreference;
   label: () => string;
@@ -4191,8 +4076,6 @@ function AppearanceTab() {
   const [coloredMarkdown, setColoredMarkdown] = useColoredMarkdown();
   const [chatWidth, setChatWidth] = useChatWidth();
 
-  // Arrow keys move selection relative to the focused radio, with focus
-  // following the new choice (WAI-ARIA radio pattern).
   const onKeyDown = (e: React.KeyboardEvent) => {
     const dir =
       e.key === "ArrowRight" || e.key === "ArrowDown"
@@ -4295,8 +4178,6 @@ function AppearanceTab() {
   );
 }
 
-// --- updates -----------------------------------------------------------------
-
 const CHANNEL_LABELS: Record<InstallChannel, () => string> = {
   installer: m.updates_channel_installer,
   "app-bundle": m.updates_channel_app,
@@ -4308,7 +4189,6 @@ const CHANNEL_LABELS: Record<InstallChannel, () => string> = {
   unknown: m.updates_channel_unknown,
 };
 
-/** What to do about updates when orx can't do them itself. */
 const MANUAL_UPDATE_HINT: Partial<Record<InstallChannel, () => string>> = {
   cargo: m.updates_hint_cargo,
   homebrew: m.updates_hint_homebrew,
@@ -4321,8 +4201,6 @@ function UpdatesTab() {
 
   const { status, error: loadError } = useUpdateStatus();
   const runtime = useRuntime();
-  // Per-action only so the right button reads "Working…"; installing locks the
-  // switches too, since its answer replaces the whole status.
   const [busy, setBusy] = useState<"apply" | "cli" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const channelGroupRef = useRef<HTMLDivElement>(null);
@@ -4406,7 +4284,7 @@ function UpdatesTab() {
               <p>
                 {restart.error
                   ? m.update_banner_restart_failed({ error: restart.error })
-                  : m.settings_restart_version({ installed: ltr(status.installedVersion ?? "—"), current: ltr(status.current ?? status.installedVersion ?? "—") })}
+                  : m.settings_restart_version({ installed: ltr(status.installedVersion ?? "—"), current: ltr(status.current) })}
               </p>
             </div>
             {status.canRestart && (
@@ -4531,7 +4409,8 @@ function BugReportsRow() {
   const workspace = useWorkspace();
   const settings = useQuery(workspace.queries.getBugReportsQuery());
   const save = useMutate(mutSetBugReports);
-  const failure = save.error ?? settings.error;
+  const failure: unknown = save.error ?? settings.error;
+  const failureText = failure instanceof Error ? failure.message : String(failure);
   const label = m.settings_bug_reports_linear();
 
   return (
@@ -4539,7 +4418,7 @@ function BugReportsRow() {
       <div>
         <div className="project-default-title text-base font-medium">{label}</div>
         <p>{m.settings_bug_reports_linear_description()}</p>
-        {failure && <div className="error">{failure instanceof Error ? failure.message : String(failure)}</div>}
+        {failure ? <div className="error">{failureText}</div> : null}
       </div>
       <Switch
         type="button"
@@ -4558,8 +4437,9 @@ function TelemetryTab() {
   const settingsQuery = useQuery(workspace.queries.getTelemetryQuery());
   const settings = settingsQuery.data ?? null;
   const save = useMutate(mutSetTelemetry);
-  const failure = save.error ?? settingsQuery.error;
-  const error = failure ? (failure instanceof Error ? failure.message : String(failure)) : null;
+  const failure: unknown = save.error ?? settingsQuery.error;
+  const failureText = failure instanceof Error ? failure.message : String(failure);
+  const error = failure ? failureText : null;
 
   return (
     <>
@@ -4598,8 +4478,6 @@ function TelemetryTab() {
   );
 }
 
-/** Offered only inside the macOS app: the bundle carries an `orx` its owner's
- *  terminal can't see until it's linked onto PATH. */
 function InstallCliRow({
   busy,
   disabled,
@@ -4612,8 +4490,6 @@ function InstallCliRow({
   const workspace = useWorkspace();
 
   const [result, setResult] = useState<InstalledCli | null>(null);
-  // Set once a plain install was refused for an existing orx on PATH; the retry
-  // is what makes the backend's "re-run with --force" reachable from here.
   const [needsForce, setNeedsForce] = useState(false);
 
   const install = (force: boolean) =>
@@ -4623,10 +4499,9 @@ function InstallCliRow({
           setResult(r);
           setNeedsForce(false);
         })
-        .catch((e) => {
-          // Only the PATH-collision refusal is retryable with force; an
-          // unrelated failure must not relabel the button "Replace anyway".
-          setNeedsForce(!force && String(e?.message ?? e).includes("--force"));
+        .catch((e: unknown) => {
+          const message: unknown = typeof e === "object" && e !== null && "message" in e ? e.message : undefined;
+          setNeedsForce(!force && String(message ?? e).includes("--force"));
           throw e;
         }),
     );
@@ -4662,8 +4537,6 @@ function InstallCliRow({
   );
 }
 
-// --- project defaults ----------------------------------------------------------
-
 function GithubSettings({ remote }: { remote: boolean }) {
   const workspace = useWorkspace();
   const {
@@ -4678,8 +4551,9 @@ function GithubSettings({ remote }: { remote: boolean }) {
   useQuery({ ...githubAccountQuery(), enabled: Boolean(settings?.githubAuthenticated) });
   useQuery({ ...githubOrganizationsQuery(), enabled: Boolean(settings?.githubAuthenticated) });
   const save = useMutate(mutSetGithubForNewProjects);
-  const failure = save.error ?? settingsQuery.error;
-  const error = failure ? (failure instanceof Error ? failure.message : String(failure)) : null;
+  const failure: unknown = save.error ?? settingsQuery.error;
+  const failureText = failure instanceof Error ? failure.message : String(failure);
+  const error = failure ? failureText : null;
 
   const load = async () => {
     await settingsQuery.refetch({ cancelRefetch: false });
@@ -4867,8 +4741,6 @@ function OverleafCard() {
   );
 }
 
-// --- git -----------------------------------------------------------------------
-
 export function GitTab({ project }: { project: Project }) {
   const { portalContainer } = useContext(WorkspaceDomContext);
 
@@ -4903,7 +4775,6 @@ export function GitTab({ project }: { project: Project }) {
 
   const syncErrorMessage = (err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
-    // Repository creation names the organization and how to regain access.
     if (message.startsWith("GitHub denied repository creation")) {
       return message;
     }
@@ -5021,8 +4892,6 @@ export function GitTab({ project }: { project: Project }) {
   );
 }
 
-// --- storage (data directory) ------------------------------------------------
-
 const DATA_DIR_SOURCE_LABEL: Record<DataDirSettings["source"], () => string> = {
   env: m.storage_source_env,
   config: m.storage_source_saved,
@@ -5030,7 +4899,7 @@ const DATA_DIR_SOURCE_LABEL: Record<DataDirSettings["source"], () => string> = {
   default: m.storage_source_default,
 };
 
-const MOVE_PHASE_LABELS: Record<string, () => string> = {
+const MOVE_PHASE_LABELS: Partial<Record<string, () => string>> = {
   preparing: m.storage_preparing,
   copying: m.storage_copying,
   verifying: m.storage_verifying,
@@ -5065,12 +4934,9 @@ function StorageTab() {
     if (settings) setPath((current) => current || settings.current);
   }, [settings]);
 
-  // Subscribe to move progress streamed over the shared SSE.
   useEffect(() => {
     return onDataDirMove((ev) => {
       if (ev.type === "progress") {
-        // The "preparing" tick reports total 0 (sized after the checkpoint);
-        // keep the last known non-zero total so the bar doesn't flicker to 0.
         setMove((m) => {
           const prevTotal = m.kind === "moving" ? m.total : 0;
           return {
@@ -5083,13 +4949,12 @@ function StorageTab() {
       } else if (ev.type === "done") {
         setMove({ kind: "done", oldPathLeft: ev.oldPathLeft });
         setValidation(null);
-        // The acknowledged snapshot seeds the new path.
         setPath("");
-      } else if (ev.type === "error") {
+      } else {
         setMove({ kind: "error", message: ev.error });
       }
     });
-  }, []);
+  }, [onDataDirMove]);
 
   const envForced = settings?.source === "env";
   const trimmed = path.trim();
@@ -5109,7 +4974,7 @@ function StorageTab() {
     }
   }
 
-  async function startMove(e: React.FormEvent) {
+  function startMove(e: React.FormEvent) {
     e.preventDefault();
     if (move.kind === "moving" || !trimmed || unchanged) return;
     setError(null);
@@ -5182,7 +5047,7 @@ function StorageTab() {
                   {validation.sameFilesystem ? m.storage_same_disk() : ""}.
                 </p>
               )}
-              {validation && validation.ok === false && validation.error && (
+              {validation && ! validation.ok && validation.error && (
                 <div className="error">{validation.error}</div>
               )}
               {error && <div className="error">{error}</div>}
@@ -5218,7 +5083,7 @@ function StorageTab() {
                 <Button
                   type="button"
 
-                  onClick={check}
+                  onClick={() => void check()}
                   disabled={checking || !trimmed || unchanged || move.kind === "moving"}
                 >
                   {checking ? m.common_checking() : m.settings_check()}
@@ -5239,28 +5104,19 @@ function StorageTab() {
   );
 }
 
-// --- instances ---------------------------------------------------------------
 
-
-/** Runtime: live instances show elapsed-so-far, finished ones total duration.
- *  Both start at submission time, so provisioning/queue time is included —
- *  that's the span the provider bills for. */
 function runtimeLabel(inst: Run): string {
   if (runActive(inst.status)) return fmtDuration(Date.now() - inst.createdAt);
   if (inst.endedAt) return fmtDuration(inst.endedAt - inst.createdAt);
   return "—";
 }
 
-/** Kaggle reports naive UTC timestamps. */
 function kaggleTime(value: string | null): number | null {
   if (!value) return null;
   const ms = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(value) ? value : `${value}Z`);
   return Number.isNaN(ms) ? null : ms;
 }
 
-/** One section's table: backend (logo + flavor), status, started, runtime.
- *  `kernels` adds Kaggle kernels that are live on the user's accounts but are
- *  not one of `instances` (started elsewhere, or no longer followed by orx). */
 function InstancesTable({ instances, kernels = [], emptyLabel }: { instances: Run[]; kernels?: KaggleLiveKernel[]; emptyLabel: string }) {
   if (instances.length === 0 && kernels.length === 0) {
     return <p className="instances-empty m-0 rounded-lg border border-border bg-background py-3.5 px-4 text-base text-subtext">{emptyLabel}</p>;
@@ -5278,7 +5134,6 @@ function InstancesTable({ instances, kernels = [], emptyLabel }: { instances: Ru
         </thead>
         <tbody>
           {instances.map((inst) => {
-            // HF jobs carry their dashboard URL; Modal stores only a sandbox id.
             const url = typeof inst.backend?.url === "string" ? inst.backend.url : undefined;
             return (
               <tr key={inst.id}>
@@ -5355,8 +5210,6 @@ function ComputeActivity({ projectId, onViewHistory }: { projectId?: string; onV
   const kaggleQuery = useQuery(getKaggleLiveKernelsQuery());
   const refreshing = query.isFetching || kaggleQuery.isFetching;
 
-  // Re-render every 30s so live rows' Runtime keeps counting (client-side
-  // only — the minute-level display doesn't warrant a refetch).
   const [, setTick] = useState(0);
   useEffect(() => {
     const t = setInterval(() => setTick((n) => n + 1), 30_000);
@@ -5440,10 +5293,6 @@ function InstanceHistory({ projectId, onBack }: { projectId?: string; onBack: ()
   );
 }
 
-// --- embedded view -----------------------------------------------------------
-
-/** One project's name, folder, GitHub publishing and deletion. */
-/** A text setting saved when it loses focus or on Enter; empty follows the default the placeholder shows. */
 function DefaultedInput({ label, value, placeholder, onCommit }: { label: string; value: string; placeholder: string; onCommit: (value: string) => void }) {
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
@@ -5472,14 +5321,10 @@ const SLURM_FIELDS = [
   { key: "qos", label: m.settings_slurm_qos },
 ] as const;
 
-/**
- * The project's own `#SBATCH` defaults and Kubernetes namespace, shown once its runs go
- * to that backend, or while it still holds values for one.
- */
 function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeSettings; settings: ProjectSettings; save: (edit: ProjectSettingsEdit) => void }) {
   const { getSlurmSettingsQuery, getK8sSettingsQuery } = useWorkspace().queries;
   const own = settings.slurm ?? {};
-  const backend = (compute.projectDefault ?? machineDefault(compute)).backend;
+  const { backend } = (compute.projectDefault ?? machineDefault(compute));
   const showSlurm = backend === "slurm" || Object.keys(own).length > 0;
   const showK8s = backend === "k8s" || settings.k8sNamespace !== undefined;
   const slurm = useQuery({ ...getSlurmSettingsQuery(), enabled: showSlurm });
@@ -5501,7 +5346,7 @@ function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeS
                 key={key}
                 label={label()}
                 value={own[key] ?? ""}
-                placeholder={slurm.data?.[key] ?? m.settings_page_cluster_default()}
+                placeholder={slurm.data[key] ?? m.settings_page_cluster_default()}
                 onCommit={(value) => save({ slurm: { ...own, [key]: value || undefined } })}
               />
             ))}
@@ -5529,7 +5374,6 @@ function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeS
   );
 }
 
-/** What new chats and runs in the project start with; each follows the default until the project sets its own. */
 function ProjectDefaults({ project, onOpenAgents }: { project: Project; onOpenAgents: () => void }) {
   const workspace = useWorkspace();
   const { getComputeSettingsQuery, getProjectSettingsQuery, getUiStateQuery, getHarnessesQuery } = workspace.queries;
@@ -5674,7 +5518,6 @@ function ProjectSettings({ project, onRemoved, onOpenAgents }: { project: Projec
   );
 }
 
-/** One settings section's content, shown in the middle pane in place of chat. */
 export function SettingsView({
   tab,
   project,
@@ -5695,7 +5538,6 @@ export function SettingsView({
     const stack = section?.parentElement;
     if (!section || !stack) return;
     const reveal = () => section.scrollIntoView({ block: "start" });
-    // Earlier sections load asynchronously; keep the target visible until the user interacts.
     const observer = new ResizeObserver(reveal);
     observer.observe(stack);
     reveal();

@@ -7,7 +7,7 @@ import { forgetMachine, showRemoteHostDialog } from "./RemoteHostDialog";
 import { DirectionProvider } from "@base-ui/react/direction-provider";
 
 import { Check, ChevronsUpDown, CircleArrowUp, CloudOff, Info, Laptop, Plus, Power, Server, Trash2, Unplug } from "lucide-react";
-import { type RemoteSessionInfo, type RemoteSessionStatus, type RuntimeInfo } from "../api";
+import type { RemoteSessionInfo, RemoteSessionStatus, RuntimeInfo } from "../api";
 import { autoDir, ltr } from "../i18n";
 import { m } from "../paraglide/messages.js";
 import { mutDisconnectRemote, mutStopRemoteHost, mutUpdateRemote } from "../queries/settings";
@@ -30,7 +30,6 @@ export function remoteConnection(status: RemoteSessionStatus) {
 const canUpdate = (session: RemoteSessionInfo) =>
   session.updateAvailable && (session.status === "connected" || session.status === "needsUpdate");
 
-/** Holds the check's width on every row so statuses line up. */
 function Selected() {
   return (
     <span className="flex size-3.5 shrink-0">
@@ -55,7 +54,6 @@ function SessionStatus({ status }: { status: RemoteSessionStatus }) {
   );
 }
 
-/** The workspace's machine as the status strip shows it: `current` is null for this computer, `live` whether its event stream is up. */
 export function useMachineState(runtime: RuntimeInfo) {
   const machines = useMachines();
   const { onConnectionChange, isConnected } = useWorkspace().events;
@@ -70,7 +68,6 @@ export function WorkspaceConnection({
   corner = false,
 }: {
   runtime: RuntimeInfo;
-  /** On error screens, fixed in the window's corner; otherwise the status strip's segment, which grows into its free space. */
   corner?: boolean;
 }) {
   const { portalContainer } = useContext(WorkspaceDomContext);
@@ -82,7 +79,6 @@ export function WorkspaceConnection({
   const label = runtime.kind === "local" ? m.projects_local() : runtime.session.host;
   const { current, live } = useMachineState(runtime);
   const machine = runtime.kind === "ssh" ? autoDir(label) : label;
-  // In the strip, a machine that can't be reached is the offline notice: the cloud and its name in amber.
   const offline = !corner && (current?.state === "disconnected" || !live);
   const session = runtime.kind === "ssh"
     ? machines.sessions.find((entry) => entry.id === runtime.session.id) ?? runtime.session
@@ -95,7 +91,6 @@ export function WorkspaceConnection({
   const triggerName = status
     ? m.remote_machine_switcher_status({ machine, status })
     : m.remote_machine_switcher({ machine });
-  // Bottom row of the status strip, in the window's corner (app.css, --strip-corner).
   const triggerShape = corner ? "gap-1.5 rounded-none px-2.5 py-1.5" : "h-9 flex-1 gap-2.5 rounded-md rounded-es-(--strip-corner) px-2";
   const triggerTone = corner
     ? current
@@ -156,7 +151,6 @@ export function WorkspaceConnection({
                 align="start"
                 sideOffset={6}
                 collisionPadding={8}
-                // Above the z-100 SSH repair overlay, which keeps this switcher reachable.
                 className="z-110"
               >
                 <Menu.Popup
@@ -301,7 +295,7 @@ export function WorkspaceConnection({
                         }
                         closeOnClick={false}
                         disabled={loadingStopPreview}
-                        onClick={async () => {
+                        onClick={() => { void (async () => {
                           setLoadingStopPreview(true);
                           try {
                             const preview = await getRemoteStopPreview();
@@ -327,7 +321,7 @@ export function WorkspaceConnection({
                           } finally {
                             setLoadingStopPreview(false);
                           }
-                        }}
+                        })(); }}
                       >
                         <Power size={14} className="shrink-0" aria-hidden="true" />
                         {m.remote_stop_host()}
@@ -343,7 +337,7 @@ export function WorkspaceConnection({
                 aria-label={triggerName}
                 className={`flex min-w-0 items-center border text-start transition-[background,border-color] duration-120 ease-standard focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-focus focus-visible:outline-offset-2 ${triggerShape} ${triggerTone}`}
               >
-                {offline ? <CloudOff size={corner ? 14 : 16} className="shrink-0" aria-hidden="true" />
+                {offline ? <CloudOff size={16} className="shrink-0" aria-hidden="true" />
                   : current?.state === "connecting" || current?.state === "updating" ? <Spinner className={`${corner ? "size-3.5" : "size-4"} border-accent-blue-border border-t-accent-blue-strong`} />
                   : current?.state === "disconnected" ? <Unplug size={corner ? 14 : 16} className="shrink-0" aria-hidden="true" />
                     : runtime.kind === "ssh"

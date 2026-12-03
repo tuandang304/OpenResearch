@@ -23,12 +23,12 @@ export function useDialogFocus(
       .filter((control) => control.tabIndex >= 0 && !control.matches(":disabled") && !control.closest("[inert]")
         && control.getClientRects().length > 0 && getComputedStyle(control).visibility !== "hidden");
     const controls = focusable();
-    (controls.find((control) => control.matches(initialSelector)) ?? controls[0] ?? dialog).focus();
+    (controls.find((control) => control.matches(initialSelector)) ?? controls.at(0) ?? dialog).focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.key !== "Tab") return;
       const controls = focusable();
-      const first = controls[0];
+      const first = controls.at(0);
       const last = controls.at(-1);
       if (!first || !last) {
         event.preventDefault();

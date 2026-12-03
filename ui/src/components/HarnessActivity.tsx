@@ -80,7 +80,7 @@ export function HarnessActivity({
   const startedAt = activity.startedAt ?? mountedAt.current;
   const quietFor = now - lastChange.current.at;
   const stalled = activity.phase !== "waiting" && quietFor >= TURN_STALL_MS;
-  const current = activity.current;
+  const { current } = activity;
   const currentDescription = current ? describe(current) : null;
   const currentTiming = current ? timings.current.get(current.id) : undefined;
   const tail = current ? outputTail(current.state?.output) : "";

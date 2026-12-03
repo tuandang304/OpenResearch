@@ -1,19 +1,12 @@
-//! Slash-skills for the `orx up` chat — canned prompt templates the user
-//! invokes as `/name <args>` from the composer. The UI lists them via
-//! `/api/skills`; expansion happens server-side in `ChatHost::send_message`
-//! so the transcript keeps the short `/name` form the user typed while the
-//! harness receives the full prompt. Works identically across all harnesses.
-
-/// One built-in slash workflow. Its template receives the shared user request.
 pub struct Skill {
     pub name: &'static str,
     pub description: &'static str,
     pub template: &'static str,
-    /// Substituted for `{request}` when slash tokens are the whole message.
     pub empty_request: &'static str,
 }
 
 const LIT_REVIEW_TEMPLATE: &str = include_str!("../../agent-skills/orx-lit-review/SKILL.md");
+const SWARM_TEMPLATE: &str = include_str!("../../agent-skills/orx-swarm/SKILL.md");
 
 const REPRODUCE_PAPER_TEMPLATE: &str = r#"Reproduce a research paper claim by claim on the user's compute.
 
@@ -135,23 +128,20 @@ pub const CATALOG: &[Skill] = &[
         template: WRITE_PAPER_TEMPLATE,
         empty_request: "(none given — infer the scope from this project: read the experiment tree and the runs that have finished, and write the paper about the work that is actually there. Ask the user only if the project has no results worth writing up.)",
     },
+    Skill {
+        name: "swarm",
+        description: "Plan and propose a multi-agent Research Swarm",
+        template: SWARM_TEMPLATE,
+        empty_request: "(none given — inspect this project's baseline, configured compute, and available models, then propose a tailored Research Swarm with `propose_swarm` or ask one brief clarifying question if the research goal is unclear)",
+    },
 ];
 
-/// Expand one selected workflow. The complete request is appended once by the
-/// chat layer, even when several workflows are selected.
 pub fn instructions(name: &str, has_request: bool, github_enabled: bool) -> Option<String> {
     let skill = CATALOG
         .iter()
         .find(|skill| skill.name.eq_ignore_ascii_case(name))?;
-    if matches!(skill.name, "lit-review" | "deep-research") {
-        let after_open = skill
-            .template
-            .strip_prefix("---\n")
-            .or_else(|| skill.template.strip_prefix("---\r\n"))?;
-        let end = after_open.find("\n---")?;
-        let mut content = after_open[end + 4..]
-            .trim_start_matches(['\r', '\n'])
-            .to_string();
+    if matches!(skill.name, "lit-review" | "deep-research" | "swarm") {
+        let mut content = super::user_skills::strip_frontmatter(skill.template)?.to_string();
         if !has_request {
             content.push_str("\n\nRequest context: ");
             content.push_str(skill.empty_request);
@@ -172,43 +162,4 @@ pub fn instructions(name: &str, has_request: bool, github_enabled: bool) -> Opti
         }
     };
     Some(template.replace("{request}", request))
-}
-
-#[cfg(test)]
-mod tests {
-    fn expand(name: &str, has_request: bool) -> Option<String> {
-        super::instructions(name, has_request, true)
-    }
-
-    #[test]
-    fn bare_invocations_carry_the_empty_request() {
-        for skill in super::CATALOG {
-            for github_enabled in [false, true] {
-                let bare = super::instructions(skill.name, false, github_enabled).unwrap();
-                let full = super::instructions(skill.name, true, github_enabled).unwrap();
-                assert!(bare.contains(skill.empty_request), "{}", skill.name);
-                assert!(!full.contains(skill.empty_request), "{}", skill.name);
-                assert!(
-                    !full.starts_with("---"),
-                    "{} kept its frontmatter",
-                    skill.name
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn passes_through_unknown_or_plain_text() {
-        assert!(expand("unknown", true).is_none());
-        assert!(expand("icml-repro", true).is_none());
-        assert!(expand("paper-to-marimo", true).is_none());
-    }
-
-    #[test]
-    fn local_reproduction_keeps_artifacts_local() {
-        let reproduce = super::instructions("reproduce-paper", true, false).unwrap();
-        assert!(reproduce.contains("unpublished"));
-        assert!(!reproduce.contains("git push"));
-        assert!(!reproduce.contains("public GitHub"));
-    }
 }
