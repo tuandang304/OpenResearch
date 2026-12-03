@@ -13,7 +13,7 @@ export function experimentRows(experiments: Experiment[], runs: Run[]) {
   for (const group of grouped.values()) group.sort((a, b) => b.createdAt - a.createdAt);
   return experiments.map((experiment) => {
     const experimentRuns = grouped.get(experiment.id) ?? [];
-    const latestRun = experimentRuns[0];
+    const latestRun = experimentRuns.at(0);
     const liveRun = experimentRuns.find((run) => run.status === "running" || run.status === "starting");
     return {
       experiment,
@@ -35,7 +35,7 @@ export function filterExperimentRows(
   return rows.filter((row) => {
     if (filter === "active" && !row.liveRun) return false;
     if (filter === "failed" && !row.failed) return false;
-    const experiment = row.experiment;
+    const { experiment } = row;
     const text = [experiment.title, experiment.slug, experiment.branchName, experiment.description ?? ""].join(" ").toLocaleLowerCase(locale);
     return terms.every((term) => text.includes(term));
   }).sort((a, b) => {

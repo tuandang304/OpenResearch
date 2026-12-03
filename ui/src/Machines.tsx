@@ -32,7 +32,6 @@ function createMachine(queryClient: QueryClient, id: string, initialLocation = "
 
 type Machine = ReturnType<typeof createMachine>;
 
-// A file the desktop app was asked to open is on this computer, whichever machine is active.
 const isSharedFileOpen = (href: string) => href.startsWith("/open?");
 
 function browserLocation() {
@@ -49,12 +48,10 @@ function WorkspaceView({
 }: {
   machine: Machine;
   active: boolean;
-  /** Whether the machine can be reached; once it has been, its event stream stays open while hidden, so other machines' sidebars show its chats live. */
   streaming: boolean;
   replace: () => void;
 }) {
   const { workspace, router, id } = machine;
-  // Kept through a reconnect, so the stream that reopens repairs the gap.
   const [streamed, setStreamed] = useState(streaming);
   if (streaming && !streamed) setStreamed(true);
   const { DialogManager } = workspace.dialogs;
@@ -167,7 +164,8 @@ function MachineWorkspaces({
     new URL(location.href).searchParams.get("machine"),
   );
   const [restoring, setRestoring] = useState(Boolean(requested));
-  // The tab sign-in reserves is gone in a moment, so it opens no machine.
+  const restoringRef = useRef(restoring);
+  restoringRef.current = restoring;
   const [placeholder] = useState(() => location.pathname === "/remote-launch");
   useEffect(() => {
     const flush = () => {
@@ -195,7 +193,6 @@ function MachineWorkspaces({
   const workspacesRef = useRef(workspaces);
   workspacesRef.current = workspaces;
 
-  /** Starts or resumes the host's session and shows its workspace, at `href` when given. */
   async function connect(host: string, href?: string) {
     const session = await mutCreateRemoteSession.runAsHeadlessPromise(owner, host, {
       theme: getThemePreference(),
@@ -238,7 +235,6 @@ function MachineWorkspaces({
   }, [local]);
 
   useEffect(() => {
-    // The window's pending work is the local machine's, whichever machine is showing.
     const closeRequest = (event: Event) => {
       if (!(event instanceof CustomEvent)) return;
       const showing = workspaces.get(activeId) ?? local;
@@ -262,21 +258,21 @@ function MachineWorkspaces({
     );
   }, [local]);
 
-  // Every session gets a workspace, so the sidebar lists its chats before the user opens it.
   useEffect(() => {
     if (!sessionsQuery.data || placeholder) return;
+    const restoringNow = restoringRef.current;
     const live = new Set(sessionsQuery.data.map((session) => session.id));
     setWorkspaces((current) => {
       const kept = new Map(
         [...current].filter(([id]) => id === "local" || live.has(id)),
       );
       for (const id of live) {
-        if (!kept.has(id)) kept.set(id, createMachine(owner.queryClient, id, restoring && id === requested ? browserLocation() : "/"));
+        if (!kept.has(id)) kept.set(id, createMachine(owner.queryClient, id, restoringNow && id === requested ? browserLocation() : "/"));
       }
       return kept.size === current.size && [...kept.keys()].every((id) => current.has(id)) ? current : kept;
     });
     setActiveId((id) => (id === "local" || live.has(id) ? id : "local"));
-  }, [sessionsQuery.data]);
+  }, [sessionsQuery.data, placeholder, owner.queryClient, requested]);
 
   useEffect(() => {
     if (!restoring || !sessionsQuery.data || !requested) return;

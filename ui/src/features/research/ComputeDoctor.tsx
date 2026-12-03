@@ -29,7 +29,7 @@ export function ComputeDoctor() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-2 rounded-md border border-border bg-surface px-2.5 py-1">
-            <BackendLogo kind={TARGET_KIND[backend] ?? "local"} size={16} />
+            <BackendLogo kind={TARGET_KIND[backend]} size={16} />
             <select
               aria-label={m.research_backend()}
               value={backend}

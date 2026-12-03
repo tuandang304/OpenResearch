@@ -213,8 +213,10 @@ export function HarnessAccountsCard({ harness, remote }: { harness: Harness; rem
                   pools={group.pools}
                   limits={account.limits}
                   busy={busy != null}
-                  onSave={async (limits) => {
-                    if (await run(`limits:${account.id}`, () => updateHarnessAccount(harness.id, account.id, { limits }))) setEditing(null);
+                  onSave={(limits) => {
+                    void run(`limits:${account.id}`, () => updateHarnessAccount(harness.id, account.id, { limits })).then((saved) => {
+                      if (saved) setEditing(null);
+                    });
                   }}
                 />
               )}
@@ -713,7 +715,7 @@ export function DriveStorageCard() {
   const { saveDriveStorageSettings } = useWorkspace().api;
   const options = getDriveStorageSettingsQuery();
   const query = useQuery(options);
-  const data: DriveStorageSettings | undefined = query.data;
+  const { data }: { data: DriveStorageSettings | undefined } = query;
   const [folder, setFolder] = useState("");
   const [remote, setRemote] = useState("");
   const [saving, setSaving] = useState(false);
@@ -825,7 +827,7 @@ export function CheckpointStorageCard() {
   const { saveCheckpointSettings } = useWorkspace().api;
   const options = getCheckpointSettingsQuery();
   const query = useQuery(options);
-  const data: CheckpointSettings | undefined = query.data;
+  const { data }: { data: CheckpointSettings | undefined } = query;
   const [remote, setRemote] = useState("");
   const [interval, setIntervalMinutes] = useState("");
   const [saving, setSaving] = useState(false);

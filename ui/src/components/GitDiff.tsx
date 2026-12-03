@@ -1,7 +1,5 @@
 import { m } from "../paraglide/messages.js";
 import { fmtBytes, ltr } from "../i18n";
-// Mirror of openresearch.sh's GitDiff: per-file collapsible cards over
-// react-diff-view's unified view, with refractor syntax highlighting.
 
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -225,7 +223,7 @@ function fileStatus(file: FileData): string {
 
 export function GitDiffExplorer({ diff, partial = false }: { diff: string; partial?: boolean }) {
   const parsed = useMemo(() => parseDiffFiles(diff, partial), [diff, partial]);
-  const files = parsed.files;
+  const { files } = parsed;
   const items = useMemo(
     () =>
       files.map((file, index) => ({

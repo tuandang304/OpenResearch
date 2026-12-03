@@ -67,7 +67,7 @@ function ColabAccountCard({
   onStop: (account: string, endpoint: string) => void;
 }) {
   const { pauseColabAccount, removeColabAccount, setColabActiveAccount } = useWorkspace().api;
-  const account = saved.account;
+  const { account } = saved;
   const tier = colabTierLabel(account?.tier ?? null);
   const gpus = (account?.eligible ?? []).filter((id) => id !== "cpu").map((id) => colabAcceleratorLabel(id, accelerators));
   return (
@@ -296,7 +296,7 @@ export function ColabSection() {
   const accounts = s?.accounts ?? [];
   // The table sums what unpaused accounts can run, as @auto would pick.
   const usable = accounts.filter((saved) => !saved.paused).map((saved) => saved.account).filter((account): account is ColabAccount => account != null);
-  const rates = new Map((usable[0]?.rates ?? s?.account?.rates ?? []).map((rate) => [rate.id, rate]));
+  const rates = new Map((usable.at(0)?.rates ?? s?.account?.rates ?? []).map((rate) => [rate.id, rate]));
   const balances = usable.map((account) => account.balance).filter((balance): balance is number => balance != null);
   const balance = balances.length > 0 ? balances.reduce((sum, value) => sum + value, 0) : null;
   const eligibleLists = usable.map((account) => account.eligible).filter((list): list is string[] => list != null);

@@ -1274,6 +1274,7 @@ esac
         }
 
         fn term(&self, child: &std::process::Child) {
+            // SAFETY: kill only sends a signal to the child's process group; it touches no memory.
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGTERM);
             }

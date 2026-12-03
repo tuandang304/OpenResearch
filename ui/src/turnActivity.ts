@@ -28,7 +28,7 @@ export function currentTurnMessages(messages: readonly ChatMessage[]): ChatMessa
 export function turnActivity(messages: readonly ChatMessage[], awaitingInput = false): TurnActivity {
   const replies = currentTurnMessages(messages);
   const prompt = replies.length < messages.length ? messages[messages.length - replies.length - 1] : null;
-  const startedAt = prompt?.createdAt ?? replies[0]?.createdAt ?? null;
+  const startedAt = prompt?.createdAt ?? replies.at(0)?.createdAt ?? null;
   const steps: ChatPart[] = [];
   const signature: (string | number)[] = [];
   let tail: ChatPart | null = null;

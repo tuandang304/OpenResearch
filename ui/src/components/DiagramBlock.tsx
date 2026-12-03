@@ -102,7 +102,7 @@ export function DiagramBlock({ code, kind, source }: { code: string; kind: Diagr
   const ready = rendered.status === "ready" ? rendered.svg : null;
   const imageUrl = useMemo(() => ready ? svgDataUrl(ready) : null, [ready]);
   const copy = () => {
-    navigator.clipboard?.writeText(code).then(() => {
+    void navigator.clipboard.writeText(code).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });

@@ -1,4 +1,6 @@
-import { lazy, Suspense, type ComponentProps, type ComponentType, type ReactNode } from "react";
+import { createElement, lazy, Suspense, type ComponentType, type ReactNode } from "react";
+
+type PropsOf<C> = C extends ComponentType<infer P> ? P : never;
 
 /**
  * A named export loaded on first render, so heavy views (terminals, the tree
@@ -10,10 +12,10 @@ export function lazyNamed<Module, Name extends keyof Module>(
   name: Name,
   fallback: ReactNode = null,
 ) {
-  type Component = Module[Name] extends ComponentType<any> ? Module[Name] : never;
-  const Lazy = lazy(async () => ({ default: (await load())[name] as ComponentType<any> }));
-  function LazyNamed(props: ComponentProps<Component>) {
-    return <Suspense fallback={fallback}><Lazy {...props} /></Suspense>;
+  type Props = PropsOf<Module[Name]>;
+  const Lazy = lazy(async () => ({ default: (await load())[name] as ComponentType<object> }));
+  function LazyNamed(props: Props) {
+    return <Suspense fallback={fallback}>{createElement(Lazy, props as object)}</Suspense>;
   }
   LazyNamed.displayName = `Lazy(${String(name)})`;
   return LazyNamed;
