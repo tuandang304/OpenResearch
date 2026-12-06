@@ -1537,6 +1537,10 @@ fn router(state: AppState, remote_auth: Option<RemoteAuth>, reach: up_remote::Re
         )
         .route("/api/chat/sessions/{id}/respond", post(respond_chat))
         .route(
+            "/api/chat/sessions/{id}/permissions",
+            get(chat_permissions).post(edit_chat_permission),
+        )
+        .route(
             "/api/chat/sessions/{id}/swarm",
             get(swarm::get_session_swarm),
         )
@@ -12017,6 +12021,7 @@ fn default_true() -> bool {
 async fn respond_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<RespondReq>,
 ) -> ApiResult {
     reject_if_stopping(&state)?;
@@ -12035,11 +12040,47 @@ async fn respond_chat(
                 .filter(|annotation| !annotation.text.trim().is_empty())
                 .collect(),
             from: None,
+            from_page: headers.contains_key(header::ORIGIN),
             env: req.env,
         })
         .await
         .map_err(bad_request)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn chat_permissions(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let view = state
+        .chat
+        .permissions(&id)
+        .await
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(serde_json::to_value(view).map_err(bad_request)?))
+}
+
+async fn edit_chat_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(edit): Json<local::chat::permissions::RuleEdit>,
+) -> ApiResult {
+    reject_if_stopping(&state)?;
+    if !headers.contains_key(header::ORIGIN) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Permission rules change only from the OpenResearch window.".into(),
+        ));
+    }
+    let applied = state
+        .chat
+        .edit_permission(&id, edit)
+        .await
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    let view = state
+        .chat
+        .permissions(&id)
+        .await
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(json!({ "applied": applied, "permissions": view })))
 }
 
 async fn bridge_permission(

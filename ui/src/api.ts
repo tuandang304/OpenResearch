@@ -1383,7 +1383,7 @@ export interface ChatQuestionOption {
 
 export interface ChatPrompt {
   nativeChoices?: { id: string; label: string; kind: string }[];
-  kind: "plan" | "permission" | "question" | "env" | "instructions" | "swarm_setup";
+  kind: "plan" | "permission" | "question" | "env" | "instructions" | "swarm_setup" | "denial";
   resolved: boolean;
   plan?: string;
   synthesized?: boolean;
@@ -1404,6 +1404,35 @@ export interface ChatPrompt {
   instructionsVersion?: string;
   diff?: string;
   swarmSetup?: SwarmSetupProposal;
+  rule?: string;
+  deniedBy?: string;
+}
+
+export type PermissionScope = "user" | "project" | "local";
+export type PermissionList = "allow" | "deny" | "ask";
+
+export interface PermissionScopeView {
+  scope: PermissionScope;
+  path: string;
+  target?: string;
+  exists: boolean;
+  allow: string[];
+  deny: string[];
+  ask: string[];
+  overridden: string[];
+  error?: string;
+}
+
+export interface ChatPermissions {
+  scopes: PermissionScopeView[];
+  running: boolean;
+}
+
+export interface PermissionRuleEdit {
+  scope: PermissionScope;
+  list: PermissionList;
+  rule: string;
+  add: boolean;
 }
 
 export interface SwarmProposedAgent extends SwarmAgentConfig {
@@ -3303,6 +3332,13 @@ export function createApi(
 
   const respondChat = (sessionId: string, answer: PromptAnswer) =>
     post<{ ok: boolean }>(`/api/chat/sessions/${sessionId}/respond`, answer);
+  const getChatPermissions = (sessionId: string, signal?: AbortSignal) =>
+    get<ChatPermissions>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/permissions`, signal);
+  const editChatPermission = (sessionId: string, edit: PermissionRuleEdit) =>
+    post<{ applied: "live" | "restart" | "nextStart"; permissions: ChatPermissions }>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/permissions`,
+      edit,
+    );
   const getLocalModels = (signal?: AbortSignal) => get<LocalModelConnection[]>("/api/local-models", signal);
   const discoverLocalModels = (request: { baseUrl: string; apiKey: string }) => post<{ models: string[]; ownedBy?: string | null }>("/api/local-models/discover", request);
   const connectLocalModel = (request: { name: string; baseUrl: string; apiKey: string; model: string; contextWindow: number }) => post<{ model: string; created: boolean }>("/api/local-models", request);
@@ -3747,6 +3783,8 @@ export function createApi(
     stopAndArchiveChat,
     stopBackgroundTask,
     respondChat,
+    getChatPermissions,
+    editChatPermission,
     getLocalModels,
     discoverLocalModels,
     connectLocalModel,

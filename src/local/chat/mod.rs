@@ -4,6 +4,7 @@ pub mod env_request;
 pub(crate) mod handoff;
 pub mod instructions;
 pub mod news;
+pub mod permissions;
 pub mod project_move;
 pub(crate) mod subagent;
 mod usage_hold;
@@ -798,6 +799,10 @@ pub struct WirePrompt {
     pub diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_setup: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -8402,6 +8407,9 @@ impl ChatHost {
         if prompt.kind == "env" {
             return self.answer_env_request(session, prompt, req).await;
         }
+        if prompt.kind == "denial" {
+            return self.answer_denial(session, prompt, req).await;
+        }
         if prompt.kind == "instructions" {
             return self.answer_instructions(session, prompt, req).await;
         }
@@ -8984,6 +8992,8 @@ pub struct PromptAnswer {
     pub annotations: Vec<TextAnnotation>,
     #[serde(skip)]
     pub from: Option<String>,
+    #[serde(skip)]
+    pub from_page: bool,
     #[serde(default)]
     pub env: Vec<env_request::EnvAnswer>,
 }

@@ -303,6 +303,7 @@ import {
   type ComposerCommandName,
   type SlashCommandContext,
 } from "../composerCommands";
+import { PermissionsDialog } from "./PermissionsDialog";
 import { ResumeDialog } from "./ResumeDialog";
 import { bashCommand, withoutBashPrefix } from "../bashCommand";
 import { loadReadDemoSessions, markDemoSessionRead } from "../demoSessionState";
@@ -1840,6 +1841,22 @@ function PromptCard({
     );
   }
 
+  if (p.kind === "denial" && p.resolved) {
+    const choice = p.answers?.[0];
+    return (
+      <div role="status" className="flex items-center gap-2 py-1 text-sm text-subtext">
+        {choice === "deny"
+          ? <X size={15} className="shrink-0" aria-hidden="true" />
+          : <Check size={15} className="shrink-0 text-accent-green" aria-hidden="true" />}
+        <span className="min-w-0 wrap-anywhere">
+          {choice === "always" && p.rule
+            ? m.chat_denial_always_done({ rule: ltr(p.rule) })
+            : choice === "deny" ? m.chat_denial_kept() : m.chat_denial_once_done()}
+        </span>
+      </div>
+    );
+  }
+
   if (p.resolved) {
     if (p.kind === "permission") return null;
     if (p.kind === "plan") {
@@ -1940,7 +1957,9 @@ function PromptCard({
     );
   }
 
-  if (p.kind === "permission") {
+  if (p.kind === "permission" || p.kind === "denial") {
+    const denial = p.kind === "denial";
+    const byRule = denial && p.deniedBy === "rule";
     const toolInput = p.toolInput ?? {};
     const summary =
       inputString(toolInput, "command", "cmd", "filePath", "file_path", "path") ||
@@ -1962,7 +1981,7 @@ function PromptCard({
           <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-accent-amber-subtle text-accent-amber">
             <TriangleAlert size={16} strokeWidth={1.5} aria-hidden="true" />
           </span>
-          <span id={headingId} className="text-base font-semibold text-text">{m.chat_panel_approval_required()}</span>
+          <span id={headingId} className="text-base font-semibold text-text">{denial ? m.chat_denial_heading() : m.chat_panel_approval_required()}</span>
         </div>
         <div className="flex flex-col gap-3 px-3.5 py-3">
           {alphaxivWrite
@@ -1973,7 +1992,24 @@ function PromptCard({
               {summary}
             </code>
           )}
-          {!done && p.nativeChoices?.length ? (
+          {byRule && <div className="text-sm text-subtext">{m.chat_denial_by_rule()}</div>}
+          {denial ? !done && (
+            <div className="prompt-actions flex flex-wrap items-center justify-end gap-2 pt-0.5">
+              <Button size="small" variant="ghost" onClick={() => { void respond({ approve: false, answers: ["deny"] }); }}>
+                {m.chat_denial_keep()}
+              </Button>
+              {!byRule && p.rule && (
+                <Button size="small" onClick={() => { void respond({ approve: true, answers: ["always"] }); }}>
+                  {m.chat_denial_always({ rule: ltr(p.rule) })}
+                </Button>
+              )}
+              {!byRule && (
+                <Button ref={allowRef} size="small" variant="primary" onClick={() => { void respond({ approve: true, answers: ["once"] }); }}>
+                  {m.chat_denial_once()}
+                </Button>
+              )}
+            </div>
+          ) : !done && p.nativeChoices?.length ? (
             <div className="prompt-actions flex flex-wrap items-center justify-end gap-2 pt-0.5">
               {p.nativeChoices.map((choice) => (
                 <Button key={choice.id} size="small" onClick={() => { void respond({ answers: [choice.id], approve: choice.kind.startsWith("allow") }); }}>
@@ -5334,9 +5370,10 @@ export function ChatPanel({
     if (activeHarness.id === "claude-code" && command === setup?.login && !activeHarness.loginEligible) return undefined;
     return harnessSetupPath(activeHarness, setup, command);
   };
+  const supportsPermissions = !!openSession && openSession.harness === "claude-code";
   const commands = useMemo(
-    () => commandsForHarness(skills, planActivation, activeHarness?.supportsCompaction),
-    [skills, planActivation, activeHarness?.supportsCompaction],
+    () => commandsForHarness(skills, planActivation, activeHarness?.supportsCompaction, supportsPermissions),
+    [skills, planActivation, activeHarness?.supportsCompaction, supportsPermissions],
   );
   const shellCommand = bashCommand(draft);
   const bashMode = shellCommand !== null;
@@ -5647,6 +5684,18 @@ export function ChatPanel({
       case "compact":
         void compactSession();
         return false;
+      case "permissions":
+        if (!openSession || openSession.harness !== "claude-code") {
+          showAlert(m.permissions_command_unavailable(), "info");
+          return false;
+        }
+        showCustomDialog({
+          component: PermissionsDialog,
+          props: { sessionId: openSession.id },
+          onConfirm: () => {},
+          onCancel: "close",
+        });
+        return true;
       case "goal":
         setGoalScope(composerScopeRef.current);
         return false;

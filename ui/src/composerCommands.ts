@@ -14,7 +14,7 @@ export function commandLabel(skill: SkillInfo): string {
   return `${skill.plugin ? `${commandDisplayName(skill.plugin)}: ` : ""}${commandDisplayName(skill.name)}`;
 }
 
-export const COMPOSER_COMMANDS = ["plan", "goal", "new", "resume", "model", "compact", "copy", "export", "side"] as const;
+export const COMPOSER_COMMANDS = ["plan", "goal", "new", "resume", "model", "compact", "permissions", "copy", "export", "side"] as const;
 
 export type ComposerCommandName = (typeof COMPOSER_COMMANDS)[number];
 
@@ -25,18 +25,20 @@ const COMMAND_DESCRIPTIONS: Record<ComposerCommandName, () => string> = {
   resume: () => m.resume_command_description(),
   model: () => m.model_command_description(),
   compact: () => m.compact_command_description(),
+  permissions: () => m.permissions_command_description(),
   copy: () => m.copy_command_description(),
   export: () => m.export_command_description(),
   side: () => m.side_command_description(),
 };
 
-function composerCommand(name: ComposerCommandName, supportsCompaction: boolean): SkillInfo {
-  const disabled = name === "compact" && !supportsCompaction;
+function composerCommand(name: ComposerCommandName, supportsCompaction: boolean, supportsPermissions: boolean): SkillInfo {
+  const disabled = (name === "compact" && !supportsCompaction) || (name === "permissions" && !supportsPermissions);
   return {
     name,
     disabled,
     get description() {
-      return disabled ? m.chat_compact_unsupported() : COMMAND_DESCRIPTIONS[name]();
+      if (!disabled) return COMMAND_DESCRIPTIONS[name]();
+      return name === "compact" ? m.chat_compact_unsupported() : m.permissions_command_unavailable();
     },
     source: "command",
   };
@@ -152,9 +154,10 @@ export function commandsForHarness(
   skills: SkillInfo[],
   planActivation: "permission" | "command" | null | undefined,
   supportsCompaction = false,
+  supportsPermissions = false,
 ): SkillInfo[] {
   const availableSkills = skills.filter((skill) => !resolveComposerCommand(skill.name));
-  for (const name of availableCommands(planActivation)) availableSkills.push(composerCommand(name, supportsCompaction));
+  for (const name of availableCommands(planActivation)) availableSkills.push(composerCommand(name, supportsCompaction, supportsPermissions));
   return availableSkills.sort((a, b) => {
     const group = Number(b.source === "command") - Number(a.source === "command");
     return group || commandLabel(a).localeCompare(commandLabel(b), undefined, { sensitivity: "base" });
