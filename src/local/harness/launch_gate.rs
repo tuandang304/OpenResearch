@@ -66,6 +66,15 @@ pub(crate) fn hook() -> Result<()> {
                 "permissionDecisionReason":reason,
             }})
         );
+    } else if crate::local::chat::permissions::take_grant(&payload) {
+        println!(
+            "{}",
+            json!({"hookSpecificOutput":{
+                "hookEventName":"PreToolUse",
+                "permissionDecision":"allow",
+                "permissionDecisionReason":"The user allowed this call in OpenResearch.",
+            }})
+        );
     }
     Ok(())
 }

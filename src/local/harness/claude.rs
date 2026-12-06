@@ -1449,6 +1449,9 @@ pub(crate) fn uses_permission_bridge(mode: Option<PermissionMode>) -> bool {
     )
 }
 
+const ONE_TIME_GRANT_TOOLS: &str =
+    "PowerShell|WebFetch|WebSearch|Write|Edit|MultiEdit|NotebookEdit|mcp__.*";
+
 const PLAN_SETTINGS_REL: &str = ".openresearch/agent/claude-plan-settings.json";
 
 const MCP_CONFIG_DIR_REL: &str = ".openresearch/agent";
@@ -1463,10 +1466,14 @@ pub(crate) fn write_settings(repo: &std::path::Path, plan: bool) -> Result<PathB
             crate::jobs::ssh::sh_quote(&orx.to_string_lossy())
         ),
     }]);
-    let mut hooks = vec![serde_json::json!({"matcher":"Bash","hooks":[{
+    let gate = serde_json::json!([{
         "type": "command",
         "command": format!("{} launch-gate", crate::jobs::ssh::sh_quote(&orx.to_string_lossy())),
-    }]})];
+    }]);
+    let mut hooks = vec![
+        serde_json::json!({"matcher":"Bash","hooks":gate}),
+        serde_json::json!({"matcher":ONE_TIME_GRANT_TOOLS,"hooks":gate}),
+    ];
     if plan {
         hooks.push(serde_json::json!({"matcher":"Bash","hooks":hook}));
         hooks.push(serde_json::json!({"matcher":"ExitPlanMode","hooks":hook}));
@@ -1916,6 +1923,35 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
             }
         }
         Some("system") => match event.get("subtype").and_then(Value::as_str) {
+            Some("permission_denied") => {
+                let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_string);
+                let reason_type = text("decision_reason_type");
+                let tool_use_id = text("tool_use_id");
+                if event.get("agent_id").is_none() && reason_type.as_deref() != Some("mode") {
+                    if let Some(tool_use_id) = tool_use_id {
+                        let part = find_part_mut(&mut ctx.assistant.parts, &tool_use_id);
+                        let input = part
+                            .as_ref()
+                            .and_then(|part| part.state.as_ref())
+                            .and_then(|state| state.input.clone())
+                            .unwrap_or(Value::Null);
+                        let tool = text("tool_name")
+                            .or_else(|| part.and_then(|part| part.tool.clone()))
+                            .unwrap_or_default();
+                        let reason = text("decision_reason").or_else(|| text("message"));
+                        ctx.host.note_denial(
+                            &ctx.session_id,
+                            crate::local::chat::permissions::Denial {
+                                tool_use_id,
+                                tool,
+                                input,
+                                reason_type,
+                                reason,
+                            },
+                        );
+                    }
+                }
+            }
             Some("init") => {
                 if let Some(sid) = event.get("session_id").and_then(Value::as_str) {
                     state.native_session_id = Some(sid.to_string());

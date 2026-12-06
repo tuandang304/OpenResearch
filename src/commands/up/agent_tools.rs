@@ -634,6 +634,7 @@ async fn call(
                     note,
                     annotations: Vec::new(),
                     from: Some(caller.id.clone()),
+                    from_page: false,
                     env: Vec::new(),
                 })
                 .await?;

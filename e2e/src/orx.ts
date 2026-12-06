@@ -9,6 +9,7 @@ import type { Outside } from './outside.ts'
 
 const ORX = process.env.ORX_E2E_BINARY!
 export const FAKE_AGENT = path.join(import.meta.dirname, 'fake-agent.ts')
+export const FAKE_CLAUDE = `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dirname, 'fake-claude.ts')}' "$@"\n`
 export const SPEEDUP = 20
 
 export type Orx = Awaited<ReturnType<typeof startOrx>>
@@ -113,6 +114,8 @@ export async function startOrx({ agent, outside, claude, env: extra = {}, ownBui
   return {
     url,
     root,
+    home,
+    api,
     log,
     pid: () => child?.pid,
     config: path.join(env.XDG_CONFIG_HOME, 'openresearch'),

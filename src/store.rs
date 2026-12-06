@@ -1616,6 +1616,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS dismissed_announcements (
                 id TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS chat_permission_grants (
+                session_id    TEXT NOT NULL,
+                tool_name     TEXT NOT NULL,
+                call_key      TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chat_report_notes (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 chat_session_id TEXT NOT NULL,
@@ -2137,6 +2143,44 @@ impl Store {
             [id],
         )?;
         Ok(())
+    }
+
+    pub fn add_permission_grant(
+        &self,
+        session_id: &str,
+        tool: &str,
+        key: &str,
+        not_before_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM chat_permission_grants WHERE created_at_ms < ?1",
+            [not_before_ms],
+        )?;
+        self.conn.execute(
+            "INSERT INTO chat_permission_grants (session_id, tool_name, call_key, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, tool, key, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn take_permission_grant(
+        &self,
+        session_id: &str,
+        tool: &str,
+        key: &str,
+        not_before_ms: i64,
+    ) -> Result<bool> {
+        let taken = self.conn.execute(
+            "DELETE FROM chat_permission_grants WHERE rowid = (
+                SELECT rowid FROM chat_permission_grants
+                WHERE session_id = ?1 AND tool_name = ?2 AND call_key = ?3
+                    AND created_at_ms >= ?4
+                ORDER BY created_at_ms LIMIT 1
+            )",
+            params![session_id, tool, key, not_before_ms],
+        )?;
+        Ok(taken == 1)
     }
 
     pub fn announcement_dismissed(&self, id: &str) -> Result<bool> {

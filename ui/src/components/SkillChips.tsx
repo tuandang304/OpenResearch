@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { BookOpen, Copy, Cpu, Download, FoldVertical, Goal, History, ListChecks, MessagesSquare, SquarePen, WandSparkles, type LucideIcon } from "lucide-react";
+import { BookOpen, Copy, Cpu, Download, FoldVertical, Goal, History, ListChecks, MessagesSquare, ShieldCheck, SquarePen, WandSparkles, type LucideIcon } from "lucide-react";
 
 import { m } from "../paraglide/messages.js";
 import { Fragment, useContext, useLayoutEffect, useState, type CSSProperties, type ReactNode } from "react";
@@ -22,6 +22,7 @@ const COMMAND_ICONS: Record<ComposerCommandName, LucideIcon> = {
   resume: History,
   model: Cpu,
   compact: FoldVertical,
+  permissions: ShieldCheck,
   copy: Copy,
   export: Download,
   side: MessagesSquare,
