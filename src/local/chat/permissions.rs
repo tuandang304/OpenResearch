@@ -255,7 +255,9 @@ fn validate_rule(rule: &str) -> Result<&str> {
 }
 
 fn edit_settings_file(path: &Path, list: RuleList, rule: &str, add: bool) -> Result<bool> {
-    let _guard = FILE_WRITE.lock().unwrap_or_else(|error| error.into_inner());
+    let _guard = FILE_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let target = write_target(path)?;
     let mut settings = read_settings(&target)?.unwrap_or_else(|| json!({}));
     let object = settings
@@ -504,11 +506,15 @@ fn call_key(tool: &str, input: &Value) -> String {
     }
 }
 
+pub(crate) fn take_stored_grant(session: &str, tool: &str, key: &str) -> Result<bool> {
+    Store::open()?.take_permission_grant(session, tool, key, grant_cutoff())
+}
+
 fn grant_cutoff() -> i64 {
     crate::store::now_ms() - GRANT_TTL.as_millis() as i64
 }
 
-pub fn take_grant(payload: &Value) -> bool {
+pub async fn take_grant(payload: &Value) -> bool {
     let Some(session) = super::launching_chat_session() else {
         return false;
     };
@@ -517,9 +523,12 @@ pub fn take_grant(payload: &Value) -> bool {
     };
     let input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
     let key = call_key(tool, &input);
-    match Store::open()
-        .and_then(|store| store.take_permission_grant(&session, tool, &key, grant_cutoff()))
-    {
+    let path = format!(
+        "chat/sessions/{}/permission-grants/take",
+        urlencoding::encode(&session)
+    );
+    let body = serde_json::json!({ "tool": tool, "key": key });
+    match crate::plane::local_plane::api::<bool>(reqwest::Method::POST, &path, Some(&body)).await {
         Ok(taken) => taken,
         Err(error) => {
             eprintln!(

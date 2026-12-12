@@ -647,7 +647,9 @@ pub async fn login_start() -> Result<LoginStart> {
                 if let Some(url) = auth_url(&line) {
                     let _ = url_tx.send(url);
                 }
-                let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
+                let mut output = output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if output.len() < 200 {
                     output.push(line);
                 }
@@ -693,7 +695,7 @@ fn auth_url(line: &str) -> Option<String> {
 fn last_line(output: &std::sync::Mutex<Vec<String>>) -> Option<String> {
     output
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|line| line.trim())
         .rfind(|line| !line.is_empty() && !line.starts_with("Enter the authorization code"))

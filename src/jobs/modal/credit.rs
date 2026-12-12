@@ -123,7 +123,7 @@ fn estimated_cost(as_of: i64) -> f64 {
     let now = crate::store::now_ms();
     runs.iter()
         .filter_map(|run| {
-            let backend: Value = serde_json::from_str(&run.backend_json).ok()?;
+            let backend = &run.backend_json;
             if backend["kind"] != "modal_job" {
                 return None;
             }

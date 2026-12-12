@@ -18,8 +18,9 @@ pub struct PricesArgs {
 /// Remaining credit and GPU prices across providers, so a run can go where it
 /// is cheapest and will not run out of credit midway.
 pub(super) async fn prices(args: PricesArgs, json: bool) -> Result<()> {
-    use crate::jobs::provider_prices::overview;
-    let mut overview = overview(args.fresh).await;
+    let path = format!("settings/compute/prices?fresh={}", args.fresh);
+    let mut overview: crate::jobs::provider_prices::Overview =
+        api(reqwest::Method::GET, &path, None).await?;
     overview
         .providers
         .retain(|provider| args.all || provider.configured);
@@ -64,7 +65,7 @@ pub(super) async fn prices(args: PricesArgs, json: bool) -> Result<()> {
                     |credits| format!(", {} covered by credits", money(credits))
                 ),
             ),
-            (None, None) => match provider.billing {
+            (None, None) => match provider.billing.as_str() {
                 "own" => "own hardware".into(),
                 "tokens" => "billed per token".into(),
                 "credits" => "prepaid, balance unknown".into(),

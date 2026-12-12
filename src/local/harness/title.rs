@@ -9,7 +9,7 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn title_request(prompt: &str) -> super::OneShot<'_> {
     super::OneShot {
         profile: None,
-        system: "You generate short chat titles.",
+        system: "You generate short names.",
         prompt,
         quality: super::OneShotQuality::Cheap,
         model: None,
@@ -41,6 +41,21 @@ fn title_prompt_in(first_message: &str, language: Option<&str>) -> String {
          Reply with the title text ONLY — no quotes, no trailing punctuation, \
          no explanation, nothing else.\n\n\
          User message:\n{input}"
+    )
+}
+
+pub(crate) fn project_name_prompt(conversation: &str) -> String {
+    let input: String = conversation.chars().take(TITLE_INPUT_CAP).collect();
+    format!(
+        "Name the research project this conversation is starting, so it is \
+         recognizable among many projects weeks later.\n\
+         - 1-4 words, a Title Case noun phrase naming the subject, like \
+         \"Tokenizer Probes\" or \"Sparse Attention\".\n\
+         - Name the topic, not the first request: no leading verb, and leave \
+         out models, agents and tools.\n\
+         Reply with the name ONLY — no quotes, no trailing punctuation, no \
+         explanation, nothing else.\n\n\
+         Conversation:\n{input}"
     )
 }
 

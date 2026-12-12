@@ -23,22 +23,22 @@ const MODAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Colab sells compute units at $9.99 per 100 (pay as you go).
 const COLAB_USD_PER_UNIT: f64 = 0.0999;
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Overview {
     pub providers: Vec<Provider>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Provider {
     /// Backend id, as `--backend` takes it.
-    pub id: &'static str,
+    pub id: String,
     pub configured: bool,
     /// `credits` (a prepaid balance that can run out), `usage` (billed
     /// afterwards), `own` (the user's hardware, no per-hour charge), or
     /// `tokens` (billed per token rather than per GPU-hour).
-    pub billing: &'static str,
+    pub billing: String,
     pub balance: Option<Balance>,
     /// This month's spend, where the provider reports it.
     pub spend: Option<Spend>,
@@ -48,19 +48,19 @@ pub struct Provider {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Balance {
     pub amount: f64,
     /// `CU` (Colab compute units) or `USD`.
-    pub unit: &'static str,
+    pub unit: String,
     /// Approximate value in US dollars.
     pub usd: Option<f64>,
     /// Units per hour the account's active runtimes are spending now.
     pub burning_per_hour: Option<f64>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Spend {
     pub metered_usd: Option<f64>,
@@ -69,7 +69,7 @@ pub struct Spend {
     pub credits_usd: Option<f64>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
     /// The `--flavor` value that requests it.
@@ -136,9 +136,9 @@ pub async fn overview(fresh: bool) -> Overview {
 
 fn empty(id: &'static str, billing: &'static str, configured: bool) -> Provider {
     Provider {
-        id,
+        id: id.into(),
         configured,
-        billing,
+        billing: billing.into(),
         balance: None,
         spend: None,
         offers: Vec::new(),
@@ -199,7 +199,7 @@ async fn colab(fresh: bool) -> Provider {
         let burning: Vec<f64> = usable.iter().filter_map(|a| a.rate_hourly).collect();
         provider.balance = Some(Balance {
             amount,
-            unit: "CU",
+            unit: "CU".into(),
             usd: Some(amount * COLAB_USD_PER_UNIT),
             burning_per_hour: (!burning.is_empty()).then(|| burning.iter().sum()),
         });
@@ -233,7 +233,7 @@ async fn kaggle(fresh: bool) -> Provider {
     if let Some(hours) = gpu_left {
         provider.balance = Some(Balance {
             amount: hours,
-            unit: "GPU h",
+            unit: "GPU h".into(),
             usd: None,
             burning_per_hour: None,
         });
@@ -484,7 +484,7 @@ async fn modal() -> Provider {
         }
         provider.balance = Some(Balance {
             amount: balance.available_usd,
-            unit: "USD",
+            unit: "USD".into(),
             usd: Some(balance.available_usd),
             burning_per_hour: None,
         });
@@ -631,7 +631,7 @@ async fn gcp() -> Provider {
         .map(|balance| balance.available_usd.max(0.0));
     provider.balance = balance.as_ref().map(|balance| Balance {
         amount: balance.available_usd,
-        unit: "USD",
+        unit: "USD".into(),
         usd: Some(balance.available_usd),
         burning_per_hour: None,
     });

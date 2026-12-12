@@ -23,41 +23,51 @@ use serde_json::{json, Value};
 use crate::error::Result;
 use crate::store::Store;
 
+pub(crate) fn project_run_commands(store: &Store, session_id: &str) -> Result<Vec<String>> {
+    let Some(session) = store.get_chat_session(session_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut commands: Vec<String> = store
+        .list_experiments_by_project(&session.project_id)?
+        .into_iter()
+        .map(|experiment| experiment.run_command)
+        .collect();
+    if let Some(project) = store.get_local_project(&session.project_id)? {
+        commands.extend(project.run_command);
+    }
+    commands.retain(|command| !command.trim().is_empty());
+    commands.sort();
+    commands.dedup();
+    Ok(commands)
+}
+
 /// The fixed run commands of the chat's project. Best effort: without them the
 /// gate still catches scheduler and provider launches.
-pub(crate) fn run_commands(store: &Store) -> Vec<String> {
-    let lookup = || -> Result<Vec<String>> {
-        let Some(session) = crate::local::chat::launching_chat_session() else {
-            return Ok(Vec::new());
-        };
-        let Some(session) = store.get_chat_session(&session)? else {
-            return Ok(Vec::new());
-        };
-        let mut commands: Vec<String> = store
-            .list_experiments_by_project(&session.project_id)?
-            .into_iter()
-            .map(|experiment| experiment.run_command)
-            .collect();
-        if let Some(project) = store.get_local_project(&session.project_id)? {
-            commands.extend(project.run_command);
-        }
-        commands.retain(|command| !command.trim().is_empty());
-        commands.sort();
-        commands.dedup();
-        Ok(commands)
+pub(crate) async fn run_commands() -> Vec<String> {
+    let Some(session) = crate::local::chat::launching_chat_session() else {
+        return Vec::new();
     };
-    lookup().unwrap_or_else(|error| {
-        eprintln!("orx launch-gate: cannot read the project's run commands: {error}");
-        Vec::new()
-    })
+    let path = format!(
+        "chat/sessions/{}/run-commands",
+        urlencoding::encode(&session)
+    );
+    crate::plane::local_plane::api(reqwest::Method::GET, &path, None)
+        .await
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "orx launch-gate: cannot read the run commands of chat {session}'s project: \
+                 {error:#}"
+            );
+            Vec::new()
+        })
 }
 
 /// Claude Code's `PreToolUse` hook body: a Bash call that bypasses orx is denied.
-pub(crate) fn hook() -> Result<()> {
+pub(crate) async fn hook() -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
     let payload: Value = serde_json::from_str(&input)?;
-    if let Some(reason) = deny_reason(&payload) {
+    if let Some(reason) = deny_reason(&payload).await {
         println!(
             "{}",
             json!({"hookSpecificOutput":{
@@ -66,7 +76,7 @@ pub(crate) fn hook() -> Result<()> {
                 "permissionDecisionReason":reason,
             }})
         );
-    } else if crate::local::chat::permissions::take_grant(&payload) {
+    } else if crate::local::chat::permissions::take_grant(&payload).await {
         println!(
             "{}",
             json!({"hookSpecificOutput":{
@@ -79,19 +89,13 @@ pub(crate) fn hook() -> Result<()> {
     Ok(())
 }
 
-fn deny_reason(payload: &Value) -> Option<String> {
+async fn deny_reason(payload: &Value) -> Option<String> {
     if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
         return None;
     }
     let command = payload.pointer("/tool_input/command")?.as_str()?;
     let cwd = payload.get("cwd").and_then(Value::as_str).map(Path::new);
-    let commands = match Store::open() {
-        Ok(store) => run_commands(&store),
-        Err(error) => {
-            eprintln!("orx launch-gate: cannot open the store for run commands: {error}");
-            Vec::new()
-        }
-    };
+    let commands = run_commands().await;
     bypass_reason(command, &commands, cwd)
 }
 
@@ -361,14 +365,15 @@ fn contains_tokens(haystack: &[&str], needle: &[&str]) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_hook_denies_only_bash_calls_that_bypass_orx() {
+    #[tokio::test]
+    async fn the_hook_denies_only_bash_calls_that_bypass_orx() {
         let bash = |command: &str| json!({"tool_name": "Bash", "tool_input": {"command": command}});
         assert!(deny_reason(&bash("sbatch train.sh"))
+            .await
             .is_some_and(|reason| reason.contains("orx exp run")));
-        assert!(deny_reason(&bash("git status")).is_none());
+        assert!(deny_reason(&bash("git status")).await.is_none());
         let edit = json!({"tool_name": "Edit", "tool_input": {"command": "sbatch train.sh"}});
-        assert!(deny_reason(&edit).is_none());
+        assert!(deny_reason(&edit).await.is_none());
     }
 
     fn scratch() -> PathBuf {

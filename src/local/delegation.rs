@@ -822,7 +822,7 @@ mod tests {
             harness: harness.into(),
             model: model.into(),
             free: false,
-            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            efforts: efforts.iter().map(ToString::to_string).collect(),
         }
     }
 

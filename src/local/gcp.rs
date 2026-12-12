@@ -40,6 +40,12 @@ pub struct ControllerSpec {
     pub timeout_secs: u64,
     pub archive: PathBuf,
     pub command: String,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    #[serde(default)]
+    pub project_slug: String,
+    #[serde(default)]
+    pub experiment_slug: String,
 }
 
 impl ControllerSpec {
@@ -79,6 +85,13 @@ pub async fn controller_spec(
         )
     })?;
     gcp::ensure_ssh_key().await?;
+    let store = crate::store::Store::open()?;
+    let experiment = store
+        .get_local_experiment(&args.exp_id)?
+        .ok_or_else(|| anyhow!("Local experiment {} not found.", args.exp_id))?;
+    let local_project = store
+        .get_local_project(&experiment.project_id)?
+        .ok_or_else(|| anyhow!("Local project {} not found.", experiment.project_id))?;
     Ok(ControllerSpec {
         run_id: run_id.to_string(),
         project,
@@ -87,6 +100,9 @@ pub async fn controller_spec(
         timeout_secs,
         archive: source.path.clone(),
         command: command.to_string(),
+        env_keys: Vec::new(),
+        project_slug: local_project.slug,
+        experiment_slug: experiment.slug,
     })
 }
 
@@ -125,7 +141,10 @@ pub async fn run_controller(spec_path: &Path) -> Result<i32> {
             1
         }
     };
-    let zone = zone.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let zone = zone
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     if let Some(zone) = zone {
         teardown(&spec, &zone).await;
     }
@@ -174,7 +193,9 @@ async fn drive(spec: &ControllerSpec, zone_cell: &std::sync::Mutex<Option<String
             timeout_secs: spec.timeout_secs,
         },
         |zone| {
-            *zone_cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(zone.to_string());
+            *zone_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(zone.to_string());
             std::fs::write(ZONE_FILE, zone)
                 .map_err(|e| anyhow!("Could not record the VM's zone: {e}"))
         },
@@ -193,7 +214,6 @@ async fn drive(spec: &ControllerSpec, zone_cell: &std::sync::Mutex<Option<String
     };
     let mut target = gcp::ssh_target(&ip)?;
     target.managed_generation = Some(name.clone());
-    let target = target.for_run(&spec.run_id);
     let dir = crate::jobs::openresearch::run_dir(&spec.run_id);
 
     let archive = std::fs::read(&spec.archive).map_err(|e| {
@@ -211,12 +231,13 @@ async fn drive(spec: &ControllerSpec, zone_cell: &std::sync::Mutex<Option<String
         &script,
         spec.timeout_secs,
     ));
-    let run = crate::store::Store::open()?
-        .get_run(&spec.run_id)?
-        .ok_or_else(|| anyhow!("Run `{}` is not in the local store", spec.run_id))?;
-    let mut env = crate::config::launch_env(&run)?;
+    let mut env: std::collections::HashMap<String, String> = spec
+        .env_keys
+        .iter()
+        .filter_map(|key| Some((key.clone(), std::env::var(key).ok()?)))
+        .collect();
     env.extend(
-        crate::jobs::checkpoints::run_env(&spec.run_id)
+        crate::jobs::checkpoints::slug_env(&spec.project_slug, &spec.experiment_slug)
             .map_err(|e| anyhow!("Checkpoint storage cannot be used: {e}"))?,
     );
     let mut payload: String = env
@@ -365,6 +386,9 @@ mod tests {
             timeout_secs: 60,
             archive: "/sources/a.tar".into(),
             command: "python train.py".into(),
+            env_keys: vec!["HF_TOKEN".into()],
+            project_slug: "project".into(),
+            experiment_slug: "experiment".into(),
         };
         let text = serde_json::to_string(&spec).unwrap();
         let back: ControllerSpec = serde_json::from_str(&text).unwrap();

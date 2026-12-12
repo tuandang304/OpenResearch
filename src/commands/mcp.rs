@@ -260,11 +260,15 @@ pub async fn run_antigravity() -> Result<()> {
     tokio::io::stdin().read_to_string(&mut input).await?;
     let payload = serde_json::from_str::<Value>(&input).unwrap_or(Value::Null);
     let output = if payload.get("initialNumSteps").is_some() {
-        record_post_invocation(
-            &crate::store::Store::open()?,
-            &payload,
-            std::env::var("ORX_USAGE_EXECUTION_ID").ok().as_deref(),
-        )?;
+        crate::plane::local_plane::api::<Value>(
+            reqwest::Method::POST,
+            "usage/antigravity-invocations",
+            Some(&json!({
+                "payload": payload,
+                "executionId": std::env::var("ORX_USAGE_EXECUTION_ID").ok(),
+            })),
+        )
+        .await?;
         json!({})
     } else if payload.get("terminationReason").is_some() {
         background_stop(&payload).await
@@ -272,7 +276,7 @@ pub async fn run_antigravity() -> Result<()> {
         && chat_asks_before_tools()
     {
         json!({"decision": "deny", "reason": "[orx] This chat asks before running tools, and your subagents cannot ask. Use orx's `delegate` tool to hand the task to another chat, or do it yourself."})
-    } else if let Some(reason) = launch_bypass(&payload) {
+    } else if let Some(reason) = launch_bypass(&payload).await {
         json!({"decision": "deny", "reason": reason})
     } else {
         let mut decision = json!({"decision": "allow"});
@@ -286,7 +290,7 @@ pub async fn run_antigravity() -> Result<()> {
 }
 
 /// agy's shell call that launches compute around orx, as Claude Code's `orx launch-gate` denies it.
-fn launch_bypass(payload: &Value) -> Option<String> {
+async fn launch_bypass(payload: &Value) -> Option<String> {
     if payload.pointer("/toolCall/name")? != "run_command" {
         return None;
     }
@@ -295,13 +299,7 @@ fn launch_bypass(payload: &Value) -> Option<String> {
         .pointer("/toolCall/args/Cwd")
         .and_then(Value::as_str)
         .map(std::path::Path::new);
-    let run_commands = match crate::store::Store::open() {
-        Ok(store) => crate::local::harness::launch_gate::run_commands(&store),
-        Err(error) => {
-            eprintln!("orx antigravity-gate: cannot open the store for run commands: {error}");
-            Vec::new()
-        }
-    };
+    let run_commands = crate::local::harness::launch_gate::run_commands().await;
     crate::local::harness::launch_gate::bypass_reason(command, &run_commands, cwd)
 }
 

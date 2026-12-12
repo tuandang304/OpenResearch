@@ -745,7 +745,7 @@ pub(super) async fn keep_current(
         }
         let attempted = FAILED_UPDATES
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&(harness, release.version.clone()));
         if !attempted && runs_own_updater(harness, version) {
             let (_, args) = update_command(harness).expect("the selected agent has an updater");
@@ -769,7 +769,7 @@ pub(super) async fn keep_current(
             }
             FAILED_UPDATES
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((harness, release.version.clone()));
         }
     }

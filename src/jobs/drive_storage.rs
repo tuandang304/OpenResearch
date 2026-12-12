@@ -599,7 +599,7 @@ mod tests {
         let saved = runtime
             .block_on(update(Update {
                 folder: Some(link.into()),
-                rclone_config: Some(conf.clone()),
+                rclone_config: Some(conf),
                 ..Update::default()
             }))
             .unwrap()

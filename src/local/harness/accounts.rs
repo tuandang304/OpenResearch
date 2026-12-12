@@ -884,15 +884,15 @@ pub fn record_turn(
         return;
     };
     let tokens = store.usage_execution_tokens(execution_id).unwrap_or(0);
-    let _ = store.record_account_usage(
+    let _ = store.record_account_usage(crate::store::harness_accounts::AccountUsage {
         harness,
         account,
-        pool_for(harness, model),
+        pool: pool_for(harness, model),
         model,
-        crate::store::now_ms(),
+        at_ms: crate::store::now_ms(),
         tokens,
         outcome,
-    );
+    });
 }
 
 /// Block `account`'s pool for `model` after a usage-limit failure, until the
@@ -980,7 +980,7 @@ fn parse_duration_ms(text: &str) -> Option<i64> {
             chars.next();
         }
         let mut unit = String::new();
-        while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+        while chars.peek().is_some_and(char::is_ascii_alphabetic) {
             unit.push(chars.next().unwrap());
         }
         let Ok(value) = number.parse::<f64>() else {
