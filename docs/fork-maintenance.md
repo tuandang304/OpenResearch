@@ -42,6 +42,7 @@ git diff --numstat upstream/main -- . ':!ui/dist' ':!ui/messages' \
 | `src/jobs/checkpoints.rs` (checkpoint storage over rclone for GCP and Modal); `CheckpointStorageCard` in `SettingsCards.tsx`; `/api/settings/checkpoints` in `fork_compute.rs` | `pub mod checkpoints;` in `jobs/mod.rs`; the `Checkpoints` subcommand in `compute.rs`; the script wrap and env in `local/modal.rs` and `engine/adapters/modal.rs`; `config::user_home` |
 | `src/jobs/drive_storage.rs` (opt-in Google Drive folder over rclone), `src/commands/compute/drive.rs` (`orx compute drive`), `agent-skills/orx-compute/references/drive.md`; `DriveStorageCard` in `SettingsCards.tsx`; `/api/settings/drive-storage` in `fork_compute.rs` | `pub mod drive_storage;` in `jobs/mod.rs`; `mod drive;` and the `Drive` subcommand in `compute.rs`; the resource entry in `local/agent_skills.rs` and one paragraph in `orx-compute/SKILL.md`; the card mount in `SettingsPage.tsx`; the query in `queries/settings.ts` |
 | `src/local/harness/{accounts,failover}.rs`, `src/store/harness_accounts.rs`, `src/commands/up/harness_accounts.rs` | Turn routing in `local/chat/mod.rs`, account homes in `native_store.rs`, harness CLI in `commands/agent.rs` |
+| `migrations/9001_tuna_fork/` (the fork's tables and the two `ui_state` columns), `src/store/fork.rs` (failover, sub-agent access, one-time approvals, harness switch, and the copy of fork tables out of a 0.2.x `orx.db`) | `mod` lines in `store.rs`; two columns in `schema.rs` `ui_state` and two fields on `StoredUiState`; one `fork::import_legacy` call in `store/import.rs` `transfer` |
 
 Still inline: the harness and routing types in `api.ts`, the
 chat-time account routing in `local/chat/mod.rs` and the agent harnesses (the
@@ -65,9 +66,9 @@ the file, and resolve catalog conflicts by keeping both sides.
 4. Resolve UI source and lockfile conflicts first, then regenerate `ui/dist` with
    `pnpm build` in `ui/`. Do not hand-merge minified bundles or keep a whole side
    of a generated-assets conflict without rebuilding.
-5. Follow `.github/workflows/ci.yml`. Focused regression entry points are
-   `cargo test --locked --test research_tools_cli`, the `run_metrics` and
-   `compute_doctor` Rust unit tests.
+5. Follow `.github/workflows/ci.yml`. Only `orx up` opens the store: a CLI
+   command, hook or controller (`orx exp metrics`, `orx compute prices`,
+   `orx launch-gate`, `orx gcp-run`) asks it through the API instead.
    Also run the full existing checks, including bundled skill tests, because
    source registration changes can affect other harnesses.
 6. Start a disposable instance through `scripts/dev-slot.mjs`, verify diagnostics

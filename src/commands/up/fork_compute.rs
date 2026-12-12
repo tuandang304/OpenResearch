@@ -123,7 +123,7 @@ fn colab_home(account: Option<&str>) -> Result<std::path::PathBuf, ApiError> {
             .iter()
             .find(|a| a.id.eq_ignore_ascii_case(name))
             .map(|a| a.id.clone()),
-        None => file.active.clone(),
+        None => file.active,
     }
     .ok_or_else(|| bad_request(anyhow!("No saved Colab account {}.", account.unwrap_or(""))))?;
     Ok(crate::jobs::colab_accounts::account_home(&id))

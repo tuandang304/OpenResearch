@@ -219,7 +219,7 @@ pub async fn discover_arxiv(args: &DiscoverySearchArgs) -> Result<Vec<LitHit>> {
     let res = public_get(
         || http().get(url.clone()),
         "arXiv",
-        |e| anyhow!("Could not reach arXiv at {}: {}", base, e),
+        |e| anyhow!("Could not reach arXiv at {base}: {e}"),
     )
     .await?;
     let status = res.status();
@@ -330,7 +330,7 @@ pub async fn discover_semantic_scholar(args: &DiscoverySearchArgs) -> Result<Vec
             }
         },
         "Semantic Scholar",
-        |e| anyhow!("Could not reach Semantic Scholar at {}: {}", base, e),
+        |e| anyhow!("Could not reach Semantic Scholar at {base}: {e}"),
     )
     .await
     .map_err(|e| match key {

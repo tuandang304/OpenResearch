@@ -19,6 +19,15 @@ pub(super) async fn project_metrics(Path(id): Path<String>) -> ApiResult {
     Ok(Json(json!(store.project_run_metrics(&id)?)))
 }
 
+pub(super) async fn run_metrics(Path(id): Path<String>) -> ApiResult {
+    let store = Store::open()?;
+    let run = store.get_run(&id)?.ok_or_else(|| not_found("run"))?;
+    Ok(Json(json!({
+        "experimentId": run.experiment_id,
+        "metrics": store.get_run_metrics(&id)?,
+    })))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImportMetrics {

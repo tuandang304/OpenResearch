@@ -106,6 +106,32 @@ async fn readers(state: &AppState) -> Vec<Reader> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct ClearLimitRequest {
+    harness: String,
+    profile: Option<String>,
+}
+
+pub(super) async fn clear_limit(
+    State(state): State<AppState>,
+    Json(request): Json<ClearLimitRequest>,
+) -> ApiResult {
+    if request.harness.trim().is_empty() {
+        return Err(bad_request("A usage limit belongs to an agent."));
+    }
+    state
+        .chat
+        .clear_usage_limit((request.harness.as_str(), request.profile.as_deref()))
+        .map_err(|error| {
+            anyhow!(
+                "Could not clear {}'s usage limit: {error:#}",
+                request.harness
+            )
+        })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ResetRequest {
     profile: Option<String>,
     credit_id: Option<String>,
@@ -169,4 +195,25 @@ pub(super) async fn reset(
         state.chat.lift_usage_limit(("codex", profile));
     }
     Ok(Json(json!({ "outcome": outcome })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AntigravityInvocation {
+    payload: Value,
+    execution_id: Option<String>,
+}
+
+pub(super) async fn record_antigravity_invocation(
+    Json(invocation): Json<AntigravityInvocation>,
+) -> ApiResult {
+    blocking_api(move || {
+        crate::commands::mcp::record_post_invocation(
+            &Store::open()?,
+            &invocation.payload,
+            invocation.execution_id.as_deref(),
+        )?;
+        Ok(Json(json!({})))
+    })
+    .await
 }

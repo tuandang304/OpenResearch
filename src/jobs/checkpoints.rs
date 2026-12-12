@@ -233,10 +233,9 @@ pub(crate) fn parse_section(raw: &str, name: &str) -> Result<Vec<(String, String
 /// Empty when checkpoint storage is off; an error when it is on but cannot be used, so a
 /// run never trains for hours with nowhere to save.
 pub fn run_env(run_id: &str) -> Result<HashMap<String, String>> {
-    let Some(settings) = load_settings()? else {
+    if load_settings()?.is_none() {
         return Ok(HashMap::new());
-    };
-    let section = remote_section(&settings)?;
+    }
     let store = crate::store::Store::open()?;
     let run = store
         .get_run(run_id)?
@@ -247,12 +246,15 @@ pub fn run_env(run_id: &str) -> Result<HashMap<String, String>> {
     let project = store
         .get_local_project(&run.project_id)?
         .ok_or_else(|| anyhow!("Local project {} not found.", run.project_id))?;
-    Ok(env_for(
-        &settings,
-        &section,
-        &project.slug,
-        &experiment.slug,
-    ))
+    slug_env(&project.slug, &experiment.slug)
+}
+
+pub fn slug_env(project: &str, experiment: &str) -> Result<HashMap<String, String>> {
+    let Some(settings) = load_settings()? else {
+        return Ok(HashMap::new());
+    };
+    let section = remote_section(&settings)?;
+    Ok(env_for(&settings, &section, project, experiment))
 }
 
 fn env_for(

@@ -9,12 +9,20 @@ use crate::commands::discover::extra_sources;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route(
+            "/api/chat/sessions/{id}/run-commands",
+            get(chat_run_commands),
+        )
+        .route(
+            "/api/chat/sessions/{id}/permission-grants/take",
+            post(take_permission_grant),
+        )
+        .route(
             "/api/projects/{id}/metrics",
             get(research_tools::project_metrics),
         )
         .route(
             "/api/runs/{id}/metrics",
-            post(research_tools::import_metrics),
+            get(research_tools::run_metrics).post(research_tools::import_metrics),
         )
         .route(
             "/api/settings/compute/doctor/{backend}",
@@ -211,4 +219,31 @@ async fn set_compute_routing_settings(Json(req): Json<SetComputeRoutingReq>) -> 
     })
     .await
     .map_err(|e| ApiError::from(anyhow!("compute routing task failed: {e}")))?
+}
+
+async fn chat_run_commands(Path(id): Path<String>) -> ApiResult {
+    tokio::task::spawn_blocking(move || {
+        let store = Store::open()?;
+        Ok(Json(json!(
+            crate::local::harness::launch_gate::project_run_commands(&store, &id)?
+        )))
+    })
+    .await
+    .map_err(|error| ApiError::from(anyhow!("run commands task failed: {error}")))?
+}
+
+#[derive(Deserialize)]
+struct TakeGrantReq {
+    tool: String,
+    key: String,
+}
+
+async fn take_permission_grant(Path(id): Path<String>, Json(req): Json<TakeGrantReq>) -> ApiResult {
+    tokio::task::spawn_blocking(move || {
+        Ok(Json(json!(
+            crate::local::chat::permissions::take_stored_grant(&id, &req.tool, &req.key)?
+        )))
+    })
+    .await
+    .map_err(|error| ApiError::from(anyhow!("permission grant task failed: {error}")))?
 }

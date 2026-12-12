@@ -24,7 +24,9 @@ use crate::local::chat::{
     find_part_mut, prepare_env, ContextUsage, DeliveryState, PromptAnswer, ResumeCtx, TurnCtx,
     WirePart, WirePrompt, WireQuestionOption, WireToolState,
 };
-use crate::local::claude::{starts_segment, SpawnConfig, SpawnSpec, TurnEvent};
+use crate::local::claude::{
+    started_command, starts_segment, steer_uuid, SpawnConfig, SpawnSpec, TurnEvent,
+};
 use crate::local::native_store::{self, NativeStore};
 use crate::local::opencode::ensure_playbook;
 use crate::local::shell_env::installs;
@@ -614,11 +616,11 @@ pub(crate) async fn external_model_catalog(
 async fn claude_spec_probes(bin: PathBuf, sequence: u64) -> (AuthProbe, bool, Option<Value>) {
     let login_evidence = has_oauth_credentials() || has_api_credential();
     let models = login_evidence.then(|| {
-        super::detect::spawn_timed_probe(
+        tokio::spawn(super::detect::timed_probe(
             "claude-code",
             "models",
             claude_models_response(bin.clone(), None),
-        )
+        ))
     });
     let (auth, ultracode) = super::detect::timed_probe(
         "claude-code",
@@ -1704,48 +1706,6 @@ fn result_text(content: &Value) -> String {
     }
 }
 
-/// True for the stdout acknowledgment of the exact stdin message we sent
-/// (`--replay-user-messages` re-emits it, string or single-text-block form,
-/// byte-exact — verified live on claude 2.1.212). The echo also carries an
-/// undocumented `isReplay: true`; content equality is deliberately the sole
-/// discriminator, so a future CLI dropping that field changes nothing. A
-/// mid-turn synthetic `user` event (a tool_result) can't collide: those carry
-/// `tool_result` blocks, never a single text block equal to the prompt.
-fn replays_user_message(event: &Value, text: &str) -> bool {
-    replayed_text(event) == Some(text)
-}
-
-fn replayed_text(event: &Value) -> Option<&str> {
-    if event.get("type").and_then(Value::as_str) != Some("user") {
-        return None;
-    }
-    match event.pointer("/message/content")? {
-        Value::String(content) => Some(content),
-        Value::Array(blocks) if blocks.len() == 1 => {
-            let block = &blocks[0];
-            if block.get("type").and_then(Value::as_str) != Some("text") {
-                return None;
-            }
-            block.get("text").and_then(Value::as_str)
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn belongs_to_current_turn(event: &Value, text: &str, saw_user_echo: &mut bool) -> bool {
-    if *saw_user_echo {
-        return true;
-    }
-    *saw_user_echo = replays_user_message(event, text);
-    false
-}
-
-fn observe_turn_boundary(event: &Value, text: &str, saw_user_echo: &mut bool) -> (bool, bool) {
-    let had_user_echo = *saw_user_echo;
-    let belongs = belongs_to_current_turn(event, text, saw_user_echo);
-    (belongs, !had_user_echo && *saw_user_echo)
-}
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct TurnState {
@@ -1755,6 +1715,7 @@ struct TurnState {
     turn_errored: bool,
     auth_failed: bool,
     usage_limited: bool,
+    model_limited: bool,
     had_activity: bool,
     cache_warmed_this_turn: bool,
     cache_ttl_seen_this_turn: bool,
@@ -2028,7 +1989,13 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
                     })
                     .filter(|text| !text.is_empty())
                     .unwrap_or_else(|| "Claude Code usage limit reached".into());
-                if let Some(reset_at) = event
+                if matches!(
+                    event.get("api_error").and_then(Value::as_str),
+                    Some("model_requires_usage_credits" | "long_context_credits_required")
+                ) {
+                    state.model_limited = true;
+                    ctx.usage_reset_at = None;
+                } else if let Some(reset_at) = event
                     .pointer("/api_error_params/rate_limit_info")
                     .and_then(rate_limit_reset_at)
                 {
@@ -2150,13 +2117,14 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
                 });
             }
         }
-        Some("user") => {
-            if let Some(text) = replayed_text(event).filter(|_| subagent_parent(event).is_none()) {
-                if let Some(steer) = ctx.pending_steer_sent_as(text) {
+        Some("command_lifecycle") => {
+            if let Some(command) = started_command(event) {
+                if let Some(steer) = ctx.pending_steer(|steer| steer_uuid(steer) == command) {
                     ctx.record_steer(&steer);
                 }
-                return false;
             }
+        }
+        Some("user") => {
             let parent = subagent_parent(event);
             let blocks = event
                 .pointer("/message/content")
@@ -2193,9 +2161,9 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
                     if let Some(state) = part.state.as_mut() {
                         state.status = if is_error { "error" } else { "completed" }.into();
                         if is_error {
-                            state.error = Some(text.clone());
+                            state.error = Some(text);
                         } else {
-                            state.output = Some(text.clone());
+                            state.output = Some(text);
                         }
                     }
                 }
@@ -2203,7 +2171,7 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
         }
         Some("rate_limit_event") => {
             let info = &event["rate_limit_info"];
-            if info["status"] == "rejected" {
+            if info["status"] == "rejected" && !state.model_limited {
                 if let Some(reset_at) = rate_limit_reset_at(info) {
                     ctx.mark_usage_reset_at(reset_at);
                 }
@@ -2289,13 +2257,19 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
 }
 
 fn rate_limit_reset_at(info: &Value) -> Option<i64> {
+    let reset = |window: &Value| window.get("resetsAt")?.as_i64()?.checked_mul(1000);
     if matches!(
         info["rateLimitType"].as_str(),
-        Some("seven_day_opus" | "seven_day_sonnet")
+        Some("seven_day_opus" | "seven_day_sonnet" | "seven_day_overage_included")
     ) {
-        return None;
+        return ["five_hour", "seven_day"]
+            .into_iter()
+            .map(|name| &info["unifiedWindows"][name])
+            .filter(|window| window["status"] == "rejected")
+            .filter_map(reset)
+            .max();
     }
-    info.get("resetsAt")?.as_i64()?.checked_mul(1000)
+    reset(info)
 }
 
 fn is_transient_api_error(event: &Value, detail: &str) -> bool {
@@ -2523,11 +2497,13 @@ const BACKGROUND_RESUME_GRACE: Duration = Duration::from_secs(3);
 #[serde(rename_all = "camelCase", default)]
 struct Progress {
     turn: TurnState,
-    saw_user_echo: bool,
+    #[serde(rename = "sawUserEcho")]
+    accepted: bool,
     saw_event: bool,
-    folds_before_echo: bool,
+    #[serde(rename = "foldsBeforeEcho")]
+    folds_before_start: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    prompt: Option<String>,
+    prompt_uuid: Option<String>,
     finishing: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     steers: Vec<crate::local::chat::SteerMessage>,
@@ -2553,6 +2529,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
             let mut progress: Progress = serde_json::from_value(resume.state).map_err(|error| {
                 anyhow!("Claude Code's checkpoint for this turn is unreadable: {error}")
             })?;
+            progress.accepted |= progress.prompt_uuid.is_none();
             progress.turn.last_text = ctx
                 .assistant
                 .parts
@@ -2650,9 +2627,9 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
             bridge_active: client.config().bridge_active,
             ..Default::default()
         },
-        saw_user_echo: resumed_alone,
-        folds_before_echo: route.served() && !resumed_alone,
-        prompt: (!resumed_alone).then(|| ctx.text.clone()),
+        accepted: resumed_alone,
+        folds_before_start: route.served() && !resumed_alone,
+        prompt_uuid: (!resumed_alone).then(|| uuid::Uuid::new_v4().to_string()),
         ..Default::default()
     });
     if let Some(execution) = ctx.usage_execution_id().filter(|_| !resumed) {
@@ -2663,9 +2640,9 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
             ctx.native_session_id.as_deref(),
         )?;
     }
-    if !resumed && !resumed_alone {
+    if let Some(prompt_uuid) = progress.prompt_uuid.as_deref().filter(|_| !resumed) {
         ctx.persist_delivery(DeliveryState::Unknown)?;
-        if let Err(e) = client.send_user_message(&ctx.text).await {
+        if let Err(e) = client.send_user_message(&ctx.text, prompt_uuid).await {
             ctx.host.claude.kill_session(&ctx.session_id).await;
             let log = crate::store::data_dir().join("agent-claude.log");
             if forking {
@@ -2802,20 +2779,24 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
         };
         match event {
             TurnEvent::Line(value, offset) => {
-                let prompt = progress.prompt.as_deref().unwrap_or_default();
-                let (belongs, accepted_now) =
-                    observe_turn_boundary(&value, prompt, &mut progress.saw_user_echo);
+                let belongs = progress.accepted;
+                let accepted_now = !progress.accepted
+                    && progress
+                        .prompt_uuid
+                        .as_deref()
+                        .is_some_and(|uuid| started_command(&value) == Some(uuid));
                 if accepted_now {
-                    progress.prompt = None;
+                    progress.accepted = true;
                     ctx.mark_delivery(DeliveryState::Accepted);
                 }
-                if accepted_now && progress.folds_before_echo {
+                if accepted_now && progress.folds_before_start {
                     progress.turn.turn_errored = false;
                     progress.turn.usage_limited = false;
+                    progress.turn.model_limited = false;
                     progress.turn.auth_failed = false;
                     ctx.terminal_error = None;
                 }
-                let folded = progress.folds_before_echo && !accepted_now;
+                let folded = progress.folds_before_start && !accepted_now;
                 progress.saw_event = true;
                 applied = offset;
                 if !belongs && !folded {
@@ -2827,7 +2808,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
                     continue;
                 }
                 progress.finishing =
-                    apply_event(ctx, &mut progress.turn, &value) && progress.saw_user_echo;
+                    apply_event(ctx, &mut progress.turn, &value) && progress.accepted;
                 if progress.turn.had_activity {
                     commit_attempt_session(ctx, &progress.turn);
                 }
@@ -2839,7 +2820,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
                 ctx.host.claude.kill_session(&ctx.session_id).await;
                 let _ = ctx.flush();
                 let log = crate::store::data_dir().join("agent-claude.log");
-                if forking && !progress.saw_user_echo {
+                if forking && !progress.accepted {
                     return Err(abandon_fork(ctx, &spec, &log));
                 }
                 return Err(anyhow!("claude exited mid-turn; see {}", log.display()));
@@ -2858,7 +2839,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
         ));
     }
 
-    if state.auth_failed && !progress.saw_user_echo {
+    if state.auth_failed && !progress.accepted {
         ctx.mark_delivery(DeliveryState::Rejected);
     }
     commit_attempt_session(ctx, &state);

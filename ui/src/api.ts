@@ -69,7 +69,6 @@ export interface Project {
   runCommand?: string | null;
   paperId?: string | null;
   icon?: ProjectIcon;
-  proposal?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -195,6 +194,7 @@ export interface UiState {
   seenNudges?: string[];
   createdAt?: number | null;
   machineIcon?: AgentIcon | null;
+  machineNames?: Record<string, string>;
 }
 
 export interface ModelFeed {
@@ -324,7 +324,6 @@ export interface EngineHost {
   root: string;
   status: HostStatus;
   class: "key" | "interactive" | null;
-  connectRequired: boolean;
   sinceMs: number;
   nextRetryMs: number | null;
   cause: string | null;
@@ -661,6 +660,7 @@ export interface SshHost {
   user?: string;
   port?: string;
   identityFile?: string;
+  command?: string;
   lastTest?: SshPreflight;
 }
 
@@ -678,9 +678,9 @@ export type RemoteSessionStatus =
   | "connecting"
   | "needsInstall"
   | "needsUpdate"
+  | "needsLocalUpdate"
   | "applying"
   | "connected"
-  | "updating"
   | "restarting"
   | "reconnecting"
   | "disconnected";
@@ -698,14 +698,12 @@ export interface RemoteSessionInfo {
   status: RemoteSessionStatus;
   version: string | null;
   buildId: string | null;
-  dashboardProtocol: number | null;
   gatewayUrl: string;
   error: string | null;
   repairCommand: string | null;
   installPaths: RemoteInstallPaths | null;
   uiPreferences: { theme: string | null; locale: string | null };
   canStartNewHost: boolean;
-  updateAvailable: boolean;
 }
 
 export type BuildChannel = "production" | "development";
@@ -871,6 +869,7 @@ export interface LocalMachine {
   chip: string | null;
   osName: string | null;
   model: string | null;
+  laptop?: boolean;
   cpuCount: number;
   memBytes: number | null;
   /** RAM a new run can use right now. */
@@ -1448,6 +1447,7 @@ export interface SwarmSetupProposal {
   computeBackend?: string | null;
   maxConcurrentRuns?: number | null;
   spendLimitUsd?: number | null;
+  computeSpendLimitUsd?: number | null;
   timeLimitMs?: number | null;
   autoPostRuns: boolean;
   assignReviewers: boolean;
@@ -1467,6 +1467,7 @@ export interface SwarmConfig {
   computeBackend?: string | null;
   maxConcurrentRuns?: number | null;
   spendLimitUsd?: number | null;
+  computeSpendLimitUsd?: number | null;
   timeLimitMs?: number | null;
   autoPostRuns?: boolean;
   assignReviewers?: boolean;
@@ -1496,6 +1497,7 @@ export interface Swarm {
   checkinPaused?: boolean;
   nextCheckinAt?: number | null;
   lastCheckinAt?: number | null;
+  openOperatorQuestions: number;
 }
 
 export interface SwarmMember {
@@ -1516,7 +1518,6 @@ export interface SwarmMember {
   lastReviewedAt: number | null;
   createdAt: number;
   busy: boolean;
-  spentUsd: number;
   activeRuns: number;
   failing?: { cause: FailureCause | null; resetsAt: number | null } | null;
   pendingAgent?: AgentSelection | null;
@@ -1536,6 +1537,37 @@ export interface SwarmPostMeta {
   frontier?: boolean;
   signal?: "breakthrough" | "frontier" | "blocker" | "director" | string;
   status?: string;
+  questionId?: string;
+}
+
+export interface SwarmQuestionOption {
+  label: string;
+  description?: string | null;
+}
+
+export interface SwarmQuestion {
+  id: string;
+  swarmId: string;
+  askerKind: "member" | "director" | string;
+  askerMemberId?: string | null;
+  audience: "operator" | "director" | string;
+  status: "open" | "answered" | "dismissed" | string;
+  title: string;
+  body: string;
+  options?: SwarmQuestionOption[];
+  multiSelect?: boolean;
+  fallbackAction?: string | null;
+  directorNote?: string | null;
+  boardPostId?: number | null;
+  mergedIntoId?: string | null;
+  subscriberMemberIds?: string[];
+  answerOptions?: string[];
+  answerText?: string | null;
+  answeredBy?: "operator" | "director" | string | null;
+  answeredAt?: number | null;
+  answerDeliveredAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface SwarmPost {
@@ -1586,6 +1618,8 @@ export interface SwarmControlOptions {
   clearTimeLimit?: boolean;
   spendLimitUsd?: number;
   clearSpendLimit?: boolean;
+  computeSpendLimitUsd?: number;
+  clearComputeSpendLimit?: boolean;
 }
 
 export interface ComputeGpu {
@@ -1620,8 +1654,17 @@ export interface SwarmDetail {
   swarm: Swarm;
   members: SwarmMember[];
   posts: SwarmPost[];
-  spentUsd: number;
+  questions?: SwarmQuestion[];
+  spentUsd: number | null;
+  spend?: SwarmSpend;
   shownRuns: ChatShownRun[];
+}
+
+export interface SwarmSpend {
+  agentsUsd: number | null;
+  computeUsd: number;
+  agentsBilled: boolean;
+  computeBilled: boolean;
 }
 
 export interface Instructions {
@@ -1662,7 +1705,7 @@ export interface ChatPart {
 }
 
 export interface OrxSource {
-  kind: "task" | "message" | "answer" | "question" | "run" | "monitoring";
+  kind: "task" | "message" | "answer" | "question" | "run" | "other";
   from?: string;
   status?: string;
   postIds?: number[];
@@ -1770,7 +1813,8 @@ export interface ChatSession {
   awaitingInput?: boolean;
   id: string;
   projectId: string;
-  pendingProject?: { name: string; path: string; proposal?: string | null; requestedAt?: number } | null;
+  pendingProject?: { name: string; path: string; requestedAt?: number } | null;
+  suggestedProjectName?: string | null;
   harness: HarnessId;
   profile?: string | null;
   harnessName?: string | null;
@@ -1858,7 +1902,6 @@ export interface ChatSearchHit {
 export interface ChatSearchPage {
   hits: ChatSearchHit[];
   cursor: string | null;
-  indexing: boolean;
   requiresLongerQuery: boolean;
 }
 export interface SidebarChatCursor { updatedAt: number; id: string }
@@ -2381,6 +2424,7 @@ export function createApi(
     statusForNewChats?: boolean;
     seenNudges?: string[];
     machineIcon?: AgentIcon | null;
+    machineNames?: Record<string, string>;
   }) => post<UiState>("/api/settings/ui-state", body);
 
   const completeOnboarding = (selection: OnboardingSelection) =>
@@ -2424,7 +2468,7 @@ export function createApi(
   const createScratchProject = () =>
     post<{ project: Project }>("/api/projects/scratch", {}).then((r) => r.project);
 
-  const moveChatToProject = (sessionId: string, body: { name: string; path: string; project?: string; scratch?: boolean; proposal?: string }) =>
+  const moveChatToProject = (sessionId: string, body: { name: string; path: string; project?: string; scratch?: boolean }) =>
     post<{ pending: true } | { pending: false; project: Project }>(`/api/chat/sessions/${sessionId}/project`, body);
 
   const cancelChatProjectMove = (sessionId: string, requestedAt?: number) =>
@@ -2700,6 +2744,9 @@ export function createApi(
   const resetUsage = (body: { profile?: string; creditId?: string; attempt: string }) =>
     post<{ outcome: ResetOutcome }>("/api/usage/reset", body).then((r) => r.outcome);
 
+  const clearUsageLimit = (body: { harness: string; profile?: string | null }) =>
+    post<{ ok: boolean }>("/api/usage/limit/clear", body).then(() => undefined);
+
   const getPendingWork = (signal?: AbortSignal) => get<PendingWork>("/api/pending-work", signal);
 
   const getBuildNotes = (signal?: AbortSignal) => get<BuildNotes | null>("/api/update/notes", signal);
@@ -2777,8 +2824,15 @@ export function createApi(
   const listRemoteHosts = (signal?: AbortSignal) =>
     get<{ hosts: SshHost[] }>("/api/remote/hosts", signal).then((r) => r.hosts);
 
-  const addRemoteHost = (command: string) =>
-    post<{ host: string }>("/api/remote/hosts", { command }).then((r) => r.host);
+  const addRemoteHost = (command: string, keepMatched: boolean) =>
+    post<{ host: string }>("/api/remote/hosts", { command, keepMatched }).then((r) => r.host);
+
+  const updateRemoteHost = (host: string, command: string) =>
+    writeResponse(`/api/remote/hosts/${encodeURIComponent(host)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command }),
+    }).then((r) => json<{ host: string; changed: boolean }>(r));
 
   const removeRemoteHost = (host: string) =>
     writeResponse(`/api/remote/hosts/${encodeURIComponent(host)}`, { method: "DELETE" }).then((r) =>
@@ -3467,6 +3521,16 @@ export function createApi(
       ...(intervalMs !== undefined ? { intervalMs } : {}),
     });
 
+  const answerSwarmQuestion = (
+    swarmId: string,
+    questionId: string,
+    body: { answers?: string[]; note?: string },
+  ) =>
+    post<{ question: SwarmQuestion }>(
+      `/api/swarms/${encodeURIComponent(swarmId)}/questions/${encodeURIComponent(questionId)}/answer`,
+      body,
+    ).then((r) => r.question);
+
   const getSystemMetrics = () =>
     get<SystemMetrics>("/api/system/metrics");
 
@@ -3635,6 +3699,7 @@ export function createApi(
     getUsage,
     refreshUsage,
     resetUsage,
+    clearUsageLimit,
     getPendingWork,
     getBuildNotes,
     applyUpdate,
@@ -3667,6 +3732,7 @@ export function createApi(
     removeComputeHost,
     listRemoteHosts,
     addRemoteHost,
+    updateRemoteHost,
     removeRemoteHost,
     getRuntime,
     listRemoteSessions,
@@ -3829,6 +3895,7 @@ export function createApi(
     controlSwarm,
     switchSwarmMemberAgent,
     controlSwarmCheckin,
+    answerSwarmQuestion,
     getSystemMetrics,
     getComputeGpus,
     ...forkApi,

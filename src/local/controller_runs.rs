@@ -77,7 +77,7 @@ fn forwarded_env_keys(
         experiment_id: experiment.id,
         project_id: experiment.project_id,
         status: "submitting".into(),
-        backend_json: String::new(),
+        backend_json: Value::Null,
         command: String::new(),
         created_at: 0,
         updated_at: 0,
@@ -222,7 +222,8 @@ pub async fn gcp_launch_spec(
     run_id: &str,
     command: &str,
 ) -> Result<LaunchSpec> {
-    let controller = crate::local::gcp::controller_spec(args, source, run_id, command).await?;
+    let mut controller = crate::local::gcp::controller_spec(args, source, run_id, command).await?;
+    controller.env_keys = forwarded_env_keys(args, source, run_id)?;
     let orx = std::env::current_exe()
         .and_then(crate::paths::canonicalize)
         .map_err(|e| anyhow!("Could not find the orx executable for the Google Cloud run: {e}"))?;
@@ -257,5 +258,8 @@ pub fn run_backend(store: &Store, run: &StoredRun) -> Option<Value> {
         .flatten()
         .filter(|_| crate::engine::is_engine_row(run))
         .and_then(|state| state.launch);
-    crate::store::public_backend(&run.backend_json, launch.as_ref())
+    Some(crate::store::public_backend(
+        &run.backend_json,
+        launch.as_ref(),
+    ))
 }

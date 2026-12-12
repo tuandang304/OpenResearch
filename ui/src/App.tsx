@@ -18,6 +18,7 @@ import { chatSearchRanges } from "./chatSearch";
 import { useQuery } from "@tanstack/react-query";
 import { mutCancelRun, mutDeleteExperiment, mutSetExperimentArchived } from "./queries/projects";
 import { mutUpdateUiState } from "./queries/settings";
+import { mutDeleteChatSession, mutPatchChatSession } from "./queries/chat";
 import type { Viewport } from "@xyflow/react";
 
 import { useBlocker, useRouter, useRouterState } from "@tanstack/react-router";
@@ -133,9 +134,10 @@ import { appHotkeys, tabJumpHotkeys } from "./hotkeys";
 import { Button, IconButton, MenuItem, SEGMENTED_CLASS_NAME, showAlert, Spinner, Tooltip } from "./components/ui";
 import { TabBody } from "./components/layout/TabBody";
 import { WorkspaceConnection } from "./components/WorkspaceConnection";
+import { useMachines } from "./machineSelection";
 import { delegateModelLabel } from "./delegates";
 import { useModelName } from "./components/pickerAgents";
-import type { SwarmMember } from "./api";
+import type { ChatSession, SwarmMember } from "./api";
 import { AgentShapeMark } from "./components/swarm/AgentShapeMark";
 import {
   SwarmBoardContext,
@@ -275,7 +277,7 @@ const errorText = (error: unknown) => ltr(error instanceof Error ? error.message
 export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo; projectId: string; pane?: Pane }) {
   useIdlePreload();
   const { id: elementId } = useContext(WorkspaceDomContext);
-  const { onHostConnectRequest, onComputeViewRequest, takeComputeView } = useWorkspace().events;
+  const { onHostConnectRequest, onSettingsViewRequest, takeSettingsView } = useWorkspace().events;
 
   const { showCustomDialog, showConfirmDialog } = useWorkspace().dialogs;
 
@@ -313,6 +315,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const { useProjectWorkspace, inheritNewTaskWorkspace, getCachedProjectWorkspace } = useWorkspace().projects;
   const { globalWorkspaceWriter, getRememberedGlobalWorkspace } = useWorkspace().persistence;
   const { onChatEvent } = useWorkspace().events;
+  const machines = useMachines();
 
   const router = useRouter();
   const location = useRouterState({
@@ -347,6 +350,11 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     : activeSwarmDetail ? { detail: activeSwarmDetail, starting: false } : null;
   const [swarmTabs, setSwarmTabs] = useState<SwarmTab[]>([]);
   const [activeSwarmTabKey, setActiveSwarmTabKey] = useState<string | null>(null);
+  const [swarmQuestionsState, setSwarmQuestionsState] = useState<{ swarmId: string; hidden: boolean; focusId: string | null; focusNonce: number } | null>(null);
+  const shownSwarmId = shownSwarm?.detail.swarm.id ?? null;
+  const swarmQuestionsHidden = swarmQuestionsState !== null && swarmQuestionsState.swarmId === shownSwarmId && swarmQuestionsState.hidden;
+  const focusedSwarmQuestionId = swarmQuestionsState?.swarmId === shownSwarmId ? swarmQuestionsState.focusId : null;
+  const focusedSwarmQuestionNonce = swarmQuestionsState?.swarmId === shownSwarmId ? swarmQuestionsState.focusNonce : 0;
   const shownSwarmTabs = swarmTabs.filter((tab) => tab.swarmId === shownSwarm?.detail.swarm.id);
   const activeSwarmTab = shownSwarmTabs.find((tab) => tab.key === activeSwarmTabKey) ?? null;
   const panelOpen = pane !== undefined || activeSwarmTab !== null;
@@ -516,7 +524,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const visiblePanelWidth = Math.min(panelWidth, panelMaxWidth(windowWidth, railVisible ? railWidth : 0));
   const bodyRef = useRef<HTMLDivElement>(null);
   const pendingTabFocus = useRef<string | null>(null);
-  const pendingViewFocus = useRef<"settings" | "compute" | null>(null);
+  const pendingViewFocus = useRef<SettingsTab | null>(null);
   useLayoutEffect(() => {
     if (pendingTabFocus.current && panelOpen && mainView === "chat" && pendingTabFocus.current === rightTabKey(rightTab)) {
       const content = bodyRef.current?.querySelector<HTMLElement>(".right-pane [data-workspace-content]");
@@ -866,12 +874,13 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   }, [projectId, projects, onboarded, uiState?.tourCompleted, showCustomDialog, closeDemoWelcome]);
 
   const activeProject = projects?.find((p) => p.id === projectId) ?? null;
+  const { machineName } = machines;
 
   useEffect(() => {
     const name = startupError || uiState === null || !activeProject ? null : projectLabel(activeProject);
-    const machine = runtime.kind === "ssh" ? `${autoDir(runtime.session.host)} — ` : "";
+    const machine = runtime.kind === "ssh" ? `${autoDir(machineName(runtime.session.host))} — ` : "";
     document.title = name ? `${machine}${autoDir(name)} — OpenResearch` : `${machine}OpenResearch`;
-  }, [startupError, uiState, activeProject, runtime]);
+  }, [startupError, uiState, activeProject, runtime, machineName]);
 
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
@@ -1512,6 +1521,20 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     });
   }, [closeSwarmTab, createSwarm, isCurrentScope, openStartedSwarm, openSwarmTab, workspaceScope]);
 
+  const renameSideChat = useCallback((session: ChatSession, title: string) => {
+    mutPatchChatSession.run(workspace, session, { title });
+  }, [workspace]);
+  const deleteSideChat = useCallback((session: ChatSession) => {
+    showConfirmDialog({
+      title: m.side_chat_delete(),
+      description: m.side_chat_delete_confirm({ title: autoDir(session.title?.trim() || m.side_chat_untitled()) }),
+      confirmLabel: m.chat_panel_delete(),
+      destructive: true,
+      onCancel: "close",
+      onConfirm: () => mutDeleteChatSession.run(workspace, session),
+    });
+  }, [showConfirmDialog, workspace]);
+
   const startSideChat = useCallback(async (parentSessionId: string, question: string) => {
     if (!question.trim()) {
       focusSideTab(null);
@@ -1690,23 +1713,29 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     open();
   };
 
-  const focusOpenedView = (view: "settings" | "compute") => {
+  const focusOpenedView = (view: SettingsTab) => {
     pendingTabFocus.current = null;
     const currentView = mainView === view ? bodyRef.current?.querySelector<HTMLElement>(".chat-pane h1") : null;
     if (currentView) currentView.focus();
     pendingViewFocus.current = currentView ? null : view;
     selectMainView(view);
   };
-  useEffect(() => onHostConnectRequest(() => selectMainView("compute")), [onHostConnectRequest, selectMainView]);
+  const { setSettingsMachine } = machines;
+  const ownMachine = runtime.kind === "ssh" ? runtime.session.host : null;
+  useEffect(() => onHostConnectRequest(() => {
+    setSettingsMachine(ownMachine);
+    selectMainView("compute");
+  }), [onHostConnectRequest, selectMainView, setSettingsMachine, ownMachine]);
   const focusOpenedViewRef = useRef(focusOpenedView);
   focusOpenedViewRef.current = focusOpenedView;
   useEffect(() => {
     const take = () => {
-      if (takeComputeView()) focusOpenedViewRef.current("compute");
+      const requested = takeSettingsView();
+      if (requested) focusOpenedViewRef.current(requested);
     };
     take();
-    return onComputeViewRequest(take);
-  }, [onComputeViewRequest, takeComputeView]);
+    return onSettingsViewRequest(take);
+  }, [onSettingsViewRequest, takeSettingsView]);
 
   const focusedRegion = useSyncExternalStore(subscribeCommandRegion, commandRegion);
   useHotkey(appHotkeys["tab.close"], () => {
@@ -1736,7 +1765,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       if (railTemporarilyHidden) closePanel();
     }
   };
-  useHotkey(appHotkeys["settings.open"], () => focusOpenedView("settings"), { enabled: !!projectId, requireReset: true, capture: true });
+  useHotkey(appHotkeys["settings.open"], () => focusOpenedView("general"), { enabled: !!projectId, requireReset: true, capture: true });
   useHotkey(appHotkeys["compute.open"], () => focusOpenedView("compute"), { enabled: !!projectId, requireReset: true, capture: true });
   useHotkey(appHotkeys["experiments.open"], () => focusOpenedTab("experiments", openExperimentsTab), { enabled: !!projectId && workspaceReady, requireReset: true, capture: true, ignoreInputs: false });
   const openWorkspaceShortcut = (event: KeyboardEvent, open: () => void) => {
@@ -2059,9 +2088,14 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       <div className="app flex flex-col h-full">
         <div className={EMPTY_STATE_CLASS_NAME}>
           <p>{startupError}</p>
-          <Button variant="primary" onClick={loadInitialState}>{m.app_retry()}</Button>
+          <div className="flex items-center gap-2">
+            <Button variant="primary" onClick={loadInitialState}>{m.app_retry()}</Button>
+            {machines.canSwitch && machines.activeId !== "local" && (
+              <Button onClick={machines.selectLocal}>{m.remote_back_to_local()}</Button>
+            )}
+          </div>
         </div>
-        <WorkspaceConnection runtime={runtime} corner />
+        {!machines.canSwitch && <WorkspaceConnection runtime={runtime} corner />}
       </div>
     );
   }
@@ -2163,16 +2197,43 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                 detail={shownSwarm.detail}
                 starting={shownSwarm.starting}
                 boardOpen={activeSwarmTab?.key === SWARM_BOARD_TAB}
+                questionsShown={!swarmQuestionsHidden}
                 onToggleBoard={() => {
                   const swarmId = shownSwarm.detail.swarm.id;
                   if (activeSwarmTab?.key === SWARM_BOARD_TAB) closeSwarmTab(swarmId, SWARM_BOARD_TAB);
                   else openSwarmTab({ key: SWARM_BOARD_TAB, swarmId, member: null });
+                }}
+                onToggleQuestions={() => {
+                  const swarmId = shownSwarm.detail.swarm.id;
+                  setSwarmQuestionsState((prev) =>
+                    prev && prev.swarmId === swarmId
+                      ? { ...prev, hidden: !prev.hidden }
+                      : { swarmId, hidden: true, focusId: null, focusNonce: 0 },
+                  );
                 }}
                 onInspectMember={openSwarmMember}
                 onOpenExperiment={openSwarmExperiment}
                 onOpenAgentSettings={() => selectMainView("agents")}
               />
             )}
+            swarmQuestions={shownSwarm ? {
+              swarmId: shownSwarm.detail.swarm.id,
+              paused: shownSwarm.detail.swarm.status === "paused",
+              questions: shownSwarm.detail.questions ?? [],
+              members: shownSwarm.detail.members,
+              hidden: swarmQuestionsHidden,
+              focusId: focusedSwarmQuestionId,
+              focusNonce: focusedSwarmQuestionNonce,
+              onHide: () => {
+                const swarmId = shownSwarm.detail.swarm.id;
+                setSwarmQuestionsState((prev) =>
+                  prev && prev.swarmId === swarmId
+                    ? { ...prev, hidden: true }
+                    : { swarmId, hidden: true, focusId: null, focusNonce: 0 },
+                );
+              },
+              onInspectMember: openSwarmMember,
+            } : null}
             composerLeading={activeSwarmDetail && <DirectorCheckinBar key={activeSwarmDetail.swarm.id} detail={activeSwarmDetail} />}
             onOpenDelegate={openDelegate}
             onRunSetup={runtime.kind === "ssh" ? undefined : runSetup}
@@ -2218,6 +2279,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
             onSideChat={activeSessionId ? () => void startSideChat(activeSessionId, "") : undefined}
             sessions={sessionsQuery.data ?? []}
             onSelectSideChat={focusSideTab}
+            onRenameSideChat={renameSideChat}
+            onDeleteSideChat={deleteSideChat}
             onOpenDelegate={openDelegate}
           />
         )}
@@ -2296,9 +2359,22 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                   onOpenExperiment={openSwarmExperiment}
                   onOpenFile={(path, line, exp, ref, intent) => openChatFile(path, shownSwarm.detail.swarm.sessionId, line, exp, ref, intent)}
                   onOpenRun={openRunLogs}
-                  onOpenRunPage={openRunPage}
                   onOpenDirector={focusDirectorPost}
-                  onOpenSettings={() => selectMainView("agents")}
+                  onOpenQuestion={(questionId) => {
+                    const swarmId = shownSwarm.detail.swarm.id;
+                    if (mobile) {
+                      setActiveSwarmTabKey(null);
+                      closePanel();
+                    }
+                    if (panelMax) setPanelMax(false);
+                    setSwarmQuestionsState((prev) => ({
+                      swarmId,
+                      hidden: false,
+                      focusId: questionId,
+                      focusNonce: (prev?.focusNonce ?? 0) + 1,
+                    }));
+                    setComposerFocusNonce((nonce) => nonce + 1);
+                  }}
                 />
               </TabBody>
             ) : activeSwarmTab?.member && projectId ? (

@@ -1,11 +1,12 @@
 //! Explicit imports bind measured values to an existing run, never to a guessed latest run.
 use std::io::Read;
 
+use serde::Deserialize;
+use serde_json::Value;
+
 use crate::error::{anyhow, Result};
-use crate::store::{
-    run_metrics::{RunMetrics, MAX_BYTES},
-    Store,
-};
+use crate::plane::local_plane::api;
+use crate::store::run_metrics::{RunMetrics, MAX_BYTES};
 
 #[derive(Debug, clap::Args)]
 pub struct MetricsArgs {
@@ -20,30 +21,48 @@ pub struct MetricsArgs {
     pub replace: bool,
 }
 
-pub fn run(store: &Store, args: MetricsArgs) -> Result<()> {
-    let run = store
-        .get_run(&args.run)?
-        .ok_or_else(|| anyhow!("Run not found."))?;
-    if run.experiment_id != args.exp_id {
-        return Err(anyhow!("The run does not belong to this experiment."));
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Saved {
+    experiment_id: String,
+    metrics: Option<RunMetrics>,
+}
+
+pub async fn run(args: MetricsArgs) -> Result<()> {
+    let path = format!("runs/{}/metrics", urlencoding::encode(&args.run));
+    let saved: Saved = api(reqwest::Method::GET, &path, None).await?;
+    if saved.experiment_id != args.exp_id {
+        return Err(anyhow!(
+            "Run {} does not belong to experiment {}.",
+            args.run,
+            args.exp_id
+        ));
     }
-    if let Some(path) = args.file {
-        let input: Box<dyn Read> = if path == "-" {
-            Box::new(std::io::stdin())
-        } else {
-            Box::new(std::fs::File::open(path)?)
-        };
-        let mut bytes = Vec::new();
-        input.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_BYTES {
-            return Err(anyhow!("Metrics exceed the 64 KiB limit."));
+    let metrics = match args.file {
+        Some(file) => {
+            let input: Box<dyn Read> = if file == "-" {
+                Box::new(std::io::stdin())
+            } else {
+                Box::new(
+                    std::fs::File::open(&file)
+                        .map_err(|error| anyhow!("Could not open {file}: {error}"))?,
+                )
+            };
+            let mut bytes = Vec::new();
+            input.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_BYTES {
+                return Err(anyhow!("Metrics exceed the 64 KiB limit."));
+            }
+            let data: RunMetrics = serde_json::from_slice(&bytes)?;
+            let body = serde_json::json!({ "metrics": data, "replace": args.replace });
+            let saved: RunMetrics = api(reqwest::Method::POST, &path, Some(&body)).await?;
+            Some(saved)
         }
-        let data: RunMetrics = serde_json::from_slice(&bytes)?;
-        store.put_run_metrics(&args.run, &data, args.replace)?;
-    }
+        None => saved.metrics,
+    };
     println!(
         "{}",
-        serde_json::to_string_pretty(&store.get_run_metrics(&args.run)?)?
+        serde_json::to_string_pretty(&metrics.map_or(Value::Null, |m| serde_json::json!(m)))?
     );
     Ok(())
 }
