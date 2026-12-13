@@ -139,6 +139,7 @@ export interface KaggleAccelerator {
   label: string;
   count: number;
   memoryGb: number;
+  torchStack: "" | "cuda" | "tpu";
 }
 
 export interface KaggleQuotaLine {
@@ -173,6 +174,7 @@ export interface KaggleSettings {
   error: string | null;
   defaultFlavor: string;
   accelerators: KaggleAccelerator[];
+  pinnedTorch: { torch: string; torchvision: string; torchaudio: string; torchTpu: string; cudaTag: string; cudaIndex: string; cpuIndex: string };
   accounts: KaggleAccount[];
 }
 
