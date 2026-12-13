@@ -45,6 +45,7 @@ pub struct Accelerator {
     pub count: u32,
     /// Memory per accelerator in GB.
     pub memory_gb: u32,
+    pub torch_stack: &'static str,
 }
 
 pub const ACCELERATORS: &[Accelerator] = &[
@@ -55,6 +56,7 @@ pub const ACCELERATORS: &[Accelerator] = &[
         label: "CPU only",
         count: 0,
         memory_gb: 0,
+        torch_stack: "",
     },
     Accelerator {
         id: "p100",
@@ -63,6 +65,7 @@ pub const ACCELERATORS: &[Accelerator] = &[
         label: "NVIDIA P100",
         count: 1,
         memory_gb: 16,
+        torch_stack: "",
     },
     Accelerator {
         id: "t4",
@@ -71,16 +74,52 @@ pub const ACCELERATORS: &[Accelerator] = &[
         label: "2× NVIDIA T4",
         count: 2,
         memory_gb: 15,
+        torch_stack: "",
+    },
+    Accelerator {
+        id: "t4-torch",
+        kind: "gpu",
+        machine_shape: "NvidiaTeslaT4",
+        label: "2× NVIDIA T4, pinned PyTorch",
+        count: 2,
+        memory_gb: 15,
+        torch_stack: "cuda",
     },
     Accelerator {
         id: "tpu",
         kind: "tpu",
-        machine_shape: "Tpu1VmV38",
-        label: "TPU VM v3-8",
+        machine_shape: "TpuV5E8",
+        label: "TPU v5e-8",
         count: 8,
         memory_gb: 16,
+        torch_stack: "",
+    },
+    Accelerator {
+        id: "tpu-torch",
+        kind: "tpu",
+        machine_shape: "TpuV5E8",
+        label: "TPU v5e-8, pinned PyTorch with TorchTPU",
+        count: 8,
+        memory_gb: 16,
+        torch_stack: "tpu",
     },
 ];
+
+pub struct TorchStack {
+    pub torch: &'static str,
+    pub torchvision: &'static str,
+    pub torchaudio: &'static str,
+    pub torch_tpu: &'static str,
+    pub cuda_tag: &'static str,
+}
+
+pub const TORCH_STACK: TorchStack = TorchStack {
+    torch: "2.11.0",
+    torchvision: "0.26.0",
+    torchaudio: "2.11.0",
+    torch_tpu: "0.3.0",
+    cuda_tag: "cu126",
+};
 
 /// Two T4s beat one P100 for most runs, and they share the GPU quota.
 pub const DEFAULT_FLAVOR: &str = "t4";
@@ -1045,6 +1084,7 @@ pub struct Status {
     pub error: Option<String>,
     pub default_flavor: &'static str,
     pub accelerators: &'static [Accelerator],
+    pub pinned_torch: Value,
 }
 
 /// Readiness without touching the network.
@@ -1086,6 +1126,7 @@ pub async fn status() -> Status {
         error,
         default_flavor: DEFAULT_FLAVOR,
         accelerators: ACCELERATORS,
+        pinned_torch: torch_pins(),
     }
 }
 
@@ -1164,7 +1205,7 @@ pub fn run_files(spec: &RunSpec<'_>) -> Result<Vec<(String, String)>> {
             driver_source(
                 spec.run_command,
                 spec.timeout_secs,
-                spec.flavor.accelerator.kind,
+                &spec.flavor.accelerator,
             ),
         ),
         (CONTROLLER_FILE.to_string(), controller_script(spec)),
@@ -1277,7 +1318,7 @@ fi
 
 push_kernel() {{
   if ! "$kaggle" kernels push -p {kernel_dir} -t {timeout} </dev/null; then
-    echo "[orx] Kaggle refused the kernel. GPUs and internet access need a phone-verified Kaggle account, and the weekly GPU/TPU quota may be used up (orx compute show kaggle)."
+    echo "[orx] Kaggle refused the kernel. GPUs and internet access need a phone-verified Kaggle account, and the weekly GPU/TPU quota may be used up (orx compute show kaggle).{push_hint}"
     exit 1
   fi
   pushed=1
@@ -1418,6 +1459,12 @@ fi
 # The run's status line in orx shows this instead of a bare exit code.
 if [ "$code" = {no_gpu} ]; then
   echo "Kaggle gave the kernel no GPU. {verify}" > {reason_file}
+elif [ "$code" = {no_tpu} ]; then
+  echo "Kaggle gave the kernel no TPU. An account runs one TPU session at a time, and the weekly TPU quota may be used up (orx compute show kaggle)." > {reason_file}
+elif [ "$code" = {stack_failed} ] && [ "$offline" = 1 ]; then
+  echo "The kernel could not install the pinned PyTorch stack: it had no internet access. {verify}" > {reason_file}
+elif [ "$code" = {stack_failed} ]; then
+  echo "The kernel could not install or start the pinned PyTorch stack (torch {torch_version}); the run log says why." > {reason_file}
 elif [ "$code" != 0 ] && [ "$offline" = 1 ]; then
   echo "Exited with code $code; the kernel had no internet access. {verify}" > {reason_file}
 fi
@@ -1438,6 +1485,14 @@ exit "$code"
         skipped = skipped_note(&spec.skipped_env),
         offline_marker = OFFLINE_MARKER,
         no_gpu = NO_GPU_EXIT_CODE,
+        no_tpu = NO_TPU_EXIT_CODE,
+        stack_failed = TORCH_STACK_EXIT_CODE,
+        push_hint = if spec.flavor.accelerator.kind == "tpu" {
+            " An account runs one TPU session at a time: wait for its other TPU kernel to end."
+        } else {
+            ""
+        },
+        torch_version = TORCH_STACK.torch,
         verify = VERIFY_HINT,
         reason_file = crate::jobs::localbox::FAILURE_REASON_FILE,
         deadline = super::SHELL_DEADLINE,
@@ -1472,6 +1527,31 @@ fn skipped_note(keys: &[String]) -> String {
 /// GPU it asked for.
 pub const NO_GPU_EXIT_CODE: i32 = 98;
 
+pub const NO_TPU_EXIT_CODE: i32 = 95;
+
+pub const TORCH_STACK_EXIT_CODE: i32 = 96;
+
+fn py_bool(value: bool) -> &'static str {
+    if value {
+        "True"
+    } else {
+        "False"
+    }
+}
+
+fn torch_pins() -> Value {
+    let stack = &TORCH_STACK;
+    json!({
+        "torch": stack.torch,
+        "torchvision": stack.torchvision,
+        "torchaudio": stack.torchaudio,
+        "torchTpu": stack.torch_tpu,
+        "cudaTag": stack.cuda_tag,
+        "cudaIndex": format!("https://download.pytorch.org/whl/{}", stack.cuda_tag),
+        "cpuIndex": "https://download.pytorch.org/whl/cpu",
+    })
+}
+
 /// What the driver prints when the kernel cannot reach the internet.
 const OFFLINE_MARKER: &str = "This kernel has no internet access";
 
@@ -1482,7 +1562,7 @@ const VERIFY_HINT: &str = "Kaggle grants GPUs and internet access only to phone-
 /// The kernel's script: finds the mounted snapshot, runs the fixed command,
 /// and prints the exit sentinel. The kernel itself always succeeds so its
 /// output is kept; the run's status rides on the sentinel.
-pub fn driver_source(run_command: &str, timeout_secs: u64, accelerator_kind: &str) -> String {
+pub fn driver_source(run_command: &str, timeout_secs: u64, accelerator: &Accelerator) -> String {
     use base64::Engine as _;
     let script = crate::compute::staged_script(run_command);
     let script_b64 = base64::engine::general_purpose::STANDARD.encode(script);
@@ -1491,15 +1571,13 @@ pub fn driver_source(run_command: &str, timeout_secs: u64, accelerator_kind: &st
         .replace("__ORX_SENTINEL__", EXIT_SENTINEL)
         .replace("__ORX_ARCHIVE__", ARCHIVE_FILE)
         .replace("__ORX_TIMEOUT_SECS__", &timeout_secs.to_string())
-        .replace(
-            "__ORX_WANT_GPU__",
-            if accelerator_kind == "gpu" {
-                "True"
-            } else {
-                "False"
-            },
-        )
+        .replace("__ORX_WANT_GPU__", py_bool(accelerator.kind == "gpu"))
+        .replace("__ORX_WANT_TPU__", py_bool(accelerator.kind == "tpu"))
         .replace("__ORX_NO_GPU_EXIT__", &NO_GPU_EXIT_CODE.to_string())
+        .replace("__ORX_NO_TPU_EXIT__", &NO_TPU_EXIT_CODE.to_string())
+        .replace("__ORX_STACK_EXIT__", &TORCH_STACK_EXIT_CODE.to_string())
+        .replace("__ORX_TORCH_STACK__", accelerator.torch_stack)
+        .replace("__ORX_TORCH_PINS__", &torch_pins().to_string())
         .replace("__ORX_VERIFY_HINT__", VERIFY_HINT)
         .replace("__ORX_OFFLINE_MARKER__", OFFLINE_MARKER)
         .replace("__ORX_SETTLE__", super::PY_SETTLE)
@@ -1514,7 +1592,13 @@ import threading as _orx_threading
 __ORX_SETTLE__
 ORX_TIMEOUT_SECS = __ORX_TIMEOUT_SECS__
 ORX_WANT_GPU = __ORX_WANT_GPU__
+ORX_WANT_TPU = __ORX_WANT_TPU__
 ORX_NO_GPU_EXIT = __ORX_NO_GPU_EXIT__
+ORX_NO_TPU_EXIT = __ORX_NO_TPU_EXIT__
+ORX_STACK_EXIT = __ORX_STACK_EXIT__
+ORX_TORCH_STACK = "__ORX_TORCH_STACK__"
+ORX_TORCH_PINS = __ORX_TORCH_PINS__
+ORX_ENV_FILE = "/kaggle/working/orx-env.json"
 ORX_VERIFY_HINT = "__ORX_VERIFY_HINT__"
 
 
@@ -1533,6 +1617,130 @@ def _orx_gpus():
         ).stdout.strip().splitlines()
     except Exception:
         return []
+
+
+def _orx_tpus():
+    import glob
+    return sorted(glob.glob("/dev/vfio/[0-9]*")) or sorted(glob.glob("/dev/accel[0-9]*"))
+
+
+def _orx_version(dist):
+    from importlib import metadata
+    try:
+        return metadata.version(dist)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def _orx_stack_wanted():
+    pins = ORX_TORCH_PINS
+    tag = pins["cudaTag"] if ORX_TORCH_STACK == "cuda" else "cpu"
+    wanted = {name: pins[name] + "+" + tag for name in ("torch", "torchvision", "torchaudio")}
+    if ORX_TORCH_STACK == "tpu":
+        wanted["torch_tpu"] = pins["torchTpu"]
+        return wanted, pins["cpuIndex"]
+    return wanted, pins["cudaIndex"]
+
+
+def _orx_pip(args):
+    cmd = [_orx_sys.executable, "-m", "pip"] + args + ["--no-input", "--disable-pip-version-check"]
+    print("[orx] $ " + " ".join(cmd[2:]), flush=True)
+    proc = _orx_sp.run(cmd, stdout=_orx_sp.PIPE, stderr=_orx_sp.STDOUT, text=True, errors="replace")
+    if proc.returncode != 0:
+        _orx_sys.stdout.write(proc.stdout[-6000:])
+        _orx_sys.stdout.flush()
+    return proc.returncode == 0
+
+
+_ORX_PROBE = r"""
+import json, torch
+info = {"torch": torch.__version__, "cuda": torch.version.cuda, "accelerator": None, "devices": 0}
+if torch.__version__.endswith("+cpu"):
+    import torch_tpu
+    info["torch_tpu"] = getattr(torch_tpu, "__version__", None)
+    if (torch.ones(2, device="tpu") * 2).cpu().tolist() == [2.0, 2.0]:
+        info["accelerator"] = "tpu"
+        info["devices"] = torch.accelerator.device_count()
+if torch.cuda.is_available():
+    info["accelerator"] = "cuda"
+    info["devices"] = torch.cuda.device_count()
+    info["cudnn"] = torch.backends.cudnn.version()
+    info["device_names"] = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+print("ORX_PROBE=" + json.dumps(info))
+"""
+
+
+def _orx_probe():
+    proc = _orx_sp.run(
+        [_orx_sys.executable, "-c", _ORX_PROBE],
+        stdout=_orx_sp.PIPE, stderr=_orx_sp.STDOUT, text=True, errors="replace", timeout=600,
+    )
+    for line in proc.stdout.splitlines():
+        if line.startswith("ORX_PROBE="):
+            import json
+            return json.loads(line[len("ORX_PROBE="):]), None
+    return None, proc.stdout[-4000:]
+
+
+def _orx_prepare_stack(env):
+    wanted, index = _orx_stack_wanted()
+    have = {name: _orx_version(name) for name in wanted}
+    if have != wanted:
+        print("[orx] Installing the pinned PyTorch stack: " + ", ".join(
+            "%s %s" % (name, version) for name, version in wanted.items()), flush=True)
+        if ORX_TORCH_STACK == "tpu" and _orx_version("torch_xla") is not None:
+            print("[orx] Removing torch_xla %s: it is built for another torch and TorchTPU replaces it." % _orx_version("torch_xla"), flush=True)
+            if not _orx_pip(["uninstall", "-y", "torch_xla"]):
+                return None, "Could not uninstall torch_xla from the TPU image."
+        args = ["install", "--extra-index-url", index] + ["%s==%s" % item for item in wanted.items()]
+        if not _orx_pip(args):
+            return None, "pip could not install " + ", ".join("%s==%s" % item for item in wanted.items()) + " from " + index + "."
+        have = {name: _orx_version(name) for name in wanted}
+        if have != wanted:
+            return None, "After pip install the kernel has %s, not the pinned %s." % (have, wanted)
+    probe, error = _orx_probe()
+    if probe is None:
+        return None, "The pinned PyTorch stack is installed but does not import:\n" + (error or "")
+    want_kind = "cuda" if ORX_TORCH_STACK == "cuda" else "tpu"
+    if probe.get("accelerator") != want_kind or not probe.get("devices"):
+        return None, "PyTorch %s sees %s device(s) of type %s, not the kernel's %s." % (
+            probe.get("torch"), probe.get("devices"), probe.get("accelerator"), want_kind)
+    env["ORX_TORCH_STACK"] = ORX_TORCH_STACK
+    env["ORX_TORCH_DEVICE"] = want_kind
+    env["ORX_DEVICE_COUNT"] = str(probe["devices"])
+    env["ORX_DIST_BACKEND"] = "nccl" if want_kind == "cuda" else "tpu_dist"
+    env.setdefault("PYTHONHASHSEED", "0")
+    if want_kind == "cuda":
+        env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    elif "LD_PRELOAD" not in env:
+        import glob
+        tcmalloc = sorted(glob.glob("/usr/lib/x86_64-linux-gnu/libtcmalloc*.so.4"))
+        if tcmalloc:
+            env["LD_PRELOAD"] = tcmalloc[0]
+    print("[orx] PyTorch %s on %s %s device(s); ORX_TORCH_DEVICE=%s ORX_DEVICE_COUNT=%s ORX_DIST_BACKEND=%s" % (
+        probe["torch"], env["ORX_DEVICE_COUNT"], want_kind, want_kind, env["ORX_DEVICE_COUNT"], env["ORX_DIST_BACKEND"]), flush=True)
+    return probe, None
+
+
+def _orx_write_env(env, probe, gpus, tpus):
+    import json, platform
+    dists = ("torch", "torchvision", "torchaudio", "torch_tpu", "torch_xla", "libtpu", "jax", "numpy", "transformers", "accelerate")
+    record = {
+        "torch_stack": ORX_TORCH_STACK or None,
+        "pins": ORX_TORCH_PINS if ORX_TORCH_STACK else None,
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "packages": {name: _orx_version(name) for name in dists},
+        "gpus": gpus,
+        "tpu_devices": len(tpus),
+        "probe": probe,
+        "env": {key: env[key] for key in sorted(env) if key.startswith(("ORX_", "TPU_", "PJRT_", "XLA_", "TORCH_TPU_", "CUBLAS_", "PYTHONHASHSEED", "CUDA_VISIBLE", "LD_PRELOAD"))},
+    }
+    try:
+        with open(ORX_ENV_FILE, "w") as out:
+            json.dump(record, out, indent=2, sort_keys=True)
+    except OSError as error:
+        print("[orx] Could not write %s: %s" % (ORX_ENV_FILE, error), flush=True)
 
 
 def _orx_online():
@@ -1559,6 +1767,12 @@ def _orx_main():
         print("[orx] Kaggle started this kernel without a GPU%s. %s" % (
             "" if online else " and without internet access", ORX_VERIFY_HINT), flush=True)
         return ORX_NO_GPU_EXIT
+    tpus = _orx_tpus()
+    if tpus:
+        print("[orx] TPU devices: %d" % len(tpus), flush=True)
+    if ORX_WANT_TPU and not tpus:
+        print("[orx] Kaggle started this kernel without a TPU. An account runs one TPU session at a time, and the weekly TPU quota may be used up (orx compute show kaggle).", flush=True)
+        return ORX_NO_TPU_EXIT
     if not online:
         print("[orx] __ORX_OFFLINE_MARKER__, so package downloads will fail. " + ORX_VERIFY_HINT, flush=True)
     workdir = "/tmp/orx-run"
@@ -1569,6 +1783,14 @@ def _orx_main():
     env.setdefault("PYTHONIOENCODING", "utf-8")
     # Files written here are downloaded into the run's kaggle-output folder.
     env["ORX_OUTPUT_DIR"] = "/kaggle/working"
+    probe = None
+    if ORX_TORCH_STACK:
+        probe, error = _orx_prepare_stack(env)
+        if probe is None:
+            print("[orx] " + error, flush=True)
+            _orx_write_env(env, None, gpus, tpus)
+            return ORX_STACK_EXIT
+    _orx_write_env(env, probe, gpus, tpus)
     script = _orx_b64.b64decode("__ORX_SCRIPT_B64__").decode("utf-8")
     proc = _orx_sp.Popen(
         ["timeout", "--signal=TERM", "--kill-after=60", str(ORX_TIMEOUT_SECS), "bash", "-c", script],
@@ -1621,19 +1843,42 @@ mod tests {
 
     #[test]
     fn driver_stops_when_kaggle_withholds_the_gpu() {
-        let gpu = driver_source("python train.py", 60, "gpu");
+        let gpu = driver_source(
+            "python train.py",
+            60,
+            &parse_flavor(Some("t4")).unwrap().accelerator,
+        );
         assert!(gpu.contains("ORX_WANT_GPU = True"), "{gpu}");
         assert!(gpu.contains("ORX_NO_GPU_EXIT = 98"), "{gpu}");
         assert!(gpu.contains("phone-verified"), "{gpu}");
         for placeholder in [
             "__ORX_WANT_GPU__",
+            "__ORX_WANT_TPU__",
+            "__ORX_TORCH_STACK__",
+            "__ORX_TORCH_PINS__",
             "__ORX_VERIFY_HINT__",
             "__ORX_OFFLINE_MARKER__",
         ] {
             assert!(!gpu.contains(placeholder), "{gpu}");
         }
-        let cpu = driver_source("python train.py", 60, "cpu");
+        assert!(gpu.contains("ORX_TORCH_STACK = \"\""), "{gpu}");
+        let cpu = driver_source(
+            "python train.py",
+            60,
+            &parse_flavor(Some("cpu")).unwrap().accelerator,
+        );
         assert!(cpu.contains("ORX_WANT_GPU = False"), "{cpu}");
+        let tpu = driver_source(
+            "python train.py",
+            60,
+            &parse_flavor(Some("tpu-torch")).unwrap().accelerator,
+        );
+        assert!(tpu.contains("ORX_WANT_TPU = True"), "{tpu}");
+        assert!(tpu.contains("ORX_TORCH_STACK = \"tpu\""), "{tpu}");
+        assert!(
+            tpu.contains(&format!("\"torchTpu\":\"{}\"", TORCH_STACK.torch_tpu)),
+            "{tpu}"
+        );
     }
 
     #[test]
@@ -1776,7 +2021,11 @@ mod tests {
     #[test]
     fn driver_embeds_the_staged_command_and_reports_its_exit() {
         use base64::Engine as _;
-        let driver = driver_source("python train.py --lr 3e-4", 7200, "gpu");
+        let driver = driver_source(
+            "python train.py --lr 3e-4",
+            7200,
+            &parse_flavor(None).unwrap().accelerator,
+        );
         let encoded = base64::engine::general_purpose::STANDARD
             .encode(crate::compute::staged_script("python train.py --lr 3e-4"));
         assert!(driver.contains(&encoded));

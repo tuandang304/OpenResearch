@@ -25,6 +25,7 @@ orx exp run <expId> --backend kaggle                    # two T4s on the active 
 orx exp run <expId> --backend kaggle --flavor p100
 orx exp run <expId> --backend kaggle --flavor t4@auto   # the account with the most GPU hours left
 orx exp run <expId> --backend kaggle --flavor tpu@alice --timeout 6h
+orx exp run <expId> --backend kaggle --flavor tpu-torch   # PyTorch on the TPU through TorchTPU
 ```
 
 ## Run any Kaggle CLI command
@@ -52,8 +53,10 @@ uses `orx exp run --backend kaggle`.
 |---|---|---|---|
 | `cpu` | CPU only (4 vCPU, ~30 GB RAM) | none | data prep, API-driven evals; uses no quota |
 | `t4` | 2× NVIDIA T4 | 15 GB each | the default; inference up to ~7B in 4-bit, small fine-tunes, DDP across both GPUs |
+| `t4-torch` | 2× NVIDIA T4, pinned PyTorch | 15 GB each | `t4` with orx's pinned PyTorch build, the same release `tpu-torch` runs |
 | `p100` | NVIDIA P100 | 16 GB | single-GPU fp32 code; no bf16 and no fast fp16 tensor cores |
-| `tpu` | TPU VM v3-8 | 16 GB per core | JAX or PyTorch/XLA code written for TPUs only |
+| `tpu` | TPU v5e-8 | 16 GB per chip | JAX code, or PyTorch code that brings its own TPU stack, on Kaggle's TPU image as is |
+| `tpu-torch` | TPU v5e-8, pinned PyTorch with TorchTPU | 16 GB per chip | PyTorch on 8 TPU chips (`torch.device("tpu")`); compare its runs with `t4-torch` |
 
 - Size the run the way the Colab guide does (parameters × bytes per parameter,
   plus activations); a single T4 holds 15 GB, so a model that needs more must
@@ -64,6 +67,25 @@ uses `orx exp run --backend kaggle`.
   left, or `@<account>` to keep a series of runs on one account.
 - A session ends after 12 hours (9 on TPUs) whatever `--timeout` says; orx
   refuses longer timeouts. Split longer work into resumable runs.
+
+## PyTorch on the TPU, comparable with the T4s
+
+`t4-torch` and `tpu-torch` install the same pinned PyTorch release before the
+run (torch, torchvision and torchaudio; the TPU adds TorchTPU, which replaces
+PyTorch/XLA), check that it sees its accelerators, and set `ORX_TORCH_DEVICE`
+(`cuda` or `tpu`), `ORX_DEVICE_COUNT` and `ORX_DIST_BACKEND` (`nccl` or
+`tpu_dist`). `orx compute show kaggle --json` lists the pinned versions under
+`pinnedTorch`. Each run writes `orx-env.json` (Python, package versions,
+devices, parity variables) to its `kaggle-output` folder; diff two runs' files
+before comparing their numbers. The kernel fails with the reason when the
+stack cannot be installed or does not see the accelerator.
+
+Before writing or porting training code for either flavor, read
+`references/kaggle-torch.md` (or `orx skill compute/kaggle-torch`): it is the
+parity recipe and the fixes for recompilation, precision, multi-chip launch,
+data loading and checkpoints on TorchTPU. Use `tpu` instead only for JAX, or
+code that pins its own TPU stack: `tpu-torch` removes `torch_xla` and upgrades
+`libtpu`, which can break the image's JAX.
 
 ## Behavior
 
@@ -77,6 +99,8 @@ uses `orx exp run --backend kaggle`.
   secret belongs on another backend.
 - Files the run writes to `$ORX_OUTPUT_DIR` (`/kaggle/working`) are downloaded
   into the run's `kaggle-output` folder when it ends, with the full kernel log.
+- An account runs one TPU session at a time; a second TPU run on the same
+  account waits or is refused until the first ends.
 - GPUs and internet access need a phone-verified Kaggle account; Kaggle
   refuses the kernel otherwise, and the run fails with that reason.
 - The kernel may wait in Kaggle's queue before it starts; the log says so. A
