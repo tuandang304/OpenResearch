@@ -9,7 +9,7 @@ import type { QueryKey } from "@tanstack/react-query";
 
 import { artifactFamilies, streamsSidebarRows } from "./invalidation";
 import { applySidebarCards, editSidebarLists } from "./chat";
-import { artifactUrlPrefix } from "../useFileVersion";
+import { artifactUrlPrefix } from "../api";
 
 export function applyMonitorEvent(cached: RunMonitor, event: RunMonitorEvent): RunMonitor | null {
   if (event.reset || event.generation !== cached.generation) return null;
@@ -146,7 +146,7 @@ export function QueryEvents() {
       invalidateFamilies(artifactFamilies, scope, (query) => query.queryKey[3] === projectId);
       invalidateFamilies(["resolvedFile"], scope, (query) => query.queryKey[3] === projectId && query.queryKey[5] === "artifacts");
       // Artifact previews poll their HEAD only as a slow fallback; this event is the live signal.
-      invalidateFamilies(["fileVersion"], scope, (query) => typeof query.queryKey[3] === "string" && query.queryKey[3].startsWith(artifactUrlPrefix(projectId)));
+      invalidateFamilies(["fileVersion"], scope, (query) => query.queryKey[3] === projectId && typeof query.queryKey[4] === "string" && query.queryKey[4].startsWith(artifactUrlPrefix(projectId)));
       const projectRuns = queryClient.getQueryData(listRunsQuery(projectId).queryKey) ?? [];
       const shownRuns = queryClient.getQueryData(listChatShownRunsQuery().queryKey)?.runs ?? [];
       const runIds = new Set(projectRuns.map((run) => run.id));

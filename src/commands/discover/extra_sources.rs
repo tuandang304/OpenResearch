@@ -6,10 +6,11 @@
 //! Hits carry ids that `orx paper` already routes: an arXiv id goes to
 //! alphaXiv, a DOI to OpenAlex/bioRxiv, a PMID to PubMed.
 
-use crate::client::{compare_dates, http, public_get, LitHit};
-use crate::error::{anyhow, Result};
 use crate::DiscoverySearchArgs;
+use account::openresearch::http;
+use account::papers::{compare_dates, public_get, LitHit};
 use serde::Deserialize;
+use system::error::{anyhow, Result};
 
 pub const ARXIV: &str = "arxiv";
 pub const SEMANTIC_SCHOLAR: &str = "semanticscholar";

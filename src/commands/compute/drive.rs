@@ -2,7 +2,7 @@
 //! for datasets, checkpoints and other large outputs. See `jobs/drive_storage.rs`.
 
 use super::*;
-use crate::jobs::drive_storage::{self as drive, Update};
+use compute::jobs::drive_storage::{self as drive, Update};
 
 #[derive(Debug, Subcommand)]
 pub enum DriveCommand {

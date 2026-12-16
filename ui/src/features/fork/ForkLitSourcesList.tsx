@@ -1,7 +1,7 @@
 import { useWorkspace } from "../../workspace";
 // arXiv and Semantic Scholar toggles in the composer's Data sources picker,
 // owned by the tuandang304 fork. They use their own endpoint so upstream's
-// `/api/settings/lit-sources` shape stays unchanged; see docs/fork-maintenance.md.
+// /api/settings/lit-sources shape stays unchanged; see docs/fork-maintenance.md.
 import { queryOptions, useMutation, useQuery } from "@tanstack/react-query";
 import { LitSourceLogo, LIT_SOURCE_NAME } from "../../components/LitSourceLogo";
 import { MenuItem, SwitchIndicator } from "../../components/ui";

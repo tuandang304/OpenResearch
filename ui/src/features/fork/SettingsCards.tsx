@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { fmtNumber, type ComputeTargetId, type ComputeTargetSummary, type Harness, type HarnessFailover, type HarnessAccount, type HarnessAccounts, type HarnessPoolLimit, type HarnessPoolStatus, type HarnessId, type CheckpointSettings, type DriveStorageSettings, type DriveStorageUpdate, type GcpSettings, type GcpSettingsUpdate, type DelegationPolicy, type DelegationRule, type OptionChoice, harnessModelLabel, modelLabel, reasoningFor } from "../../api";
+import { isRecord } from "../../workspaceState";
 import { m } from "../../paraglide/messages.js";
 import { fmtUnits } from "../../features/fork/ComputeSections";
 import { ltr } from "../../i18n";
@@ -1392,6 +1393,13 @@ export function GcpSection() {
   );
 }
 
+function failoverPolicy(value: unknown): HarnessFailover {
+  if (!isRecord(value)) return { enabled: false, order: [] };
+  const ids: unknown[] = Array.isArray(value.order) ? value.order : [];
+  const order = ids.filter((id): id is HarnessId => typeof id === "string");
+  return { enabled: value.enabled === true, order };
+}
+
 /** The opt-in fallback list: which harnesses a chat moves to, and in what
  * order, when its own harness runs out of usage. */
 export function HarnessFailoverCard({ harnesses }: { harnesses: Harness[] }) {
@@ -1405,7 +1413,7 @@ export function HarnessFailoverCard({ harnesses }: { harnesses: Harness[] }) {
     onSuccess: (state) => setScopedQueryData(uiStateOptions.queryKey, state),
     onError: (error) => showAlert(error instanceof Error ? error.message : String(error), "error"),
   });
-  const stored = save.isPending ? save.variables : uiState?.harnessFailover;
+  const stored = save.isPending ? save.variables : uiState && failoverPolicy(uiState.harnessFailover);
   if (!stored) return null;
   // An empty order means "every harness": show them all switched on.
   const order = stored.order.length > 0 ? stored.order : harnesses.map((harness) => harness.id);

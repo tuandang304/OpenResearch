@@ -1,7 +1,7 @@
 import { lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import type { Page } from '@playwright/test'
-import { FAKE_CLAUDE, type Orx } from '../src/orx.ts'
+import { FAKE_CLAUDE_PERMISSIONS, type Orx } from '../src/orx.ts'
 import { composer, expect, send, test } from '../src/test.ts'
 
 const USER_SETTINGS = { model: 'opus', env: { KEEP_ME: '1' }, permissions: { allow: ['Read'], defaultMode: 'auto' } }
@@ -47,7 +47,7 @@ async function addRule(page: Page, scope: string, list: string, rule: string) {
 }
 
 test('a denied run asks the user; Allow once runs it once, and Always allow saves the rule through a symlink', async ({ page, launchOrx }) => {
-  const own = await launchOrx({ claude: FAKE_CLAUDE })
+  const own = await launchOrx({ claude: FAKE_CLAUDE_PERMISSIONS })
   const { dotfile, link } = await claudeChat(own, page, 'denial-card')
 
   await test.step('the denial shows the command, the reason and three choices', async () => {
@@ -86,7 +86,7 @@ test('a denied run asks the user; Allow once runs it once, and Always allow save
 })
 
 test('/permissions edits each scope, deny overrides allow, and the card offers no grant past a deny rule', async ({ page, launchOrx }) => {
-  const own = await launchOrx({ claude: FAKE_CLAUDE })
+  const own = await launchOrx({ claude: FAKE_CLAUDE_PERMISSIONS })
   const { dotfile } = await claudeChat(own, page, 'permissions-editor')
   await send(page, 'Hello')
   await expect(page.getByText('Nothing to run.')).toBeVisible()
@@ -130,7 +130,7 @@ test('/permissions edits each scope, deny overrides allow, and the card offers n
 })
 
 test('an agent cannot answer its own denial card or edit rules', async ({ page, launchOrx }) => {
-  const own = await launchOrx({ claude: FAKE_CLAUDE })
+  const own = await launchOrx({ claude: FAKE_CLAUDE_PERMISSIONS })
   const { dotfile } = await claudeChat(own, page, 'self-grant')
   await send(page, 'Start it: orx exp run exp_5 --backend kaggle')
   await expect(card(page)).toBeVisible()

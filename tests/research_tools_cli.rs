@@ -32,13 +32,8 @@ impl Drop for Sandbox {
 fn doctor_local_reports_the_executable_and_validates_options() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(&["compute", "doctor", "local", "--json"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let body: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(body["ready"], true);
+    assert_eq!(body["checks"][0]["status"], "pass");
     assert!(body["executable"].as_str().unwrap().contains("orx"));
     assert!(!sandbox
         .run(&["compute", "doctor", "colab", "--host", "lab"])

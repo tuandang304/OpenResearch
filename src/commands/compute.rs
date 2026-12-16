@@ -1,11 +1,15 @@
-use crate::error::anyhow;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
+use system::error::anyhow;
 
-use crate::client::{list_catalog, list_cpu_catalog, Disk};
-use crate::error::{require_credentials, Result};
-use crate::output::print_table;
-use crate::plane::local_plane::api;
+use crate::commands::up::api_v2::ComputeArgs;
+use crate::plane::local_plane::{invoke, relay};
+use account::credentials::require_credentials;
+use account::openresearch::{list_catalog, list_cpu_catalog, Disk};
+use compute::commands as settings;
+use runs::commands::engine::{Compute, ComputeActionPath};
+use system::error::Result;
+use system::output::print_table;
 
 // `orx compute prices`, added by the tuandang304 fork; see docs/fork-maintenance.md.
 mod prices;
@@ -108,7 +112,7 @@ fn fmt_disk(disk: &Disk) -> String {
     value.unwrap_or_else(|| "—".to_string())
 }
 
-async fn run_cpu(creds: &crate::config::Credentials, json: bool) -> Result<()> {
+async fn run_cpu(creds: &account::credentials::Credentials, json: bool) -> Result<()> {
     let offers = list_cpu_catalog(creds).await?.offers;
 
     if json {
@@ -626,21 +630,47 @@ async fn set_default(
     flavor: Option<String>,
     machine: bool,
 ) -> Result<Value> {
-    let mut body = json!({"backend": backend, "flavor": flavor});
-    if !machine {
-        body["projectId"] = json!(crate::local::resolve::CURRENT_PROJECT);
-    }
-    api(
-        reqwest::Method::POST,
-        "settings/compute/default",
-        Some(&body),
+    relay::<settings::SetComputeDefault>(
+        &(),
+        &settings::SetComputeDefaultReq {
+            backend: backend.map(str::to_owned),
+            flavor,
+            project_id: (!machine).then(|| crate::local::resolve::CURRENT_PROJECT.to_owned()),
+        },
     )
     .await
 }
 
 async fn configure(backend: Backend, body: &Value) -> Result<Value> {
-    let path = format!("compute/configure/{}", backend.name());
-    api(reqwest::Method::POST, &path, Some(body)).await
+    relay::<settings::ConfigureBackend>(
+        &settings::BackendPath {
+            backend: backend.name().to_owned(),
+        },
+        body,
+    )
+    .await
+}
+
+async fn show(backend: Backend) -> Result<Value> {
+    match backend {
+        Backend::Local => relay::<settings::GetLocalSettings>(&(), &()).await,
+        Backend::Ssh => relay::<settings::GetSshSettings>(&(), &()).await,
+        Backend::Slurm => relay::<settings::GetSlurmSettings>(&(), &()).await,
+        Backend::Ray => relay::<settings::GetRaySettings>(&(), &()).await,
+        Backend::Hf => relay::<settings::GetHfSettings>(&(), &()).await,
+        Backend::Modal => relay::<settings::GetModalSettings>(&(), &()).await,
+        Backend::Tinker => relay::<settings::GetTinkerSettings>(&(), &()).await,
+        Backend::K8s => relay::<settings::GetK8sSettings>(&(), &()).await,
+        Backend::Vercel => relay::<settings::GetVercelSettings>(&(), &()).await,
+        Backend::Openresearch => {
+            relay::<crate::commands::up::openresearch_settings::GetOpenResearchSettings>(&(), &())
+                .await
+        }
+        Backend::Colab | Backend::Gcp | Backend::Kaggle => {
+            let path = format!("settings/{}", backend.name());
+            crate::plane::local_plane::api(reqwest::Method::GET, &path, None).await
+        }
+    }
 }
 
 async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
@@ -680,24 +710,15 @@ async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
             .await,
         )?,
         ComputeCommand::Status => {
-            api(
-                reqwest::Method::GET,
-                &format!(
-                    "settings/compute?projectId={}",
-                    crate::local::resolve::CURRENT_PROJECT
-                ),
-                None,
+            relay::<settings::GetComputeSettings>(
+                &(),
+                &settings::ComputeSettingsQuery {
+                    project_id: Some(crate::local::resolve::CURRENT_PROJECT.to_owned()),
+                },
             )
             .await?
         }
-        ComputeCommand::Show { backend } => {
-            api(
-                reqwest::Method::GET,
-                &format!("settings/{}", backend.name()),
-                None,
-            )
-            .await?
-        }
+        ComputeCommand::Show { backend } => show(backend).await?,
         ComputeCommand::Default { command } => match command {
             DefaultCommand::Set {
                 backend,
@@ -711,9 +732,7 @@ async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
             configure(backend, &(*args).body()?).await?
         }
         ComputeCommand::SshConfig { command } => match command {
-            SshConfigCommand::Show => {
-                api(reqwest::Method::GET, "settings/ssh/config", None).await?
-            }
+            SshConfigCommand::Show => relay::<settings::GetSshConfig>(&(), &()).await?,
             SshConfigCommand::Set {
                 file,
                 previous_file,
@@ -721,19 +740,18 @@ async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
                 if file == "-" && previous_file == "-" {
                     return Err(anyhow!("Only one input can use stdin."));
                 }
-                api(
-                    reqwest::Method::PUT,
-                    "settings/ssh/config",
-                    Some(&json!({
-                        "content": read_input(&file)?,
-                        "previousContent": read_input(&previous_file)?,
-                    })),
+                relay::<settings::SaveSshConfig>(
+                    &(),
+                    &settings::SaveSshConfigReq {
+                        content: read_input(&file)?,
+                        previous_content: read_input(&previous_file)?,
+                    },
                 )
                 .await?
             }
         },
         ComputeCommand::Checkpoints { command } => {
-            use crate::jobs::checkpoints;
+            use compute::jobs::checkpoints;
             match command {
                 CheckpointsCommand::Show => {}
                 CheckpointsCommand::Set {
@@ -782,23 +800,58 @@ async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
 }
 
 async fn check(args: &CheckArgs, action: &str) -> Result<Value> {
-    let body = json!({"backend":args.backend.name(), "host":args.host, "container":args.container, "noContainer":args.no_container, "address":args.address, "callerPythonOverrides":crate::jobs::caller_python_overrides()});
+    let body = ComputeArgs {
+        backend: Some(args.backend.name().to_owned()),
+        host: args.host.clone(),
+        container: args.container.clone(),
+        no_container: args.no_container,
+        address: args.address.clone(),
+        caller_python_overrides: Some(compute::jobs::caller_python_overrides()),
+        prompt: None,
+    };
     if action == "connect" && matches!(args.backend, Backend::Ssh | Backend::Slurm) {
         use std::io::IsTerminal as _;
         if !std::io::stdin().is_terminal() {
             return Err(anyhow!("connect requires a terminal for login/MFA. Use configure with --credentials-file - for unattended credential setup."));
         }
-        let prompt: crate::engine::transport::Prompt = std::sync::Arc::new(|question| {
+        let prompt: remote::transport::Prompt = std::sync::Arc::new(|question| {
             Box::pin(async move { Ok(Some(secret_prompt(&question).await?)) })
         });
         return crate::plane::local_plane::connect(body, prompt).await;
     }
-    api(
-        reqwest::Method::POST,
-        &format!("compute/{action}"),
-        Some(&body),
+    invoke::<Compute>(
+        &ComputeActionPath {
+            action: action.to_owned(),
+        },
+        &body,
     )
     .await
+    .map(|check| check.0)
+}
+
+pub(crate) async fn test_backend(
+    backend: &str,
+    host: Option<String>,
+    container: Option<String>,
+    no_container: bool,
+    address: Option<String>,
+) -> Result<Value> {
+    invoke::<Compute>(
+        &ComputeActionPath {
+            action: "test".to_owned(),
+        },
+        &ComputeArgs {
+            backend: Some(backend.to_owned()),
+            host,
+            container,
+            no_container,
+            address,
+            caller_python_overrides: Some(compute::jobs::caller_python_overrides()),
+            prompt: None,
+        },
+    )
+    .await
+    .map(|check| check.0)
 }
 
 fn validate_check(args: &CheckArgs) -> Result<()> {
@@ -816,7 +869,7 @@ fn validate_check(args: &CheckArgs) -> Result<()> {
 }
 
 fn instructions_path() -> std::path::PathBuf {
-    crate::config::config_dir().join("compute/CUSTOM.md")
+    system::config::config_dir().join("compute/CUSTOM.md")
 }
 fn revision(content: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -863,7 +916,7 @@ fn instructions_write(path: &std::path::Path, content: &str, expected: &str) -> 
             "Custom instructions changed. Read them again before saving."
         ));
     }
-    crate::local::git::atomic_write_with_mode(path, content.as_bytes(), Some(0o600))?;
+    system::atomic_write_with_mode(path, content.as_bytes(), Some(0o600))?;
     instructions_read(path)
 }
 
@@ -875,7 +928,7 @@ async fn connect(args: &CheckArgs) -> Result<()> {
     match args.backend {
         Backend::Hf => {
             interactive_command("hf", &["auth".into(), "login".into()]).await?;
-            use crate::jobs::huggingface::{resolve_token_with_source, TokenSource};
+            use compute::jobs::huggingface::{resolve_token_with_source, TokenSource};
             if let Ok((_, TokenSource::Env | TokenSource::OpenresearchEnv)) =
                 resolve_token_with_source()
             {
@@ -908,7 +961,7 @@ async fn connect(args: &CheckArgs) -> Result<()> {
         }
         Backend::Colab => {
             // Each run adds one Google account; run it again to add another.
-            let account = crate::jobs::colab_accounts::login_interactive().await?;
+            let account = compute::jobs::colab_accounts::login_interactive().await?;
             eprintln!(
                 "Saved Colab account {}{}{}.",
                 account.id,
@@ -917,8 +970,8 @@ async fn connect(args: &CheckArgs) -> Result<()> {
             );
         }
         Backend::Kaggle => {
-            if crate::jobs::kaggle::find_cli().is_none() {
-                return Err(anyhow!("{}", crate::jobs::kaggle::INSTALL_HINT));
+            if compute::jobs::kaggle::find_cli().is_none() {
+                return Err(anyhow!("{}", compute::jobs::kaggle::INSTALL_HINT));
             }
             eprintln!(
                 "Create an API token at https://www.kaggle.com/settings/api (Generate New Token)."
@@ -926,9 +979,9 @@ async fn connect(args: &CheckArgs) -> Result<()> {
             let token =
                 secret_prompt("Kaggle API token (leave empty to sign in with the browser)").await?;
             let account = if token.is_empty() {
-                crate::jobs::kaggle::login_interactive().await?
+                compute::jobs::kaggle::login_interactive().await?
             } else {
-                crate::jobs::kaggle::add_account(crate::jobs::kaggle::NewAccount {
+                compute::jobs::kaggle::add_account(compute::jobs::kaggle::NewAccount {
                     token: Some(token),
                     ..Default::default()
                 })
@@ -941,7 +994,7 @@ async fn connect(args: &CheckArgs) -> Result<()> {
             );
         }
         Backend::Gcp => {
-            if crate::jobs::gcp::account().await.is_none() {
+            if compute::jobs::gcp::account().await.is_none() {
                 interactive_command("gcloud", &["auth".into(), "login".into()]).await?;
             }
         }
@@ -958,10 +1011,10 @@ async fn connect(args: &CheckArgs) -> Result<()> {
 }
 
 async fn interactive_command(program: &str, args: &[String]) -> Result<()> {
-    let path = crate::local::shell_env::find(program).ok_or_else(|| {
+    let path = system::shell_env::find(program).ok_or_else(|| {
         anyhow!("{program} is not installed. Install it, then retry compute connect.")
     })?;
-    let mut command = crate::process::tokio_command(path);
+    let mut command = system::process::tokio_command(path);
     command.args(args);
     if program == "ssh" {
         command.env("ORX_SSH_PROBE", "1");
@@ -999,7 +1052,7 @@ struct EchoOff(String);
 impl EchoOff {
     fn new(label: &str) -> Result<Self> {
         use std::process::Stdio;
-        let original = crate::process::command("stty")
+        let original = system::process::command("stty")
             .arg("-g")
             .stdin(Stdio::inherit())
             .output()?;
@@ -1010,7 +1063,7 @@ impl EchoOff {
         }
         let original = String::from_utf8(original.stdout)?.trim().to_owned();
         eprint!("{label}: ");
-        if !crate::process::command("stty")
+        if !system::process::command("stty")
             .arg("-echo")
             .stdin(Stdio::inherit())
             .status()?
@@ -1027,7 +1080,7 @@ impl EchoOff {
 #[cfg(unix)]
 impl Drop for EchoOff {
     fn drop(&mut self) {
-        let _ = crate::process::command("stty")
+        let _ = system::process::command("stty")
             .arg(&self.0)
             .stdin(std::process::Stdio::inherit())
             .status();

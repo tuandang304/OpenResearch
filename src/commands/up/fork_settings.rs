@@ -60,7 +60,102 @@ pub(super) fn routes() -> Router<AppState> {
             "/api/settings/fork-lit-sources",
             get(fork_lit_sources_settings).post(set_fork_lit_sources_settings),
         )
-        .merge(fork_compute::routes())
+        .route(
+            "/api/chat/sessions/{id}/handoff",
+            post(handoff_chat_session),
+        )
+        .route(
+            "/api/chat/sessions/{id}/permissions",
+            get(chat_permissions).post(edit_chat_permission),
+        )
+        .merge(compute::commands::fork::routes())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HandoffChatReq {
+    harness: String,
+    model: Option<String>,
+    service_tier: Option<String>,
+    permission_mode: Option<String>,
+    reasoning_level: Option<String>,
+}
+
+/// Continue `id` in a new chat on another harness. The original is left
+/// untouched; the new chat gets a transcript snapshot as its first-turn
+/// context and a worktree seeded from the original's current checkout.
+async fn handoff_chat_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<HandoffChatReq>,
+) -> ApiResult {
+    reject_if_moving(&state)?;
+    let parent = Store::open()?
+        .get_chat_session(&id)?
+        .ok_or_else(|| not_found("chat session"))?;
+    if parent.side_parent_session_id.is_some() {
+        return Err(bad_request(
+            "a side chat cannot be continued on another harness",
+        ));
+    }
+    if req.harness == parent.harness {
+        return Err(bad_request("the chat already runs on this harness"));
+    }
+    let _admission = state.admit_project(&parent.project_id)?;
+    let catalog = harness_catalog::harnesses_payload(&state, &HarnessQuery::default()).await;
+    let session = chats::commands::build_chat_session(
+        &catalog,
+        chats::commands::CreateChatSessionReq {
+            profile: None,
+            project_id: parent.project_id.clone(),
+            harness: Some(req.harness),
+            model: req.model,
+            service_tier: req.service_tier,
+            permission_mode: req.permission_mode,
+            plan_mode: false,
+            reasoning_level: req.reasoning_level,
+            disabled_lit_sources: None,
+        },
+    )?;
+    let session = state.chat.open_handoff_chat(&parent, session).await?;
+    Ok(Json(
+        json!({ "session": state.chat.session_json(&session, false).await }),
+    ))
+}
+
+async fn chat_permissions(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let view = state
+        .chat
+        .permissions(&id)
+        .await
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(serde_json::to_value(view).map_err(bad_request)?))
+}
+
+async fn edit_chat_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(edit): Json<chats::permissions::RuleEdit>,
+) -> ApiResult {
+    reject_if_stopping(&state)?;
+    if !headers.contains_key(header::ORIGIN) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Permission rules change only from the OpenResearch window.".into(),
+        ));
+    }
+    let applied = state
+        .chat
+        .edit_permission(&id, edit)
+        .await
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    let view = state
+        .chat
+        .permissions(&id)
+        .await
+        .map_err(|error| bad_request(format!("{error:#}")))?;
+    Ok(Json(json!({ "applied": applied, "permissions": view })))
 }
 
 /// arXiv and Semantic Scholar toggles, kept apart from upstream's four so the
@@ -101,7 +196,7 @@ async fn set_fork_lit_sources_settings(Json(req): Json<SetForkLitSourcesReq>) ->
                 .filter(|(enabled, _)| !enabled)
                 .map(|(_, source)| source.to_string()),
         );
-        crate::telemetry::set_disabled_lit_sources(disabled)
+        system::settings::set_disabled_lit_sources(disabled)
             .map_err(|e| ApiError::from(anyhow!("could not save literature sources: {e}")))?;
         Ok(Json(fork_lit_sources_json()))
     })
@@ -130,13 +225,13 @@ struct SetCrossHarnessReq {
 /// Takes effect for each session at its next playbook rewrite.
 async fn set_cross_harness_settings(Json(req): Json<SetCrossHarnessReq>) -> ApiResult {
     tokio::task::spawn_blocking(move || {
-        let save = |error: crate::error::Error| {
+        let save = |error: system::error::Error| {
             ApiError::from(anyhow!("could not save the cross-harness setting: {error}"))
         };
         if let Some(excluded) = req.excluded {
             if let Some(unknown) = excluded
                 .iter()
-                .find(|id| crate::local::harness::chat_harness(id).is_none())
+                .find(|id| agents::chat_harness(id).is_none())
             {
                 return Err(ApiError::from(anyhow!("Unknown harness {unknown}.")));
             }
@@ -160,11 +255,11 @@ async fn delegation_policy_settings() -> ApiResult {
 /// Replaces the whole policy. The playbook and Claude Code's subagent model
 /// follow at each session's next playbook rewrite or CLI restart.
 async fn set_delegation_policy_settings(
-    Json(policy): Json<crate::local::delegation::DelegationPolicy>,
+    Json(policy): Json<agents::delegation_policy::DelegationPolicy>,
 ) -> ApiResult {
     tokio::task::spawn_blocking(move || {
         let policy = policy
-            .normalized(|id| crate::local::harness::chat_harness(id).is_some())
+            .normalized(|id| agents::chat_harness(id).is_some())
             .map_err(|error| ApiError::from(anyhow!(error)))?;
         crate::config::set_delegation_policy(policy).map_err(|error| {
             ApiError::from(anyhow!("could not save the sub-agent limits: {error}"))
@@ -196,7 +291,7 @@ struct SetComputeRoutingReq {
 /// Takes effect for each session at its next playbook rewrite.
 async fn set_compute_routing_settings(Json(req): Json<SetComputeRoutingReq>) -> ApiResult {
     tokio::task::spawn_blocking(move || {
-        let save = |error: crate::error::Error| {
+        let save = |error: system::error::Error| {
             ApiError::from(anyhow!(
                 "could not save the compute routing setting: {error}"
             ))
@@ -204,7 +299,7 @@ async fn set_compute_routing_settings(Json(req): Json<SetComputeRoutingReq>) -> 
         if let Some(excluded) = req.excluded {
             if let Some(unknown) = excluded
                 .iter()
-                .find(|id| !crate::local::BACKENDS.contains(&id.as_str()))
+                .find(|id| !compute::BACKENDS.contains(&id.as_str()))
             {
                 return Err(ApiError::from(anyhow!(
                     "Unknown compute backend {unknown}."
@@ -225,7 +320,7 @@ async fn chat_run_commands(Path(id): Path<String>) -> ApiResult {
     tokio::task::spawn_blocking(move || {
         let store = Store::open()?;
         Ok(Json(json!(
-            crate::local::harness::launch_gate::project_run_commands(&store, &id)?
+            crate::commands::launch_gate::project_run_commands(&store, &id)?
         )))
     })
     .await
@@ -240,9 +335,9 @@ struct TakeGrantReq {
 
 async fn take_permission_grant(Path(id): Path<String>, Json(req): Json<TakeGrantReq>) -> ApiResult {
     tokio::task::spawn_blocking(move || {
-        Ok(Json(json!(
-            crate::local::chat::permissions::take_stored_grant(&id, &req.tool, &req.key)?
-        )))
+        Ok(Json(json!(chats::permissions::take_stored_grant(
+            &id, &req.tool, &req.key
+        )?)))
     })
     .await
     .map_err(|error| ApiError::from(anyhow!("permission grant task failed: {error}")))?

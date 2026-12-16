@@ -1,0 +1,572 @@
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use crate::attachments::{
+    attachment_path, attachments_dir, stays_in_attachments_dir, SavedAttachment,
+};
+use crate::switch::fresh_branches;
+use crate::ChatEvent;
+use crate::{
+    handoff, AnnotatedText, ChatHost, SendTurnRequest, TranscriptDisplay, TurnAdmission,
+    TurnAttachments, TurnSubmission,
+};
+use agents::api::{TextAnnotation, WirePart};
+use store::{Store, StoredChatMessage, StoredChatSession};
+use system::error::{anyhow, Result};
+use system::now_ms;
+use turns::compaction::{is_reseeded_compaction, COMPACTED_TOOL};
+use turns::ctx::TurnOverrides;
+use turns::slot::TurnGuard;
+use turns::{sink, stored_to_wire};
+
+impl ChatHost {
+    pub async fn fork_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        message_id: &str,
+        kind: ForkKind,
+    ) -> Result<bool> {
+        let mut overrides = TurnOverrides::default();
+        let store = Store::open()?;
+        let messages = store.list_chat_messages(session_id)?;
+        let target = messages
+            .iter()
+            .find(|m| m.id == message_id)
+            .ok_or_else(|| anyhow!("message not found"))?;
+        let anchor = turn_anchor(&messages, target)
+            .ok_or_else(|| anyhow!("this message is not part of a turn that can be re-sampled"))?;
+        let anchor_parts: Vec<WirePart> = Deserialize::deserialize(&anchor.parts_json)?;
+        let text = match &kind {
+            ForkKind::Edit(edited) => edited.trim().to_string(),
+            ForkKind::Retry => {
+                let steered: Vec<WirePart> = Deserialize::deserialize(&target.parts_json)?;
+                anchor_parts
+                    .iter()
+                    .filter(|part| part.kind == "text")
+                    .chain(steered.iter().filter(|part| part.kind == "steer"))
+                    .filter_map(|part| part.text.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        };
+        let annotations = anchor_parts
+            .iter()
+            .filter(|part| part.kind == "annotation")
+            .filter_map(|part| part.text.clone())
+            .map(|text| TextAnnotation { text })
+            .collect::<Vec<_>>();
+        let attachments = match &kind {
+            ForkKind::Edit(_) => Vec::new(),
+            ForkKind::Retry => replayed_attachments(&anchor_parts)?,
+        };
+        let orx_input = match kind {
+            ForkKind::Retry if anchor_parts.iter().any(|part| part.orx.is_some()) => store
+                .chat_turn_for_user_message(session_id, &anchor.id)?
+                .map(|turn| turn.prepared_input),
+            _ => None,
+        };
+        if text.is_empty() && annotations.is_empty() && attachments.is_empty() {
+            return Err(anyhow!("nothing to re-sample"));
+        }
+        let guard = TurnGuard::claim(&self.turns, session_id, Some(&mut overrides))
+            .await
+            .ok_or_else(|| anyhow!("session is busy — interrupt it first"))?;
+        let (leaf, display) = match &kind {
+            ForkKind::Retry => (
+                Some(anchor.id.clone()),
+                TranscriptDisplay {
+                    text: Some(String::new()),
+                    annotations: None,
+                    orx: Vec::new(),
+                    record_user_message: false,
+                },
+            ),
+            ForkKind::Edit(_) => (
+                anchor.parent_id.clone(),
+                TranscriptDisplay {
+                    text: Some(text.clone()),
+                    annotations: Some(annotations.clone()),
+                    orx: Vec::new(),
+                    record_user_message: true,
+                },
+            ),
+        };
+        let session = store
+            .get_chat_session(session_id)?
+            .ok_or_else(|| anyhow!("chat session not found"))?;
+        let forks = forks_at_message(&session.harness);
+        let fresh = fresh_branches(&session);
+        let foreign = anchor
+            .native_harness
+            .as_deref()
+            .is_some_and(|harness| harness != session.harness);
+        let rewind = if forks {
+            None
+        } else if fresh || foreign {
+            Some(None)
+        } else {
+            rewind_target(anchor)
+        };
+        self.leave_branch(&session).await?;
+        store.set_chat_session_active_leaf(session_id, leaf.as_deref())?;
+        if forks {
+            fork_branch(
+                &store,
+                session_id,
+                &session.harness,
+                &messages,
+                leaf.as_deref(),
+            )?;
+        } else if let Some(native) = &rewind {
+            store.set_chat_session_native_id(session_id, native.as_deref())?;
+        }
+        self.emit(ChatEvent::ChatBranch {
+            session_id: session_id.to_string(),
+            active_leaf_id: leaf,
+        });
+        let submitted = self
+            .send_message_showing(
+                session_id,
+                SendTurnRequest {
+                    messages: vec![AnnotatedText { text, annotations }],
+                    prepared_input: orx_input,
+                    replace_settings: false,
+                    transcript: display,
+                    overrides,
+                    images: TurnAttachments::Replayed(attachments),
+                    admission: TurnAdmission::Preclaimed(guard),
+                    client_turn_id: None,
+                    request_hash: None,
+                    continuation: false,
+                },
+            )
+            .await;
+        let started = matches!(&submitted, Ok(TurnSubmission::Started(_)));
+        if !started {
+            if forks || rewind.is_some() {
+                let _ = store.set_chat_session_native_fork(
+                    session_id,
+                    session.native_session_id.as_deref(),
+                    session.native_fork_at.as_deref(),
+                );
+            }
+            let _ =
+                store.set_chat_session_active_leaf(session_id, session.active_leaf_id.as_deref());
+            self.emit(ChatEvent::ChatBranch {
+                session_id: session_id.to_string(),
+                active_leaf_id: session.active_leaf_id,
+            });
+        }
+        submitted.map(|_| started)
+    }
+
+    pub async fn select_branch(self: &Arc<Self>, session_id: &str, leaf_id: &str) -> Result<()> {
+        let _guard = TurnGuard::claim(&self.turns, session_id, None)
+            .await
+            .ok_or_else(|| anyhow!("session is busy — interrupt it first"))?;
+        let store = Store::open()?;
+        let messages = store.list_chat_messages(session_id)?;
+        let selected = messages
+            .iter()
+            .find(|m| m.id == leaf_id)
+            .ok_or_else(|| anyhow!("message not found"))?;
+        let tip = branch_tip(&messages, selected);
+        let session = store
+            .get_chat_session(session_id)?
+            .ok_or_else(|| anyhow!("chat session not found"))?;
+        self.leave_branch(&session).await?;
+        store.set_chat_session_active_leaf(session_id, Some(&tip.id))?;
+        if forks_at_message(&session.harness) {
+            fork_branch(
+                &store,
+                session_id,
+                &session.harness,
+                &messages,
+                Some(&tip.id),
+            )?;
+        } else if fresh_branches(&session) {
+            store.set_chat_session_native_id(session_id, None)?;
+        } else {
+            let resume = active_path(&messages, Some(tip.id.as_str()))
+                .into_iter()
+                .rev()
+                .find(|message| {
+                    message.native_harness.as_deref() == Some(&session.harness)
+                        || (message.native_harness.is_none()
+                            && (message.result_native_session_id.is_some()
+                                || message.base_native_session_id.is_some()))
+                })
+                .and_then(|message| {
+                    message
+                        .result_native_session_id
+                        .clone()
+                        .or_else(|| message.base_native_session_id.clone())
+                });
+            store.set_chat_session_native_id(session_id, resume.as_deref())?;
+        }
+        self.emit(ChatEvent::ChatBranch {
+            session_id: session_id.to_string(),
+            active_leaf_id: Some(tip.id.clone()),
+        });
+        Ok(())
+    }
+
+    pub async fn leave_branch(&self, session: &StoredChatSession) -> Result<()> {
+        if let Some(agent) = sink::session_harness(&session.harness, &session.id)
+            .as_deref()
+            .and_then(|harness| harness.agent())
+        {
+            agent.stop_idle(&session.id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn open_side_chat(
+        &self,
+        parent: &StoredChatSession,
+        agent: Option<store::StoredAgentSelection>,
+    ) -> Result<StoredChatSession> {
+        let catalog = self.harnesses.lock().unwrap().clone();
+        let store = Store::open()?;
+        let transaction = store.begin_immediate()?;
+        let parent = store
+            .get_chat_session(&parent.id)?
+            .ok_or_else(|| anyhow!("chat session is gone"))?;
+        let messages = store.list_chat_messages(&parent.id)?;
+        let mut session = side_chat_session(&parent, &messages);
+        if let Some(agent) = agent {
+            session.harness = agent.harness;
+            session.profile_id = agent.profile;
+            session.model = agent.model;
+            session.service_tier = agent.service_tier;
+            session.permission_mode = agent.permission_mode;
+            session.reasoning_level = agent.reasoning_level;
+        }
+        if let Some(payload) = catalog.as_ref() {
+            session.model = agents::selected_model(
+                payload,
+                &session.harness,
+                session.profile_id.as_deref(),
+                session.model.as_deref(),
+            )?;
+        }
+        store.create_chat_session(&session)?;
+        store.set_chat_lit_sources(&session.id, store.chat_lit_sources(&parent.id)?.as_deref())?;
+        transaction.commit()?;
+        if self
+            .turns
+            .deleting_sessions
+            .lock()
+            .unwrap()
+            .contains(&parent.id)
+            || store.get_chat_session(&parent.id)?.is_none()
+        {
+            store.delete_chat_session(&session.id)?;
+            return Err(anyhow!("chat session is gone"));
+        }
+        self.emit_session(Some(session.clone())).await;
+        Ok(session)
+    }
+}
+
+pub fn forks_at_message(harness: &str) -> bool {
+    agents::chat_harness(harness)
+        .as_deref()
+        .and_then(|harness| harness.agent())
+        .is_some_and(|agent| agent.spec().caps.forks_at_message)
+}
+
+pub fn fork_point(
+    messages: &[StoredChatMessage],
+    harness: &str,
+    leaf: Option<&str>,
+) -> Option<(String, String)> {
+    active_path(messages, Some(leaf?))
+        .into_iter()
+        .rev()
+        .filter(|message| {
+            message.role == "assistant" && message.native_harness.as_deref() == Some(harness)
+        })
+        .find_map(|message| {
+            Some((
+                message.result_native_session_id.clone()?,
+                message.result_native_message_id.clone()?,
+            ))
+        })
+}
+
+pub fn fork_branch(
+    store: &Store,
+    session_id: &str,
+    harness: &str,
+    messages: &[StoredChatMessage],
+    leaf: Option<&str>,
+) -> Result<()> {
+    let (native, at) = fork_point(messages, harness, leaf).unzip();
+    store.set_chat_session_native_fork(session_id, native.as_deref(), at.as_deref())
+}
+
+pub fn rewind_target(anchor: &StoredChatMessage) -> Option<Option<String>> {
+    match &anchor.base_native_session_id {
+        Some(base) => Some(Some(base.clone())),
+        None if anchor.parent_id.is_none() => Some(None),
+        None => None,
+    }
+}
+
+pub fn turn_anchor<'a>(
+    messages: &'a [StoredChatMessage],
+    message: &'a StoredChatMessage,
+) -> Option<&'a StoredChatMessage> {
+    let mut current = message;
+    loop {
+        if current.role == "user" {
+            return Some(current);
+        }
+        let parent = current.parent_id.as_deref()?;
+        current = messages.iter().find(|m| m.id == parent)?;
+    }
+}
+
+pub fn branch_tip<'a>(
+    messages: &'a [StoredChatMessage],
+    from: &'a StoredChatMessage,
+) -> &'a StoredChatMessage {
+    let mut tip = from;
+    while let Some(child) = messages
+        .iter()
+        .rfind(|m| m.parent_id.as_deref() == Some(tip.id.as_str()))
+    {
+        tip = child;
+    }
+    tip
+}
+
+pub fn active_path<'a>(
+    messages: &'a [StoredChatMessage],
+    leaf: Option<&str>,
+) -> Vec<&'a StoredChatMessage> {
+    let Some(mut current) = leaf.and_then(|id| messages.iter().find(|m| m.id == id)) else {
+        return messages.iter().collect();
+    };
+    let mut path = vec![current];
+    while let Some(parent) = current.parent_id.as_deref() {
+        let Some(found) = messages.iter().find(|m| m.id == parent) else {
+            break;
+        };
+        current = found;
+        path.push(current);
+    }
+    path.reverse();
+    path
+}
+
+pub fn side_chat_context<'a>(
+    parent: &str,
+    messages: impl IntoIterator<Item = &'a StoredChatMessage>,
+) -> Option<String> {
+    let snapshot = handoff::snapshot(messages, handoff::budget(None));
+    (!snapshot.is_empty()).then(|| format!(
+        "<orx-side-chat-context>\nThis is a side chat branched from chat `{parent}`, which may still be running in this same worktree and may have moved on since. Below is that chat as of when this side chat opened; before answering about where that chat is now, call `read {{\"chatId\":\"{parent}\"}}`. Do not modify files unless the user asks.\n{snapshot}\n</orx-side-chat-context>"
+    ))
+}
+
+pub fn effective_bootstrap_context(
+    store: &Store,
+    session: &StoredChatSession,
+) -> Result<Option<String>> {
+    if let Some(context) = &session.bootstrap_context {
+        let messages = store.list_chat_messages(&session.id)?;
+        let compacted = messages
+            .iter()
+            .rev()
+            .find(|message| is_reseeded_compaction(message))
+            .or_else(|| {
+                messages.iter().rev().find(|message| {
+                    stored_to_wire(message).parts.iter().any(|part| {
+                        part.tool.as_deref() == Some(COMPACTED_TOOL)
+                            && part
+                                .state
+                                .as_ref()
+                                .is_some_and(|state| state.status == "completed")
+                    })
+                })
+            });
+        let retained = compacted.is_none_or(|compacted| {
+            session.active_leaf_id.as_deref().is_some_and(|leaf| {
+                active_path(&messages, Some(leaf))
+                    .iter()
+                    .any(|message| message.id == compacted.id)
+            })
+        });
+        if retained {
+            return Ok(Some(context.clone()));
+        }
+    }
+    let (Some(parent), Some(leaf)) = (
+        &session.side_parent_session_id,
+        &session.side_parent_leaf_id,
+    ) else {
+        return Ok(None);
+    };
+    let messages = store.list_chat_messages(parent)?;
+    if !messages.iter().any(|message| &message.id == leaf) {
+        return Err(anyhow!("side chat parent context is unavailable"));
+    }
+    Ok(side_chat_context(
+        parent,
+        active_path(&messages, Some(leaf)),
+    ))
+}
+
+pub fn side_chat_session(
+    parent: &StoredChatSession,
+    messages: &[StoredChatMessage],
+) -> StoredChatSession {
+    let leaf = parent
+        .active_leaf_id
+        .as_ref()
+        .filter(|id| messages.iter().any(|m| &m.id == *id));
+    let bootstrap_context = if leaf.is_none() && !messages.is_empty() {
+        side_chat_context(&parent.id, messages.iter())
+    } else {
+        None
+    };
+    let now = now_ms();
+    StoredChatSession {
+        profile_id: parent.profile_id.clone(),
+        id: format!("chat_{}", uuid::Uuid::new_v4()),
+        project_id: parent.project_id.clone(),
+        harness: parent.harness.clone(),
+        native_session_id: None,
+        native_fork_at: None,
+        title: None,
+        title_source: None,
+        model: parent.model.clone(),
+        service_tier: parent.service_tier.clone(),
+        permission_mode: parent.permission_mode.clone().filter(|mode| {
+            agents::permission_mode_for(&parent.harness, mode) != Some(agents::PermissionMode::Plan)
+        }),
+        plan_mode: false,
+        plan_reset_pending: false,
+        reasoning_level: parent.reasoning_level.clone(),
+        archived: false,
+        context_usage_json: None,
+        bootstrap_context,
+        goal: None,
+        active_leaf_id: None,
+        side_parent_session_id: Some(parent.id.clone()),
+        side_parent_leaf_id: leaf.cloned(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+pub fn replayed_attachments(parts: &[WirePart]) -> Result<Vec<SavedAttachment>> {
+    let dir = attachments_dir()?;
+    let mut saved = Vec::new();
+    for part in parts.iter().filter(|part| part.kind == "image") {
+        let Some(file_name) = part.text.clone() else {
+            continue;
+        };
+        if !stays_in_attachments_dir(&file_name) {
+            continue;
+        }
+        let path = attachment_path(&dir, &file_name);
+        if !path.exists() {
+            continue;
+        }
+        let display_name = match file_name.rsplit_once('/') {
+            Some((_, name)) => name,
+            None => file_name
+                .split_once("__")
+                .map_or(file_name.as_str(), |(_, name)| name),
+        }
+        .to_string();
+        saved.push(SavedAttachment {
+            file_name,
+            path,
+            display_name,
+        });
+    }
+    Ok(saved)
+}
+
+pub enum ForkKind {
+    Retry,
+    Edit(String),
+}
+
+impl ChatHost {
+    /// Continue `parent` in `session`, a new chat on another harness built by
+    /// the caller. The worktree is seeded from the parent's checkout before the
+    /// row exists, so the new chat's first turn never races an empty worktree;
+    /// the parent is only read.
+    pub async fn open_handoff_chat(
+        &self,
+        parent: &StoredChatSession,
+        mut session: StoredChatSession,
+    ) -> Result<StoredChatSession> {
+        let project = Store::open()?.get_local_project(&parent.project_id)?;
+        let left_behind = match project.clone() {
+            Some(project) => {
+                let (parent_id, child_id) = (parent.id.clone(), session.id.clone());
+                tokio::task::spawn_blocking(move || {
+                    projects::git::seed_session_worktree(&project, &parent_id, &child_id)
+                })
+                .await
+                .map_err(|e| anyhow!("worktree seeding failed: {e}"))??
+            }
+            None => Vec::new(),
+        };
+        let store = Store::open()?;
+        let from = agents::chat_harness(&parent.harness)
+            .map_or_else(|| parent.harness.clone(), |h| h.name().to_string());
+        session.bootstrap_context = handoff_bootstrap_context(&store, parent, &from, &left_behind);
+        session.title = parent.title.clone();
+        session.title_source = parent.title.as_ref().map(|_| "fallback".to_string());
+        // Unlike a side chat, the new chat owns its worktree and outlives the
+        // parent, so only a failed insert needs undoing.
+        if let Err(error) = store.create_chat_session(&session) {
+            if let Some(project) = project.as_ref() {
+                crate::cleanup_session_worktree(project, &session.id);
+            }
+            return Err(error);
+        }
+        self.emit_session(Some(session.clone())).await;
+        Ok(session)
+    }
+}
+
+/// First-turn context for a chat continued from `parent` on another harness:
+/// whatever context the parent itself was seeded with, then a snapshot of its
+/// live branch. The new harness has no native history of the conversation.
+fn handoff_bootstrap_context(
+    store: &Store,
+    parent: &StoredChatSession,
+    from_name: &str,
+    left_behind: &[String],
+) -> Option<String> {
+    let prior = handoff::context(store, parent, None, None, None).unwrap_or_else(|error| {
+        eprintln!(
+            "orx up: could not snapshot chat {} for its handoff: {error:#}",
+            parent.id
+        );
+        String::new()
+    });
+    if prior.is_empty() && left_behind.is_empty() {
+        return None;
+    }
+    let left_behind = if left_behind.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nThese untracked paths were too large (or not plain files) to copy and remain only in the original chat's worktree: {}\n",
+            left_behind.join(", ")
+        )
+    };
+    Some(format!(
+        "<orx-harness-handoff>\nThe user moved this chat here from {from_name} to continue it on another harness. Your worktree starts where that chat's left off: the same commit, with its uncommitted edits and untracked files copied. Use this ORX transcript snapshot as prior context; do not repeat completed tool actions.\n{left_behind}{prior}\n</orx-harness-handoff>"
+    ))
+}

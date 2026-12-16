@@ -1,16 +1,15 @@
 import { useQuery, queryOptions } from "@tanstack/react-query";
 import type { WorkspaceClient } from "./queries/client";
 import { useWorkspace } from "./workspace";
+import { isArtifactUrl } from "./api";
 
 /** Artifact files are fingerprinted by the server's event loop, which sends
  * `files.updated` within ~0.5s of a change and invalidates these versions, so
  * their HEAD poll is only a fallback (e.g. trees past the fingerprint cap). */
-export const artifactUrlPrefix = (projectId: string) => `/api/projects/${projectId}/files/file?`;
 const ARTIFACT_FALLBACK_POLL_MS = 15_000;
-const isArtifactUrl = (url: string) => /^\/api\/projects\/[^/]+\/files\/file\?/.test(url);
 
-export const fileVersionQuery = (client: WorkspaceClient, url: string) => queryOptions({
-  queryKey: client.workspaceKey("fileVersion", url),
+export const fileVersionQuery = (client: WorkspaceClient, projectId: string | null, url: string) => queryOptions({
+  queryKey: client.workspaceKey("fileVersion", projectId, url),
   staleTime: 2_000,
   refetchOnMount: "always",
   refetchOnWindowFocus: "always",
@@ -23,8 +22,8 @@ export const fileVersionQuery = (client: WorkspaceClient, url: string) => queryO
   },
 });
 
-export function useFileVersion(url: string, enabled = true) {
+export function useFileVersion(projectId: string | null, url: string, enabled = true) {
   const client = useWorkspace();
-  const query = useQuery({ ...fileVersionQuery(client, url), enabled, subscribed: enabled });
+  const query = useQuery({ ...fileVersionQuery(client, projectId, url), enabled, subscribed: enabled });
   return query.data ?? null;
 }

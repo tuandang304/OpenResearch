@@ -1,6 +1,6 @@
 //! Additive routes for diagnostics and structured measurements.
 use super::*;
-use crate::store::run_metrics::RunMetrics;
+use store::run_metrics::RunMetrics;
 
 pub(super) async fn compute_doctor(Path(backend): Path<String>) -> ApiResult {
     use clap::ValueEnum;
