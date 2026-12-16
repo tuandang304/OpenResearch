@@ -19,8 +19,8 @@ pub struct PricesArgs {
 /// is cheapest and will not run out of credit midway.
 pub(super) async fn prices(args: PricesArgs, json: bool) -> Result<()> {
     let path = format!("settings/compute/prices?fresh={}", args.fresh);
-    let mut overview: crate::jobs::provider_prices::Overview =
-        api(reqwest::Method::GET, &path, None).await?;
+    let mut overview: compute::jobs::provider_prices::Overview =
+        crate::plane::local_plane::api(reqwest::Method::GET, &path, None).await?;
     overview
         .providers
         .retain(|provider| args.all || provider.configured);

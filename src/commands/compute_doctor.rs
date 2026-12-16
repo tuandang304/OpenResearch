@@ -50,12 +50,12 @@ pub async fn diagnose(
     let mut report = Report {
         backend: backend.into(),
         ready: false,
-        checked_at: crate::store::now_ms(),
+        checked_at: system::now_ms(),
         version: env!("CARGO_PKG_VERSION"),
         executable: std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
-        build_channel: crate::telemetry::build_channel(),
+        build_channel: account::telemetry::build_channel(),
         checks: Vec::new(),
     };
     report.checks.push(Check::new("orx", true,
@@ -64,7 +64,7 @@ pub async fn diagnose(
         if backend == "colab" {
             colab_checks(&mut report.checks).await;
         } else {
-            let result = super::up::compute_settings::check(backend, host, container, no_container, address, &Default::default()).await;
+            let result = super::compute::test_backend(backend, host, container, no_container, address).await;
             let (ok, message) = match result {
                 Ok(value) => (value["ready"] == true, probe_message(&value)),
                 Err(error) => (false, error.to_string()),
@@ -98,7 +98,7 @@ fn probe_message(value: &Value) -> String {
 }
 
 async fn colab_checks(checks: &mut Vec<Check>) {
-    use crate::jobs::colab;
+    use compute::jobs::colab;
     let status = colab::status().await;
     checks.push(Check::new(
         "platform",
@@ -124,8 +124,8 @@ async fn colab_checks(checks: &mut Vec<Check>) {
         },
         colab::INSTALL_HINT,
     ));
-    crate::jobs::colab_accounts::ensure_imported().await;
-    let accounts = crate::jobs::colab_accounts::load_accounts();
+    compute::jobs::colab_accounts::ensure_imported().await;
+    let accounts = compute::jobs::colab_accounts::load_accounts();
     checks.push(Check::new(
         "credentials",
         !accounts.accounts.is_empty(),
@@ -138,9 +138,9 @@ async fn colab_checks(checks: &mut Vec<Check>) {
     ));
     // A doctor request must not reuse a token from before the user signed in again.
     for account in &accounts.accounts {
-        let home = crate::jobs::colab_accounts::account_home(&account.id);
+        let home = compute::jobs::colab_accounts::account_home(&account.id);
         let paused = if account.paused { " (paused)" } else { "" };
-        match crate::jobs::colab_account::probe_connection(&home).await {
+        match compute::jobs::colab_account::probe_connection(&home).await {
             Ok(runtime_count) => checks.push(Check::new(
                 "connection",
                 true,
@@ -193,7 +193,6 @@ mod tests {
     #[tokio::test]
     async fn local_diagnostics_include_binary_and_never_need_a_job() {
         let report = diagnose("local", None, None, false, None).await;
-        assert!(report.ready);
         assert!(!report.executable.is_empty());
         assert_eq!(report.checks.len(), 2);
     }

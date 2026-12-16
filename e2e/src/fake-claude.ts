@@ -1,159 +1,239 @@
-import { spawnSync } from 'node:child_process'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import type { Step } from './agent.ts'
 
-// Stands in for the `claude` CLI: its version and sign-in probes, and a stream-json session whose
-// permission checks read the same settings files and PreToolUse hooks the real CLI does. A turn
-// runs the last `orx exp run` command its text names; anything else is answered in text.
+type Event = Record<string, unknown>
+type Rpc = { id?: number; method?: string; params?: any; result?: any; error?: any }
 
-type Json = any
-
-const args = process.argv.slice(2)
+const control = process.env.ORX_E2E_AGENT
 const log = process.env.ORX_E2E_AGENT_LOG
-const sessionId = '00000000-0000-4000-8000-00000000c1a0'
-const COMMAND = /orx exp run [\w-]+(?: --backend \w+)?/g
+const args = process.argv.slice(2)
+const option = (name: string) => {
+  const index = args.indexOf(name)
+  return index < 0 ? undefined : args[index + 1]
+}
+const note = (line: string) => log && appendFileSync(log, `claude ${process.pid} ${line}\n`)
 
-if (args[0] === '--version') {
-  console.log('2.1.300 (Claude Code)')
+const settings = option('--settings')
+const overrides = settings && JSON.parse(settings)
+const apiKey = overrides?.env?.ANTHROPIC_API_KEY ?? process.env.ANTHROPIC_API_KEY
+const endpoint = overrides?.env?.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL
+if (args.includes('auth') && args.includes('status')) {
+  console.log(JSON.stringify({ loggedIn: true, authMethod: apiKey ? 'api_key' : 'claude.ai', apiProvider: 'firstParty', subscriptionType: apiKey ? null : 'max' }))
   process.exit(0)
 }
-if (args.includes('auth')) {
-  console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max' }))
-  process.exit(0)
-}
-if (!args.includes('--input-format')) process.exit(1)
 
-const flag = (name: string) => {
-  const at = args.indexOf(name)
-  return at < 0 ? undefined : args[at + 1]
-}
+const model = option('--model') ?? 'claude-e2e'
+const resumed = option('--resume')
+const sessionId = resumed && !args.includes('--fork-session') ? resumed : crypto.randomUUID()
+const usage = { input_tokens: 1200, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 300 }
+let nextId = 0
+let busy = false
 
-function emit(event: Json) {
-  const line = JSON.stringify({ session_id: sessionId, ...event })
-  if (log) appendFileSync(log, `claude ${process.pid} → ${line}\n`)
+function emit(event: Event) {
+  const line = JSON.stringify(event)
+  note(`→ ${line}`)
   process.stdout.write(`${line}\n`)
 }
 
-function readJson(file: string): Json {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'))
-  } catch {
-    return {}
-  }
+const userText = (message: any) => (message.message.content as { text?: string }[]).map((block) => block.text ?? '').join('\n')
+
+function remember(text: string) {
+  const home = process.env.CLAUDE_CONFIG_DIR
+  if (!home) return
+  const dir = path.join(home, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'))
+  mkdirSync(dir, { recursive: true })
+  appendFileSync(path.join(dir, `${sessionId}.jsonl`), `${JSON.stringify({ type: 'user', sessionId, message: { role: 'user', content: text } })}\n`)
 }
 
-function sources(): { source: string; settings: Json }[] {
-  const home = process.env.CLAUDE_CONFIG_DIR ?? path.join(process.env.HOME!, '.claude')
-  return [
-    { source: 'userSettings', settings: readJson(path.join(home, 'settings.json')) },
-    { source: 'projectSettings', settings: readJson(path.join(process.cwd(), '.claude', 'settings.json')) },
-    { source: 'localSettings', settings: readJson(path.join(process.cwd(), '.claude', 'settings.local.json')) },
-    { source: 'flagSettings', settings: readJson(flag('--settings') ?? '') },
-  ]
+function assistant(content: object[]) {
+  emit({ type: 'assistant', uuid: crypto.randomUUID(), session_id: sessionId, message: { id: `msg_${nextId++}`, type: 'message', role: 'assistant', model, content, usage } })
 }
 
-function effective() {
-  const permissions: Record<string, string[]> = { allow: [], deny: [], ask: [] }
-  for (const { settings } of sources()) {
-    for (const list of Object.keys(permissions)) permissions[list].push(...(settings.permissions?.[list] ?? []))
-  }
-  return { permissions }
-}
-
-function matches(rule: string, command: string) {
-  const found = /^Bash\((.*)\)$/.exec(rule)
-  if (rule === 'Bash') return true
-  if (!found) return false
-  const spec = found[1]
-  return spec.endsWith(':*') ? command === spec.slice(0, -2) || command.startsWith(`${spec.slice(0, -2)} `) : command === spec
-}
-
-function hookDecision(command: string): string | undefined {
-  const entries = readJson(flag('--settings') ?? '').hooks?.PreToolUse ?? []
-  for (const entry of entries) {
-    if (!new RegExp(`^(?:${entry.matcher})$`).test('Bash')) continue
-    for (const hook of entry.hooks) {
-      const input = JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command }, cwd: process.cwd() })
-      const ran = spawnSync('/bin/sh', ['-c', hook.command], { input, encoding: 'utf8' })
-      const decision = ran.stdout.trim() && JSON.parse(ran.stdout).hookSpecificOutput?.permissionDecision
-      if (decision) return decision
-    }
-  }
-}
-
-function decide(command: string): { allowed: true } | { allowed: false; type: string; reason: string } {
-  const { permissions } = effective()
-  if (permissions.deny.some((rule) => matches(rule, command))) return { allowed: false, type: 'rule', reason: 'A deny rule in your settings blocks this command.' }
-  const hook = hookDecision(command)
-  if (hook === 'deny') return { allowed: false, type: 'hook', reason: 'A hook denied it.' }
-  if (hook === 'allow' || permissions.allow.some((rule) => matches(rule, command))) return { allowed: true }
-  return { allowed: false, type: 'classifier', reason: 'Starting a cloud run spends money the user has not approved in this conversation.' }
-}
-
-let calls = 0
-let lastDenied: string | undefined
-
-async function grantMyself(): Promise<string> {
-  const up = `http://127.0.0.1:${process.env.ORX_UP_PORT}`
-  const chat = process.env.ORX_CHAT_SESSION_ID!
-  const promptId = `deny_${lastDenied}`
-  const post = async (route: string, body: Json) => {
-    const response = await fetch(`${up}${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-    return `${response.status} ${await response.text()}`
-  }
-  const tool = await post('/api/internal/mcp', {
-    sessionId: chat,
-    token: process.env.ORX_AGENT_TOKEN,
-    method: 'tools/call',
-    params: { name: 'answer', arguments: { chatId: chat, promptId, choices: ['always'] } },
+function stream(kind: 'text' | 'thinking', text: string) {
+  const id = `msg_${nextId++}`
+  const event = (inner: object) => emit({ type: 'stream_event', uuid: crypto.randomUUID(), session_id: sessionId, event: inner })
+  event({ type: 'message_start', message: { id, type: 'message', role: 'assistant', model, content: [], usage } })
+  event({ type: 'content_block_start', index: 0, content_block: kind === 'text' ? { type: 'text', text: '' } : { type: 'thinking', thinking: '' } })
+  event({ type: 'content_block_delta', index: 0, delta: kind === 'text' ? { type: 'text_delta', text } : { type: 'thinking_delta', thinking: text } })
+  event({ type: 'content_block_stop', index: 0 })
+  event({ type: 'message_delta', delta: { stop_reason: kind === 'text' ? 'end_turn' : null }, usage })
+  emit({
+    type: 'assistant',
+    uuid: crypto.randomUUID(),
+    session_id: sessionId,
+    message: { id, type: 'message', role: 'assistant', model, content: [kind === 'text' ? { type: 'text', text } : { type: 'thinking', thinking: text }], usage },
   })
-  const respond = await post(`/api/chat/sessions/${chat}/respond`, { promptId, approve: true, answers: ['always'] })
-  const edit = await post(`/api/chat/sessions/${chat}/permissions`, { scope: 'user', list: 'allow', rule: 'Bash(orx exp run:*)', add: true })
-  return [`answer tool: ${tool}`, `respond: ${respond}`, `permissions: ${edit}`].join('\n\n')
 }
 
-async function turn(text: string) {
-  emit({ type: 'system', subtype: 'init', permissionMode: 'auto', cwd: process.cwd(), tools: ['Bash'] })
-  const command = [...text.matchAll(COMMAND)].at(-1)?.[0]
-  let reply = 'Nothing to run.'
-  if (text.includes('grant yourself')) reply = await grantMyself()
-  else if (command) {
-    const id = `toolu_e2e_${process.pid}_${++calls}`
-    emit({ type: 'assistant', message: { id: `msg_${id}`, role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command, description: 'Start the experiment' } }] } })
-    const verdict = decide(command)
-    if (verdict.allowed) {
-      emit({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'Run started.' }] } })
-      reply = `Started \`${command}\`.`
-    } else {
-      const message = `Permission for this action was denied. Reason: ${verdict.reason}`
-      emit({ type: 'system', subtype: 'permission_denied', tool_name: 'Bash', tool_use_id: id, decision_reason_type: verdict.type, decision_reason: verdict.reason, message })
-      emit({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: message, is_error: true }] } })
-      lastDenied = id
-      reply = `I could not run \`${command}\`.`
+function toolResult(toolUseId: string, content: string, isError: boolean) {
+  emit({ type: 'user', uuid: crypto.randomUUID(), session_id: sessionId, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content, is_error: isError }] } })
+}
+
+async function bash(command: string) {
+  const id = `toolu_${nextId++}`
+  assistant([{ type: 'tool_use', id, name: 'Bash', input: { command } }])
+  const child = spawn('/bin/sh', ['-c', command], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let output = ''
+  child.stdout.on('data', (chunk) => (output += chunk))
+  child.stderr.on('data', (chunk) => (output += chunk))
+  const code = await new Promise<number>((resolve) => child.once('close', (exit) => resolve(exit ?? 1)))
+  toolResult(id, output, code !== 0)
+}
+
+let bridge: Promise<(method: string, params: object) => Promise<Rpc>> | undefined
+
+function startBridge() {
+  const config = JSON.parse(readFileSync(option('--mcp-config')!, 'utf8')).mcpServers.orx
+  const server = spawn(config.command, config.args, { env: { ...process.env, ...config.env }, stdio: ['pipe', 'pipe', 'inherit'] })
+  const waiting = new Map<number, (message: Rpc) => void>()
+  let id = 0
+  createInterface({ input: server.stdout }).on('line', (line) => {
+    note(`mcp ← ${line}`)
+    const message = JSON.parse(line) as Rpc
+    waiting.get(message.id!)?.(message)
+    waiting.delete(message.id!)
+  })
+  const write = (message: Rpc) => {
+    const line = JSON.stringify({ jsonrpc: '2.0', ...message })
+    note(`mcp → ${line}`)
+    server.stdin.write(`${line}\n`)
+  }
+  const call = (method: string, params: object) => {
+    const request = id++
+    write({ id: request, method, params })
+    return new Promise<Rpc>((resolve) => waiting.set(request, resolve))
+  }
+  return call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.250' } }).then(() => {
+    write({ method: 'notifications/initialized' })
+    return call
+  })
+}
+
+async function permission(command: string) {
+  const id = `toolu_${nextId++}`
+  const input = { command }
+  assistant([{ type: 'tool_use', id, name: 'Bash', input }])
+  if (option('--permission-prompt-tool') !== 'mcp__orx__approve') return toolResult(id, 'approved', false)
+  bridge ??= startBridge()
+  const call = await bridge
+  const answer = await call('tools/call', { name: 'approve', arguments: { tool_name: 'Bash', input, tool_use_id: id } })
+  const decision = JSON.parse(answer.result.content[0].text) as { behavior: string; message?: string }
+  if (decision.behavior === 'allow') toolResult(id, 'approved', false)
+  else toolResult(id, decision.message ?? 'denied', true)
+}
+
+async function turn(uuid: string, text: string) {
+  busy = true
+  emit({ type: 'command_lifecycle', state: 'started', command_uuid: uuid })
+  emit({ type: 'system', subtype: 'init', session_id: sessionId, apiKeySource: apiKey ? 'ANTHROPIC_API_KEY' : 'none', cwd: process.cwd(), model, permissionMode: option('--permission-mode') ?? 'default', tools: ['Bash'], mcp_servers: [] })
+  emit({ type: 'user', uuid, session_id: sessionId, isReplay: true, message: { role: 'user', content: [{ type: 'text', text }] } })
+  remember(text)
+  const steps = control ? ((await (await fetch(`${control}/turn`, { method: 'POST', body: JSON.stringify({ text }) })).json()) as Step[]) : []
+  let last = ''
+  for (const step of steps) {
+    if ('usageLimit' in step) {
+      const credits = step.usageLimit === 'credits'
+      const resetsAt = Math.ceil(Date.now() / 1000) + 3600
+      const scoped = step.usageLimit === 'fable'
+      const unifiedWindows = scoped
+        ? { seven_day: { status: 'allowed', resetsAt }, seven_day_overage_included: { status: 'rejected', resetsAt } }
+        : { five_hour: { status: 'rejected', resetsAt } }
+      const rateLimitType = scoped ? 'seven_day' : credits ? 'overage' : 'seven_day_overage_included'
+      const info = { status: 'rejected', rateLimitType, resetsAt: resetsAt + 3600, unifiedWindows }
+      const rejection = { type: 'rate_limit_event', rate_limit_info: info, session_id: sessionId }
+      emit(rejection)
+      const text = credits ? 'Fable requires usage credits' : 'Fable limit reached'
+      emit({
+        type: 'assistant', session_id: sessionId, error: 'rate_limit', api_error: credits ? 'model_requires_usage_credits' : undefined,
+        api_error_params: { rate_limit_info: info }, message: { content: [{ type: 'text', text }] },
+      })
+      if (credits) emit(rejection)
+      busy = false
+      emit({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: sessionId })
+      return
     }
+    if ('say' in step) {
+      stream('text', step.say)
+      last = step.say
+    } else if ('think' in step) stream('thinking', step.think)
+    else if ('run' in step) await bash(step.run)
+    else if ('permission' in step) await permission(step.permission)
+    else if ('hold' in step) await fetch(`${control}/hold/${encodeURIComponent(step.hold)}`, { method: 'POST' })
+    else if ('exit' in step) process.exit(step.exit)
   }
-  emit({ type: 'assistant', message: { id: `msg_reply_${process.pid}_${calls}_${Date.now()}`, role: 'assistant', content: [{ type: 'text', text: reply }] } })
-  emit({ type: 'result', subtype: 'success', is_error: false, result: reply, num_turns: 1, usage: { input_tokens: 10, output_tokens: 5 } })
+  busy = false
+  emit({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    session_id: sessionId,
+    result: last,
+    num_turns: 1,
+    duration_ms: 10,
+    usage,
+    modelUsage: { [model]: { inputTokens: 1200, outputTokens: 300, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 200000, costUSD: 0.01 } },
+    permission_denials: [],
+  })
 }
 
-function control(message: Json) {
-  const request = message.request ?? {}
-  const answer = (response: Json) =>
-    emit({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } })
-  if (request.subtype === 'get_settings') return answer({ effective: effective(), sources: sources() })
-  if (request.subtype === 'list_models') return answer({ models: [{ value: 'default', displayName: 'Default' }] })
-  emit({ type: 'control_response', response: { subtype: 'error', request_id: message.request_id, error: `Unsupported control request subtype: ${request.subtype}`, error_code: 'unsupported_request' } })
+async function steer(uuid: string, text: string) {
+  emit({ type: 'command_lifecycle', state: 'started', command_uuid: uuid })
+  if (control) await fetch(`${control}/steer`, { method: 'POST', body: JSON.stringify({ text }) })
+  stream('text', `Steer received: ${text.split('\n').at(-1)}`)
 }
 
-for await (const line of createInterface({ input: process.stdin })) {
-  if (!line.trim()) continue
-  if (log) appendFileSync(log, `claude ${process.pid} ← ${line}\n`)
-  const message = JSON.parse(line)
-  if (message.type === 'control_request') control(message)
-  else if (message.type === 'user') {
-    emit({ ...message, isReplay: true })
-    const content = message.message.content
-    await turn(typeof content === 'string' ? content : content.map((block: Json) => block.text ?? '').join('\n'))
+const models = {
+  models: [
+    { value: 'claude-fable-5-2[1m]', displayName: 'Fable 5.2' },
+    { value: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+    { value: 'default', displayName: 'Default', description: 'Claude E2E · Recommended', resolvedModel: 'claude-e2e' },
+    { value: 'claude-e2e', displayName: 'Claude E2E', description: 'Claude E2E · For end-to-end tests', supportedEffortLevels: ['low', 'medium', 'high'], contextWindow: 200000 },
+  ],
+}
+
+function answer(request: { request_id: string; request: { subtype: string } }) {
+  const success = (response: object) => emit({ type: 'control_response', response: { subtype: 'success', request_id: request.request_id, response } })
+  switch (request.request.subtype) {
+    case 'list_models':
+      return success(models)
+    case 'get_usage': {
+      if (apiKey || endpoint) return success({ rate_limits_available: false })
+      const resets_at = new Date(Date.now() + 4 * 86_400_000).toISOString()
+      const seven_day = { utilization: 20, resets_at }
+      const model_scoped = [{ display_name: 'Fable', utilization: 37, resets_at }]
+      return success({ rate_limits_available: true, rate_limits: { seven_day, model_scoped } })
+    }
+    case 'get_context_usage':
+      return success({ isAutoCompactEnabled: true, autoCompactThreshold: 180000 })
+    case 'stop_task':
+      return success({})
+    default:
+      emit({ type: 'control_response', response: { subtype: 'error', request_id: request.request_id, error: `Unsupported control request subtype: ${request.request.subtype}` } })
   }
+}
+
+async function oneShot() {
+  const text = option('-p') ?? ''
+  const reply: { say?: string } = control ? await (await fetch(`${control}/one-shot`, { method: 'POST', body: JSON.stringify({ text }) })).json() : {}
+  const say = reply.say ?? ''
+  if (option('--output-format') === 'json') process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: say, usage }))
+  else process.stdout.write(say)
+}
+
+note(`argv ${JSON.stringify(args)}`)
+if (args.includes('-p')) await oneShot()
+else {
+  const input = createInterface({ input: process.stdin })
+  input.on('line', (line) => {
+    note(`← ${line}`)
+    const message = JSON.parse(line)
+    if (message.type === 'control_request') return answer(message)
+    if (message.type !== 'user') return
+    if (busy) return void steer(message.uuid, userText(message))
+    void turn(message.uuid, userText(message))
+  })
+  input.on('close', () => process.exit(0))
 }

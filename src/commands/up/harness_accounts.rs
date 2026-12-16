@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{bad_request, ApiResult};
-use crate::local::harness::accounts;
+use agents::accounts;
 
 #[derive(Deserialize)]
 pub(super) struct AccountsQuery {
@@ -114,7 +114,7 @@ pub(super) async fn remove(Json(req): Json<AccountRef>) -> ApiResult {
 
 /// The harness's own sign-in command, run with the account's home.
 fn login_program(harness: &str) -> Option<(std::path::PathBuf, Vec<String>)> {
-    use crate::local::harness::{antigravity, claude, codex};
+    use agents::{antigravity, claude, codex};
     match harness {
         "claude-code" => Some((claude::find_claude()?, vec!["auth".into(), "login".into()])),
         "codex" => Some((codex::find_codex()?, vec!["login".into()])),

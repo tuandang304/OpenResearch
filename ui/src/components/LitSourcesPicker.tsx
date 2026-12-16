@@ -7,7 +7,7 @@ import { Menu } from "@base-ui/react/menu";
 import { m } from "../paraglide/messages.js";
 import { mutSetChatLitSources, mutSetLitSources, mutUpdateProjectSettings } from "../queries/settings";
 
-import type { LitSourcesSettings } from "../api";
+import type { LitSourcesSettings } from "../api.gen";
 import { LitSourceLogo, LIT_SOURCE_NAME, type LitSource } from "./LitSourceLogo";
 import { IconButton, MenuItem, SwitchIndicator, Tooltip, showAlert } from "./ui";
 import { ForkLitSourcesList } from "../features/fork/ForkLitSourcesList";

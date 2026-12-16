@@ -15,6 +15,7 @@ pub mod install_skills;
 pub mod instance;
 pub mod instructions;
 pub mod kaggle;
+pub mod launch_gate;
 pub mod library;
 pub mod login;
 pub mod logout;

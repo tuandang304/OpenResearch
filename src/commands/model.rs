@@ -1,10 +1,10 @@
 //! `orx model <name>`: resolve a model alias or id to its canonical id and the
 //! harness that serves it, optionally checking it against a given harness.
 
-use crate::error::{anyhow, Result};
-use crate::local::harness::check_model_for_harness;
-use crate::local::harness::model_route::harness_display_name;
-use crate::local::harness::model_route::resolve_model;
+use agents::check_model_for_harness;
+use agents::model_route::harness_display_name;
+use agents::model_route::resolve_model;
+use system::error::{anyhow, Result};
 
 pub async fn run(args: crate::ModelArgs) -> Result<()> {
     let resolved = resolve_model(&args.name).map_err(|message| anyhow!("{message}"))?;

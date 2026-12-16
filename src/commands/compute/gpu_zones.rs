@@ -2,7 +2,7 @@
 //! zones offer which GPUs, from `gcloud compute accelerator-types list`.
 
 use super::*;
-use crate::jobs::gcp;
+use compute::jobs::gcp;
 
 #[derive(Debug, Args)]
 pub struct GpuZonesArgs {
