@@ -7,6 +7,7 @@
 //! started for runs that have already ended. Runtimes it did not start (a
 //! notebook open in the browser) are only listed, never stopped automatically.
 
+use crate::fork_store::ForkStore as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -194,7 +195,9 @@ fn parse_assignments(
             let endpoint = assignment["endpoint"].as_str()?.to_string();
             let name = names.get(&endpoint).cloned();
             let run = name.as_ref().and_then(|name| runs.get(name));
-            let orphaned = run.is_some_and(|(_, status)| store::is_terminal_status(status));
+            let orphaned = run.is_some_and(|(_, status)| {
+                crate::Phase::parse(status).is_some_and(crate::Phase::is_terminal)
+            });
             Some(Runtime {
                 accelerator: assignment["accelerator"].as_str().and_then(accelerator_id),
                 high_mem: matches!(assignment["machineShape"].as_i64(), Some(1))

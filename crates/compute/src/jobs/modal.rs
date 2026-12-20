@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::managed_env::ManagedEnv;
-use crate::api::{Per, Quote};
+use crate::backend::{Per, Quote};
 use system::error::{anyhow, Result};
 
 // Credit and price tracking added by the tuandang304 fork; see docs/fork-maintenance.md.
@@ -240,6 +240,8 @@ pub(crate) const MODAL_ENV: ManagedEnv = ManagedEnv {
     override_var: Some("ORX_MODAL_PYTHON"),
 };
 
+pub const KIND: &str = "modal_job";
+
 pub async fn ensure_env() -> Result<()> {
     if MODAL_ENV.override_python().is_some() {
         return Ok(());
@@ -260,7 +262,7 @@ fn modal_auth_env() -> Vec<(String, String)> {
         if std::env::var_os(key).is_some() {
             continue;
         }
-        if let Some(v) = system::synced_env::synced_env_var(key) {
+        if let Some(v) = system::shell_env::synced_env_var(key) {
             out.push((key.to_string(), v));
         }
     }
@@ -326,7 +328,7 @@ async fn launcher_capture(
     args: &[&str],
     stdin: Option<&str>,
     limit: Option<Duration>,
-    fence: Option<&dyn crate::api::Fence>,
+    fence: Option<&dyn crate::backend::Fence>,
 ) -> Result<Vec<u8>> {
     let mut cmd = system::process::tokio_command(MODAL_ENV.interpreter());
     cmd.arg("-c")
@@ -432,7 +434,10 @@ pub struct ModalJobSpec {
     pub source_archive: Option<PathBuf>,
 }
 
-pub async fn run_job(spec: &ModalJobSpec, fence: Option<&dyn crate::api::Fence>) -> Result<String> {
+pub async fn run_job(
+    spec: &ModalJobSpec,
+    fence: Option<&dyn crate::backend::Fence>,
+) -> Result<String> {
     let env = super::default_python_env(&spec.env);
     let body = json!({
         "app": spec.app,
@@ -667,7 +672,7 @@ pub async fn stream_logs(
     }
 }
 
-const TOKEN_CHECK_LIMIT: Duration = Duration::from_secs(10);
+const TOKEN_CHECK_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct ModalStatus {
     pub modal_importable: bool,
@@ -699,7 +704,7 @@ pub async fn preflight(
     launcher_capture(
         &["auth"],
         None,
-        Some(system::config::paced(TOKEN_CHECK_LIMIT)),
+        Some(system::clock::paced(TOKEN_CHECK_LIMIT)),
         None,
     )
     .await?;
@@ -747,7 +752,7 @@ pub fn resolve_token() -> Result<Option<ModalToken>> {
         .ok()
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
-        .or_else(|| system::config::home_dir().map(|home| home.join(".modal.toml")))
+        .or_else(|| system::paths::home_dir().map(|home| home.join(".modal.toml")))
         .ok_or_else(|| anyhow!("Could not locate the Modal configuration."))?;
     let config = match std::fs::read_to_string(path) {
         Ok(body) => body.parse::<toml::Table>().map_err(|_| {
@@ -769,7 +774,7 @@ pub fn resolve_token() -> Result<Option<ModalToken>> {
         if let Ok(value) = std::env::var(key) {
             source = "env";
             Some(value)
-        } else if let Some(value) = system::synced_env::synced_env_var(key) {
+        } else if let Some(value) = system::shell_env::synced_env_var(key) {
             if source != "env" {
                 source = "syncedEnv";
             }

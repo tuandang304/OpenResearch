@@ -6,12 +6,12 @@ const TITLE_MAX_CHARS: usize = 80;
 
 const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub fn title_request(prompt: &str) -> super::OneShot<'_> {
-    super::OneShot {
+pub fn title_request(prompt: &str) -> agents_contract::OneShot<'_> {
+    agents_contract::OneShot {
         profile: None,
         system: "You generate short names.",
         prompt,
-        quality: super::OneShotQuality::Cheap,
+        quality: agents_contract::OneShotQuality::Cheap,
         model: None,
         timeout: TITLE_TIMEOUT,
     }
@@ -25,7 +25,7 @@ pub fn title_prompt(first_message: &str) -> String {
 /// it rather than in English. Only interface languages whose users asked for
 /// it are listed; the rest keep the harness's own default.
 pub fn reply_language() -> Option<&'static str> {
-    match system::settings::dashboard_locale()?.as_str() {
+    match system::settings::dashboard_locale().as_str() {
         "vi" => Some("Vietnamese"),
         _ => None,
     }

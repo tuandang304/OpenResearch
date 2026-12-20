@@ -6,6 +6,7 @@
 //! when one is configured, otherwise an estimate from the Google Cloud runs orx
 //! launched (run time × list price).
 
+use crate::fork_store::ForkStore as _;
 use serde::Serialize;
 use serde_json::Value;
 

@@ -82,6 +82,7 @@ import type {
   HfValidationStatus,
   Instructions,
   Integration,
+  Me,
   ModalSettings,
   ModalTokenSource,
   ModelName,
@@ -91,6 +92,7 @@ import type {
   OptionChoice,
   PendingAgent,
   PendingRun,
+  PendingSession,
   PendingWork,
   PlanUsage,
   Preset,
@@ -98,6 +100,7 @@ import type {
   ProviderView,
   QueuedMessage,
   ReportView,
+  RestartReq,
   RunLogPage,
   RunStatus,
   SessionExperimentRow,
@@ -149,9 +152,11 @@ export type {
   OptionChoice,
   PendingAgent,
   PendingRun,
+  PendingSession,
   PendingWork,
   PlanUsage,
   QueuedMessage,
+  RestartReq,
   RunStatus,
   SessionWorktree,
   SlurmSettings,
@@ -190,7 +195,7 @@ export type SessionExperiment = Omit<SessionExperimentRow, "currentRun"> & {
   currentRun: (Omit<SessionCurrentRun, keyof RunProjections> & RunProjections) | null;
 };
 export type ChatActiveRun = Omit<GeneratedActiveRun, "run"> & { run: Run };
-export type ChatSession = SessionView & Partial<Omit<SidebarSession, keyof SessionView | "lastRun">> & { lastRun?: Run | null };
+export type ChatSession = SessionView & Partial<Omit<SidebarSession, keyof SessionView>>;
 export type SwarmDetail = Omit<GeneratedSwarmDetail, "shownRuns"> & { shownRuns: ChatShownRun[] };
 export type SidebarCard = Omit<GeneratedSidebarCard, "session"> & { session?: ChatSession | null };
 
@@ -449,6 +454,7 @@ export interface FileTextBody {
   content: string;
   binary: boolean;
   truncated: boolean;
+  version?: string;
 }
 
 export const FILE_PREVIEW_BYTES = 512 * 1024;
@@ -670,6 +676,7 @@ export interface ChatToolState {
   input?: {
     command?: string;
     commandArgv?: string[];
+    outputFiles?: string[];
     filePath?: string;
     description?: string;
     retryOwner?: "native" | "orx";
@@ -811,6 +818,7 @@ export interface ChatPart {
   prompt?: ChatPrompt;
   children?: ChatPart[];
   orx?: OrxSource;
+  sentAt?: number | null;
 }
 
 
@@ -1178,7 +1186,7 @@ export function createApi(
     const scope = workspaceScope();
     const response = await fetch(url, init);
     if (!isCurrentScope(scope)) throw new DOMException("Workspace changed", "AbortError");
-    if (response.ok) invalidate?.(scope);
+    if (response.ok || response.status === 409) invalidate?.(scope);
     return response;
   }
   const writeJson = <T>(method: string, url: string, body?: unknown, invalidate?: (scope: ReturnType<typeof workspaceScope>) => void) =>
@@ -1382,6 +1390,7 @@ export function createApi(
     runBanner?: RunBannerLevel;
     runWatching?: boolean;
     statusForNewChats?: boolean;
+    keepResearching?: boolean;
     seenNudges?: string[];
     machineIcon?: AgentIcon | null;
     machineNames?: Record<string, string>;
@@ -1643,7 +1652,7 @@ export function createApi(
 
   const applyUpdate = () => call("update.apply", null, null);
 
-  const restartApp = (stopAgents = false) => call("update.restart", null, { stopAgents });
+  const restartApp = (stop: RestartReq) => call("update.restart", null, stop);
 
   const setAutoUpdate = (enabled: boolean) => call("update.auto", null, { enabled });
 
@@ -1802,7 +1811,7 @@ export function createApi(
     if (response.status === 401) throw new AlphaXivNotConnectedError();
     return json<T>(response);
   }
-  const getAlphaXivMe = (signal?: AbortSignal) => alphaXiv<{ avatarUrl: string | null }>(request("alphaxiv.me", null, null, { signal }));
+  const getAlphaXivMe = (signal?: AbortSignal) => alphaXiv<Me>(request("alphaxiv.me", null, null, { signal }));
   const getAlphaXivFolders = (signal?: AbortSignal) => alphaXiv<AlphaXivFolder[]>(request("alphaxiv.folders", null, null, { signal }));
   const getAlphaXivPapers = (folder: string | null, cursor: string | null, search?: string, signal?: AbortSignal) =>
     alphaXiv<AlphaXivPage>(request("alphaxiv.papers", null, { folder: folder || null, cursor: cursor || null, search: search || null }, { signal }));
@@ -1825,6 +1834,14 @@ export function createApi(
   const revealArtifactInManager = (projectId: string, path: string) =>
     call("artifacts.reveal", { id: projectId }, { path });
 
+  const saveArtifactFile = (
+    projectId: string,
+    path: string,
+    content: string,
+    opts: { expectedVersion: string },
+  ) =>
+    call("artifacts.write", { id: projectId }, { path, content, expectedVersion: opts.expectedVersion });
+
   const getArtifactFileText = (
     projectId: string,
     path: string,
@@ -1834,12 +1851,16 @@ export function createApi(
       headers: { Range: `bytes=0-${FILE_PREVIEW_BYTES - 1}` },
     }).then((r) => {
       if (r.status === 404) return null;
+      const version = r.headers.get("x-openresearch-version") ?? undefined;
       if (r.status === 416 && r.headers.get("content-range") === "bytes */0") {
-        return { content: "", binary: false, truncated: false };
+        return { content: "", binary: false, truncated: false, version };
       }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const total = Number(r.headers.get("content-range")?.split("/").pop());
-      return r.arrayBuffer().then((bytes) => decodeFileText(bytes, Number.isFinite(total) && total > bytes.byteLength));
+      return r.arrayBuffer().then((bytes) => {
+        const body = decodeFileText(bytes, Number.isFinite(total) && total > bytes.byteLength);
+        return !body.truncated && !body.binary && version ? { ...body, version } : body;
+      });
     });
   };
 
@@ -2001,6 +2022,7 @@ export function createApi(
     ? call("harnesses.acp.update", { id }, definition)
     : call("harnesses.acp.create", null, definition));
   const removeAcpHarness = (id: string) => call("harnesses.acp.delete", { id }, null);
+  const saveAcpKey = (id: string, apiKey: string) => call("harnesses.acp.saveKey", { id }, { apiKey });
   const removeHarnessInstall = (id: HarnessId) => request("harnesses.install.remove", { id }, null).then(async (response) => {
     if (!response.ok) await json(response);
   });
@@ -2111,6 +2133,9 @@ export function createApi(
   const retryQueuedMessage = (sessionId: string, itemId: string) =>
     call("chats.queue.retry", { id: sessionId, itemId }, null);
 
+  const editQueuedMessage = (sessionId: string, itemId: string, text: string) =>
+    call("chats.queue.edit", { id: sessionId, itemId }, { text });
+
   const steerQueuedMessage = (sessionId: string, itemId: string) =>
     call("chats.queue.steer", { id: sessionId, itemId }, null);
 
@@ -2121,7 +2146,7 @@ export function createApi(
     attachments?: AttachmentRef[],
     annotations?: TextAnnotation[],
     clientTurnId?: string,
-    mode?: "steer",
+    mode?: "steer" | "queue",
   ) => {
     const message = {
       text,
@@ -2159,6 +2184,9 @@ export function createApi(
   ) =>
     call("chats.recoverTurn", { id: sessionId, turnId }, { action, ...opts }) as Promise<{ ok: boolean; turn: SendMessageResult }>;
 
+  const resumeChat = (sessionId: string, opts: TurnOptions = {}) =>
+    call("chats.resume", { id: sessionId }, opts);
+
   const forkChatTurn = (sessionId: string, messageId: string, text?: string) =>
     call("chats.fork", { id: sessionId }, { messageId, text });
 
@@ -2167,6 +2195,9 @@ export function createApi(
 
   const interruptChat = (sessionId: string) =>
     call("chats.interrupt", { id: sessionId }, null);
+
+  const stopResearch = (sessionId: string) =>
+    call("chats.stopResearch", { id: sessionId }, null);
 
   const setChatLimitTimer = (sessionId: string, stopped: boolean) =>
     call("chats.setLimitTimer", { id: sessionId }, { stopped });
@@ -2196,9 +2227,12 @@ export function createApi(
   const updateAgent = (key: string, body: { name?: string | null; icon?: AgentIcon | null; logo?: string | null }) => call("agents.edit", { key }, body);
   const removeAgentProfile = (id: string) => call("agentProfiles.delete", { id }, null);
   const setAgentProfileKey = (id: string, apiKey: string) => call("agentProfiles.setKey", { id }, { apiKey });
+  const setAgentProfileKeyFromEnv = (id: string, body: { envKey: string; projectId?: string }) => call("agentProfiles.setKeyFromEnv", { id }, body);
 
   const getOpenCodeProviders = (signal?: AbortSignal) => call("opencode.providers.list", null, null, signal);
   const addOpenCodeProvider = (body: { provider: string; apiKey: string; name: string; icon?: AgentIcon }) => call("opencode.providers.add", null, body);
+  const addOpenCodeProviderFromEnv = (body: { provider: string; envKey: string; projectId?: string; name: string; icon?: AgentIcon }) =>
+    call("opencode.providers.addFromEnv", null, body);
   const replaceOpenCodeProviderKey = (id: string, apiKey: string) => call("opencode.providers.replaceKey", { id }, { apiKey });
   const removeOpenCodeProvider = (id: string) => call("opencode.providers.remove", { id }, null);
   const removeFoundProvider = (id: string) => call("opencode.foundProviders.remove", { id }, null);
@@ -2565,6 +2599,7 @@ export function createApi(
     deleteArtifact,
     manageArtifactFile,
     revealArtifactInManager,
+    saveArtifactFile,
     getArtifactFileText,
     getArtifactFileMetadata,
     getGitSettings,
@@ -2598,6 +2633,7 @@ export function createApi(
     listAcpPresets,
     saveAcpHarness,
     removeAcpHarness,
+    saveAcpKey,
     removeHarnessInstall,
     testAcpHarness,
     setChatConfiguration,
@@ -2630,16 +2666,19 @@ export function createApi(
     cancelQueuedMessage,
     retryQueuedMessage,
     steerQueuedMessage,
+    editQueuedMessage,
     sendChatMessage,
     getChatSubmission,
     compactChatSession,
     runShellCommand,
     recoverChatTurn,
+    resumeChat,
     forkChatTurn,
     selectChatBranch,
     interruptChat,
     setChatLimitTimer,
     stopAndArchiveChat,
+    stopResearch,
     stopBackgroundTask,
     respondChat,
     getChatPermissions,
@@ -2653,11 +2692,13 @@ export function createApi(
     updateAgent,
     removeAgentProfile,
     setAgentProfileKey,
+    setAgentProfileKeyFromEnv,
     getOpenCodeProviders,
     getModelFeed,
     getAnnouncement,
     dismissAnnouncement,
     addOpenCodeProvider,
+    addOpenCodeProviderFromEnv,
     replaceOpenCodeProviderKey,
     removeOpenCodeProvider,
     removeFoundProvider,

@@ -89,7 +89,21 @@ export function createInvalidation(client: WorkspaceClient) {
       void queryClient.cancelQueries(filters).then(() => {
         if (isCurrentScope(scope)) void invalidateWhenVisible(filters);
       });
-    } else void invalidateWhenVisible(filters);
+      return;
+    }
+
+    if (pageHidden()) {
+      deferredRefetch = true;
+      void queryClient.invalidateQueries({ ...filters, refetchType: "none" });
+      return;
+    }
+    for (const query of queryClient.getQueryCache().findAll(filters)) {
+      const exact = { queryKey: query.queryKey, exact: true };
+      const reading = query.state.fetchStatus === "fetching";
+      void queryClient.invalidateQueries(exact, { cancelRefetch: false }).then(() => {
+        if (reading && isCurrentScope(scope)) void queryClient.invalidateQueries(exact, { cancelRefetch: false });
+      });
+    }
   }
 
   function invalidateProjectFiles(
@@ -168,7 +182,7 @@ export function createInvalidation(client: WorkspaceClient) {
     vercel: families("getVercelSettings", ...hostEnv),
     slurm: families("getSlurmSettings", "getComputeSettings"),
     ray: families("getRaySettings", "getComputeSettings"),
-    env: families("getEnvVars", "getHfSettings", "getTinkerSettings", "getModalSettings", "getVercelSettings", "getSlurmSettings", "getRaySettings", "getK8sSettings", "getOpenResearchSettings", "getComputeSettings", "getHarnesses", "getTrackioRuns"),
+    env: families("getEnvVars", "getHfSettings", "getTinkerSettings", "getModalSettings", "getVercelSettings", "getSlurmSettings", "getRaySettings", "getK8sSettings", "getOpenResearchSettings", "getComputeSettings", "getTrackioRuns"),
     dataDir: families("getDataDir"),
     ssh: families("getSshSettings", "getSshConfig", "getSshMasterStatus", "getComputeSettings"),
     openresearch: families("getOpenResearchSettings", "getOpenResearchAccount", "getComputeSettings", "getProjectLink"),
@@ -186,12 +200,14 @@ export function createInvalidation(client: WorkspaceClient) {
     "agentProfiles.create": families("getHarnesses"),
     "agentProfiles.delete": families("getHarnesses"),
     "agentProfiles.setKey": families("getHarnesses"),
-    "agents.edit": none,
+    "agentProfiles.setKeyFromEnv": families("getHarnesses"),
+    "agents.edit": families("getHarnesses", "getOpenCodeProviders", "getLocalModels"),
     "announcement.dismiss": none,
     "appWindow.quit": none,
     "artifacts.delete": projectFiles,
     "artifacts.manage": projectFiles,
     "artifacts.reveal": none,
+    "artifacts.write": projectFiles,
     "chat.milestone": chat(),
     "chats.cancelProjectMove": chat(),
     "chats.compact": chat(),
@@ -206,6 +222,7 @@ export function createInvalidation(client: WorkspaceClient) {
     "chats.native.import": chat(),
     "chats.openSide": chat(),
     "chats.queue.cancel": chat(),
+    "chats.queue.edit": chat(),
     "chats.queue.retry": chat(),
     "chats.queue.steer": chat(),
     "chats.recoverTurn": chat(),
@@ -214,12 +231,14 @@ export function createInvalidation(client: WorkspaceClient) {
     "chats.report.setEnabled": none,
     "chats.report.setModel": none,
     "chats.respond": chat("getEnvVars"),
+    "chats.resume": chat(),
     "chats.selectBranch": chat(),
     "chats.send": chat(),
     "chats.setLimitTimer": chat(),
     "chats.shell": chat(),
     "chats.stopAndArchive": chat(),
     "chats.stopBackground": chat(),
+    "chats.stopResearch": chat(),
     "chats.takeOver": chat(),
     "chats.update": chat(),
     "compute.check": none,
@@ -238,6 +257,7 @@ export function createInvalidation(client: WorkspaceClient) {
     "git.install": none,
     "harnesses.acp.create": none,
     "harnesses.acp.delete": none,
+    "harnesses.acp.saveKey": none,
     "harnesses.acp.test": none,
     "harnesses.acp.update": none,
     "harnesses.claude.allowRootFullAccess": none,
@@ -253,6 +273,7 @@ export function createInvalidation(client: WorkspaceClient) {
     "onboarding.complete": families("listProjects", "listProjectActivity", "getUiState"),
     "opencode.foundProviders.remove": none,
     "opencode.providers.add": openCodeProviders,
+    "opencode.providers.addFromEnv": openCodeProviders,
     "opencode.providers.remove": openCodeProviders,
     "opencode.providers.replaceKey": openCodeProviders,
     "opencode.signIn.cancel": none,

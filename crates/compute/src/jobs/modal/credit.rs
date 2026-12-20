@@ -3,6 +3,7 @@
 //! out of `modal.rs` so upstream edits there merge cleanly.
 
 use super::*;
+use crate::fork_store::ForkStore as _;
 
 /// The workspace's billing rates and this month's spend, as the launcher's
 /// `billing` subcommand reports them, plus `spentSince` (metered cost from
@@ -33,7 +34,7 @@ pub struct ModalSettings {
 }
 
 fn settings_path() -> PathBuf {
-    system::config::config_dir().join("modal.json")
+    system::paths::config_dir().join("modal.json")
 }
 
 pub fn load_settings() -> Result<Option<ModalSettings>> {

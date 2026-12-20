@@ -33,11 +33,10 @@ use store::harness_accounts::{QuotaSnapshot, TrackedUsage};
 use store::Store;
 use system::error::{anyhow, Result};
 
-/// The account a harness is signed in to outside orx.
-pub const DEFAULT: &str = "default";
-
-/// Harnesses that can run on more than one account.
-pub const ACCOUNT_HARNESSES: &[&str] = &["claude-code", "codex", "antigravity"];
+use agents_shared::harness_accounts;
+pub use agents_shared::harness_accounts::{
+    account_home, extra_account, supports_accounts, valid_id, ACCOUNT_HARNESSES, DEFAULT,
+};
 
 /// Below this share of quota left, an account is passed over when another
 /// has more room.
@@ -49,10 +48,6 @@ const SNAPSHOT_TTL_MS: i64 = 6 * 3600 * 1000;
 /// How long a limit failure blocks a pool when neither the message nor the
 /// user's settings say when it resets.
 const DEFAULT_BLOCK_MS: i64 = 3600 * 1000;
-
-pub fn supports_accounts(harness: &str) -> bool {
-    ACCOUNT_HARNESSES.contains(&harness)
-}
 
 /// A quota models share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -183,12 +178,8 @@ struct AccountsFile {
     accounts: Vec<StoredAccount>,
 }
 
-fn root() -> PathBuf {
-    system::data_dir::data_dir().join("agents").join("accounts")
-}
-
 fn accounts_file() -> PathBuf {
-    system::data_dir::data_dir()
+    system::paths::data_dir()
         .join("agents")
         .join("accounts.json")
 }
@@ -205,27 +196,8 @@ fn save(file: &AccountsFile) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    system::atomic_write_with_mode(&path, &serde_json::to_vec_pretty(file)?, Some(0o600))?;
+    system::paths::atomic_write_with_mode(&path, &serde_json::to_vec_pretty(file)?, Some(0o600))?;
     Ok(())
-}
-
-pub fn valid_id(id: &str) -> bool {
-    id != DEFAULT
-        && (1..=32).contains(&id.len())
-        && id
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-/// The folder an extra account's harness uses as its config home; `None` for
-/// the default account, which keeps the harness's own.
-pub fn account_home(harness: &str, id: &str) -> Option<PathBuf> {
-    (id != DEFAULT && valid_id(id) && supports_accounts(harness))
-        .then(|| root().join(harness).join(id))
 }
 
 /// Every account of `harness`, the default first.
@@ -395,59 +367,18 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 /// Environment that points `harness` at an extra account's config home,
 /// preparing the home first. Empty for the default account.
 pub fn launch_env(harness: &str, id: &str) -> Result<Vec<(&'static str, OsString)>> {
-    let Some(home) = account_home(harness, id) else {
+    let Some(home) = harness_accounts::launch_home(harness, id)? else {
         return Ok(Vec::new());
     };
-    if !home.is_dir() {
-        return Err(anyhow!(
-            "The {harness} account `{id}` was removed. Pick another account in Settings → Harnesses."
-        ));
-    }
-    use crate::native_store;
-    Ok(match harness {
-        "claude-code" => {
-            let home = native_store::prepare_claude_account(&home)?;
-            vec![
-                ("CLAUDE_CONFIG_DIR", home.clone().into_os_string()),
-                // Keeps each account's Keychain entry apart on macOS.
-                ("CLAUDE_SECURESTORAGE_CONFIG_DIR", home.into_os_string()),
-            ]
-        }
-        "codex" => vec![(
+    match harness {
+        "claude-code" => agents_claude::account_env(&home),
+        "codex" => Ok(vec![(
             "CODEX_HOME",
-            native_store::prepare_codex_account(&home)?.into_os_string(),
-        )],
-        "antigravity" => {
-            let home = native_store::prepare_agy_account(&home.join("home"))?;
-            let mut env = vec![
-                ("HOME", home.clone().into_os_string()),
-                ("USERPROFILE", home.into_os_string()),
-            ];
-            // On Linux `agy` keeps its sign-in in the Secret Service keyring,
-            // which every account would share whatever HOME says. Without a
-            // session bus it falls back to `.gemini/antigravity-cli/
-            // antigravity-oauth-token` inside the account's own home.
-            if cfg!(all(unix, not(target_os = "macos"))) {
-                env.push((
-                    "DBUS_SESSION_BUS_ADDRESS",
-                    OsString::from("unix:path=/nonexistent/orx-account-bus"),
-                ));
-            }
-            env
-        }
-        _ => Vec::new(),
-    })
-}
-
-/// The extra account a turn runs on, if any. Chats whose native session
-/// lives in the user's own (legacy) store stay on the default account, whose
-/// home that store is.
-pub fn extra_account(
-    account: Option<&str>,
-    native_store: crate::native_store::NativeStore,
-) -> Option<&str> {
-    account
-        .filter(|id| *id != DEFAULT && native_store == crate::native_store::NativeStore::Isolated)
+            agents_codex::prepare_codex_account(&home)?.into_os_string(),
+        )]),
+        "antigravity" => agents_antigravity::account_env(id),
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// [`launch_env`] for signing an account in; the same homes, so a login lands
@@ -482,7 +413,9 @@ pub fn login_command_line(harness: &str, id: &str) -> Option<String> {
 
 /// Files that exist once an account is signed in.
 fn credential_files(harness: &str, id: &str) -> Vec<PathBuf> {
-    use crate::native_store::{claude_home, codex_home, NativeStore};
+    use agents_claude::claude_home;
+    use agents_codex::codex_home;
+    use agents_shared::native_store::NativeStore;
     match (harness, account_home(harness, id)) {
         ("claude-code", Some(home)) => {
             vec![home.join(".credentials.json"), home.join(".claude.json")]
@@ -493,14 +426,14 @@ fn credential_files(harness: &str, id: &str) -> Vec<PathBuf> {
                 legacy.join(".credentials.json"),
                 legacy.join(".claude.json"),
             ];
-            files.extend(system::config::home_dir().map(|home| home.join(".claude.json")));
+            files.extend(system::paths::home_dir().map(|home| home.join(".claude.json")));
             files
         }
         ("codex", Some(home)) => vec![home.join("auth.json")],
         ("codex", None) => vec![codex_home(NativeStore::Legacy).join("auth.json")],
-        ("antigravity", Some(home)) => super::antigravity::agy_account_files_in(&home.join("home")),
-        ("antigravity", None) => system::config::home_dir()
-            .map(|home| super::antigravity::agy_account_files_in(&home))
+        ("antigravity", Some(home)) => agents_antigravity::agy_account_files_in(&home.join("home")),
+        ("antigravity", None) => system::paths::home_dir()
+            .map(|home| agents_antigravity::agy_account_files_in(&home))
             .unwrap_or_default(),
         _ => Vec::new(),
     }
@@ -540,7 +473,7 @@ pub fn email(harness: &str, id: &str) -> Option<String> {
         let text = text.trim();
         let Some(value) = serde_json::from_str::<Value>(text)
             .ok()
-            .or_else(|| super::detect::jwt_payload(text))
+            .or_else(|| agents_shared::detect::jwt_payload(text))
         else {
             continue;
         };
@@ -552,7 +485,7 @@ pub fn email(harness: &str, id: &str) -> Option<String> {
             "codex" => value
                 .pointer("/tokens/id_token")
                 .and_then(Value::as_str)
-                .and_then(super::detect::jwt_payload)
+                .and_then(agents_shared::detect::jwt_payload)
                 .and_then(|claims| claims["email"].as_str().map(str::to_string))
                 .or_else(|| {
                     value
@@ -561,7 +494,7 @@ pub fn email(harness: &str, id: &str) -> Option<String> {
                         .filter(|key| !key.is_empty())
                         .map(|_| "API key".to_string())
                 }),
-            _ => super::antigravity::find_email(&value),
+            _ => agents_antigravity::find_email(&value),
         };
         if found.is_some() {
             return found;
@@ -843,7 +776,7 @@ pub fn other_pool_model(
     harness: &str,
     model: Option<&str>,
     current: &str,
-    models: &[super::ModelInfo],
+    models: &[agents_contract::ModelInfo],
     recommended: Option<&str>,
 ) -> Option<(String, String)> {
     let from = pool_for(harness, model);
@@ -1049,12 +982,12 @@ fn window_name(minutes: i64) -> String {
 /// its `CODEX_HOME`.
 async fn read_codex(account: &str) -> std::result::Result<Vec<QuotaSnapshot>, String> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let bin = super::codex::find_codex().ok_or("Codex is not installed.")?;
+    let bin = agents_codex::find_codex().ok_or("Codex is not installed.")?;
     let account_id = account.to_string();
     let env = tokio::task::spawn_blocking(move || -> Result<Vec<(&'static str, OsString)>> {
         if account_id == DEFAULT {
             let home =
-                crate::native_store::prepare_codex(crate::native_store::NativeStore::Isolated)?;
+                agents_codex::prepare_codex(agents_shared::native_store::NativeStore::Isolated)?;
             Ok(vec![("CODEX_HOME", home.into_os_string())])
         } else {
             launch_env("codex", &account_id)
@@ -1144,7 +1077,7 @@ fn parse_codex_limits(result: &Value, account: &str) -> Vec<QuotaSnapshot> {
 fn claude_access_token(account: &str) -> Option<String> {
     let path = match account_home("claude-code", account) {
         Some(home) => home.join(".credentials.json"),
-        None => crate::native_store::claude_home(crate::native_store::NativeStore::Legacy)
+        None => agents_claude::claude_home(agents_shared::native_store::NativeStore::Legacy)
             .join(".credentials.json"),
     };
     let value = read_json(&path)?;
@@ -1204,16 +1137,16 @@ fn parse_claude_usage(body: &Value, account: &str) -> Vec<QuotaSnapshot> {
 
 async fn read_agy(account: &str) -> std::result::Result<Vec<QuotaSnapshot>, String> {
     let files = match account_home("antigravity", account) {
-        Some(home) => super::antigravity::agy_account_files_in(&home.join("home")),
-        None => system::config::home_dir()
-            .map(|home| super::antigravity::agy_account_files_in(&home))
+        Some(home) => agents_antigravity::agy_account_files_in(&home.join("home")),
+        None => system::paths::home_dir()
+            .map(|home| agents_antigravity::agy_account_files_in(&home))
             .unwrap_or_default(),
     };
     let token = files
         .iter()
         .filter_map(|path| std::fs::read_to_string(path).ok())
         .filter_map(|text| serde_json::from_str::<Value>(text.trim()).ok())
-        .find_map(|value| super::antigravity::find_string(&value, &["access_token", "accessToken"]))
+        .find_map(|value| agents_antigravity::find_string(&value, &["access_token", "accessToken"]))
         .ok_or("No Antigravity sign-in token could be read for this account.")?;
     let client = system::net::remote_client()
         .timeout(PROVIDER_TIMEOUT)
@@ -1370,6 +1303,30 @@ fn parse_time_ms(stamp: &str) -> Option<i64> {
         None => (stamp, 0),
     };
     Some(system::parse_iso_ms(base)? - offset_ms)
+}
+
+pub fn claude_home(store: crate::native_store::NativeStore) -> PathBuf {
+    agents_claude::claude_home(store)
+}
+
+pub fn prepare_claude(store: crate::native_store::NativeStore) -> Result<PathBuf> {
+    agents_claude::prepare_claude(store)
+}
+
+pub async fn claude_live(session_id: &str) -> Option<std::sync::Arc<agents_claude::ClaudeClient>> {
+    agents_claude::host().live(session_id).await
+}
+
+pub fn find_claude() -> Option<PathBuf> {
+    agents_claude::find_claude()
+}
+
+pub fn find_codex() -> Option<PathBuf> {
+    agents_codex::find_codex()
+}
+
+pub fn find_agy() -> Option<PathBuf> {
+    agents_antigravity::find_agy()
 }
 
 #[cfg(test)]

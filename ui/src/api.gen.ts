@@ -16,6 +16,8 @@ export type ActiveRuns = { count: number; runs?: unknown[] };
 
 export type AddProvider = { provider: string; apiKey: string; name: string; icon?: unknown };
 
+export type AddProviderFromEnvReq = { provider: string; envKey: string; projectId?: string | null; name: string; icon?: unknown };
+
 export type AddRemoteHostReq = { command: string; keepMatched: boolean };
 
 export type AddSshHostReq = { command: string };
@@ -116,7 +118,7 @@ export type ChatProjectMove = { project: ProjectView; pending: boolean } | { pen
 
 export type ChatProjectReq = { name: string; path: string; project?: string | null; scratch?: boolean | null; proposal?: string | null };
 
-export type ChatSession = { id: string; projectId: string; pendingProject: PendingProject | null; harness: HarnessId; profile: string | null; harnessName: string | null; harnessOptions: HarnessOptions | null; nativeConfiguration?: unknown; nativeModels: HarnessModel[] | null; title: string | null; titleSource: string | null; suggestedProjectName: string | null; model: string | null; serviceTier: string | null; permissionMode: string | null; planMode: boolean; reasoningLevel: string | null; archived: boolean; createdAt: number; updatedAt: number; busy: boolean; contextUsage?: ContextUsage | null; activeLeafId: string | null; sideParentSessionId: string | null; delegate: DelegateLink | null; swarmId: string | null; goal: string | null; limitTimerStopped: boolean | null };
+export type ChatSession = { id: string; projectId: string; pendingProject: PendingProject | null; harness: HarnessId; profile: string | null; harnessName: string | null; harnessOptions: HarnessOptions | null; nativeConfiguration?: unknown; nativeModels: HarnessModel[] | null; title: string | null; titleSource: string | null; suggestedProjectName: string | null; model: string | null; serviceTier: string | null; permissionMode: string | null; planMode: boolean; reasoningLevel: string | null; archived: boolean; createdAt: number; updatedAt: number; busy: boolean; paused?: boolean; contextUsage?: ContextUsage | null; activeLeafId: string | null; sideParentSessionId: string | null; delegate: DelegateLink | null; swarmId: string | null; goal: string | null; limitTimerStopped: boolean | null; researching?: boolean | null };
 
 export type ChatSessionDetail = { session: ChatSession; reportedModel?: string | null };
 
@@ -248,6 +250,8 @@ export type Done = { ok: boolean };
 
 export type Edit = { name?: string | null; logo?: string | null; icon?: unknown };
 
+export type EditQueuedReq = { text: string };
+
 export type Empty = Record<string, unknown>;
 
 export type EnableProjectGithubReq = { organization?: string | null };
@@ -346,7 +350,7 @@ export type Harness = { id: HarnessId; profile?: AgentProfile; label?: AgentLabe
 
 export type HarnessAuthState = "ready" | "needsLogin" | "unknown" | "unsupported";
 
-export type HarnessId = BuiltinHarness | `acp:${string}`;
+export type HarnessId = BuiltinHarness | `acp:${string}` | string;
 
 export type HarnessList = { harnesses: Harness[] };
 
@@ -452,7 +456,7 @@ export type MarkReadBody = { postId: number };
 
 export type MasterStatus = { running: boolean };
 
-export type Me = { avatarUrl: string | null };
+export type Me = { name: string | null; avatarUrl: string | null };
 
 export type MemberFailing = { cause: FailureCause | null; resetsAt: number | null };
 
@@ -474,7 +478,7 @@ export type MetricsRunReport = { report: RunMetrics; target: TrackioTarget };
 
 export type MilestoneNoted = { noted: boolean; why: string } | { noted: boolean };
 
-export type MilestoneRequest = { note: string };
+export type MilestoneRequest = { note: string; stop?: boolean };
 
 export type ModalBalance = { availableUsd: number; creditUsd: number; asOf: number; spentUsd: number; source: string; error?: string | null };
 
@@ -586,7 +590,9 @@ export type PendingProject = { name: string; path: string; proposal: string | nu
 
 export type PendingRun = { projectId: string; project?: string | null; experimentId: string; runId: string; sessionId?: string | null; name: string; backend?: string | null; afterQuit: AfterQuit };
 
-export type PendingWork = { agents: PendingAgent[]; runs: PendingRun[] };
+export type PendingSession = { kind: SessionKind; detail?: string | null; projectId?: string | null; project?: string | null };
+
+export type PendingWork = { agents: PendingAgent[]; runs: PendingRun[]; sessions?: PendingSession[] };
 
 export type PickedFolder = { path?: string | null };
 
@@ -688,7 +694,7 @@ export type QueueRetried = { ok: boolean; retried: boolean };
 
 export type QueueSteered = { ok: boolean; steered: boolean };
 
-export type QueuedMessage = { id: string; text: string; orx?: OrxSource | null; target?: { harness: HarnessId; profile: string | null; model: string | null } | null; planMode?: boolean | null; canSteer?: boolean; dispatchState: "queued" | "retrying" | "blocked" | "steering"; nextRetryAt?: number | null; error?: string | null };
+export type QueuedMessage = { id: string; text: string; orx?: OrxSource | null; images?: string[]; annotations?: string[]; target?: { harness: HarnessId; profile: string | null; model: string | null } | null; planMode?: boolean | null; canSteer?: boolean; canEdit?: boolean; dispatchState: "queued" | "retrying" | "blocked" | "steering"; nextRetryAt?: number | null; error?: string | null };
 
 export type RayPreflight = { reachable: boolean; address: string; rayVersion: string | null; error: string | null };
 
@@ -750,9 +756,13 @@ export type ResolvedPaperOutput = { paper: ResolvedPaper };
 
 export type RespondReq = { promptId: string; approve?: boolean; resumeMode?: string | null; answers?: string[]; note?: string | null; annotations?: TextAnnotation[]; env?: EnvAnswer[] };
 
-export type RestartReq = { stopAgents: boolean };
+export type RestartReq = { stopAgents: boolean; stopSessions?: boolean };
 
 export type Restarting = { restarting: boolean; version: string };
+
+export type ResumeChatReq = { model?: string | null; serviceTier?: string | null; permissionMode?: string | null; planMode?: boolean | null; reasoningLevel?: string | null };
+
+export type Resumed = { ok: boolean; turn?: SendMessageResult | null };
 
 export type ReviseRequest = { experimentId: string };
 
@@ -780,6 +790,8 @@ export type RunStatus = "submitting" | "starting" | "running" | "done" | "failed
 
 export type RunView = { run: ApiRun };
 
+export type SaveAcpKeyReq = { apiKey: string };
+
 export type SaveFileError = ErrorDetail;
 
 export type SaveInstructionsReq = { content: string; baseVersion: string };
@@ -791,6 +803,8 @@ export type SaveSshConfigReq = { content: string; previousContent: string };
 export type SaveSshDefaultReq = { host?: string | null };
 
 export type SaveSshSettingsReq = { host: string; container?: string | null; remoteRoot?: string | null; keepRemoteRuns?: boolean | null };
+
+export type SavedEnvVar = { envKey: string; projectId?: string | null };
 
 export type SavedLatexTemplate = { template: LatexTemplate };
 
@@ -818,13 +832,15 @@ export type SendChatReq = { text: string; clientTurnId?: string | null; model?: 
 
 export type SendMessageResult = { turnId: string; queued: boolean; existing: boolean };
 
-export type SendMode = "steer";
+export type SendMode = "steer" | "queue";
 
 export type SessionCurrentRun = { id: string; experimentId: string; status: RunStatus; commitSha?: string | null; resultMarkdown?: string | null; updatedAt: number; startedAt?: number | null; exitCode?: number | null; contact?: Contact | null; cancelling: boolean; cancelError?: string | null; cancelUnconfirmed?: number[] | null; waitingReason?: string | null; host?: string | null; cancelReason?: string | null; createdAt: number; endedAt?: number | null; logError?: string | null; projectId: string; backend?: Record<string, unknown> | null; command?: string | null; lostReason?: string | null; noticeError?: string | null; chatSessionId?: string | null; logCollection?: string | null; logCollectionError?: string | null; monitor?: unknown; outcome?: RunOutcome | null; cancelRequested: boolean };
 
 export type SessionExperimentRow = { experiment: LocalExperiment; projectName: string; currentRun: SessionCurrentRun | null };
 
 export type SessionExperiments = { experiments: SessionExperimentRow[] };
+
+export type SessionKind = "terminal" | "command" | "signIn" | "agentSetup" | "ssh" | "share" | "import" | "dataDirectoryMove";
 
 export type SessionPath = { id: string };
 
@@ -872,7 +888,7 @@ export type SetTelemetryReq = { enabled: boolean };
 
 export type SetTinkerKeyReq = { key: string };
 
-export type SetUiStateReq = { tourCompleted?: boolean | null; preferredAgent?: StoredAgentSelectionReq | null; workspace?: GlobalWorkspaceState | null; harnessFailover?: unknown; nestedDelegation?: boolean | null; delegateFullAccess?: boolean | null; opencodeFreeModels?: boolean | null; opencodeReviewModel?: string | null; favoriteModels?: string[] | null; hiddenModels?: string[] | null; hiddenAgents?: string[] | null; modelSectionOrder?: string[] | null; collapsedModelSections?: string[] | null; modelSightings?: unknown; runBanner?: string | null; runWatching?: boolean | null; statusForNewChats?: boolean | null; seenNudges?: string[] | null; machineIcon?: unknown; machineNames?: Record<string, string> | null };
+export type SetUiStateReq = { tourCompleted?: boolean | null; preferredAgent?: StoredAgentSelectionReq | null; workspace?: GlobalWorkspaceState | null; harnessFailover?: unknown; nestedDelegation?: boolean | null; delegateFullAccess?: boolean | null; opencodeFreeModels?: boolean | null; opencodeReviewModel?: string | null; favoriteModels?: string[] | null; hiddenModels?: string[] | null; hiddenAgents?: string[] | null; modelSectionOrder?: string[] | null; collapsedModelSections?: string[] | null; modelSightings?: unknown; runBanner?: string | null; runWatching?: boolean | null; statusForNewChats?: boolean | null; keepResearching?: boolean | null; seenNudges?: string[] | null; machineIcon?: unknown; machineNames?: Record<string, string> | null };
 
 export type SetUpdateChannelReq = { channel: ReleaseChannel };
 
@@ -890,7 +906,7 @@ export type SidebarCard = { sessionId: string; session?: SidebarSession | null; 
 
 export type SidebarCursor = { updatedAt: number; id: string };
 
-export type SidebarSession = { id: string; projectId: string; pendingProject: PendingProject | null; harness: HarnessId; profile: string | null; harnessName: string | null; harnessOptions: HarnessOptions | null; nativeConfiguration?: unknown; nativeModels: HarnessModel[] | null; title: string | null; titleSource: string | null; suggestedProjectName: string | null; model: string | null; serviceTier: string | null; permissionMode: string | null; planMode: boolean; reasoningLevel: string | null; archived: boolean; createdAt: number; updatedAt: number; busy: boolean; contextUsage?: ContextUsage | null; activeLeafId: string | null; sideParentSessionId: string | null; delegate: DelegateLink | null; swarmId: string | null; goal: string | null; limitTimerStopped: boolean | null; background: ChatBackground | null; awaitingInput: boolean; lastTurn: LastTurn | null; lastRun?: ApiRun | null };
+export type SidebarSession = { id: string; projectId: string; pendingProject: PendingProject | null; harness: HarnessId; profile: string | null; harnessName: string | null; harnessOptions: HarnessOptions | null; nativeConfiguration?: unknown; nativeModels: HarnessModel[] | null; title: string | null; titleSource: string | null; suggestedProjectName: string | null; model: string | null; serviceTier: string | null; permissionMode: string | null; planMode: boolean; reasoningLevel: string | null; archived: boolean; createdAt: number; updatedAt: number; busy: boolean; paused?: boolean; contextUsage?: ContextUsage | null; activeLeafId: string | null; sideParentSessionId: string | null; delegate: DelegateLink | null; swarmId: string | null; goal: string | null; limitTimerStopped: boolean | null; researching?: boolean | null; background: ChatBackground | null; awaitingInput: boolean; lastTurn: LastTurn | null; lastRun?: ApiRun | null };
 
 export type SidebarTotals = { active: number; archived: number };
 
@@ -1062,7 +1078,7 @@ export type UiEvent = { event: "resync.required"; data: Record<string, unknown> 
 
 export type UiEventReq = { name: string; choice?: string | null; step?: string | null; kind?: string | null; experiment?: string | null; slot?: number | null; surface?: string | null; action?: string | null; model?: string | null; harness?: string | null; section?: string | null; new?: boolean | null; free?: boolean | null; pane?: string | null; announcement?: string | null };
 
-export type UiState = { onboardingCompleted: boolean; tourCompleted: boolean; preferredAgent: StoredAgentSelection | null; workspace?: GlobalWorkspaceState | null; nestedDelegation: boolean; opencodeFreeModels: boolean; opencodeReviewModel: string | null; favoriteModels: string[]; hiddenModels: string[]; hiddenAgents: string[]; modelSectionOrder: string[]; collapsedModelSections: string[]; modelSightings?: unknown; runBanner: RunBannerLevel; runWatching: boolean; seenNudges: string[]; createdAt?: number | null; statusForNewChats: boolean; machineIcon?: AgentIcon | null; machineNames: Record<string, string>; harnessFailover: FailoverJson; delegateFullAccess: boolean };
+export type UiState = { onboardingCompleted: boolean; tourCompleted: boolean; preferredAgent: StoredAgentSelection | null; workspace?: GlobalWorkspaceState | null; nestedDelegation: boolean; opencodeFreeModels: boolean; opencodeReviewModel: string | null; favoriteModels: string[]; hiddenModels: string[]; hiddenAgents: string[]; modelSectionOrder: string[]; collapsedModelSections: string[]; modelSightings?: unknown; runBanner: RunBannerLevel; runWatching: boolean; seenNudges: string[]; createdAt?: number | null; statusForNewChats: boolean; keepResearching: boolean; machineIcon?: AgentIcon | null; machineNames: Record<string, string>; harnessFailover: FailoverJson; delegateFullAccess: boolean };
 
 export type UiStateProject = { id: string };
 
@@ -1104,7 +1120,7 @@ export type WakeOutcome = "cancelled" | "scheduled" | "queued" | "delivered";
 
 export type WireMessage = { id: string; role: string; parts: WirePart[]; createdAt: number; completedAt?: number | null; parentId?: string | null };
 
-export type WirePart = { id: string; type: string; text?: string | null; phase?: MessagePhase | null; tool?: string | null; state?: WireToolState | null; prompt?: WirePrompt | null; children?: WirePart[]; orx?: OrxSource | null };
+export type WirePart = { id: string; type: string; text?: string | null; phase?: MessagePhase | null; tool?: string | null; state?: WireToolState | null; prompt?: WirePrompt | null; children?: WirePart[]; orx?: OrxSource | null; sentAt?: number | null };
 
 export type WirePrompt = { nativeChoices?: NativePermissionChoice[]; kind: string; resolved?: boolean; plan?: string | null; synthesized?: boolean; tool?: string | null; toolInput?: unknown; question?: string | null; header?: string | null; options?: WireQuestionOption[]; multiSelect?: boolean; planExit?: boolean; nativeId?: string | null; answers?: string[]; approved?: boolean | null; note?: string | null; annotations?: TextAnnotation[]; answeredBy?: string | null; variables?: EnvRequestVar[]; instructions?: string | null; instructionsVersion?: string | null; diff?: string | null; swarmSetup?: unknown; rule?: string | null; deniedBy?: string | null };
 
@@ -1119,6 +1135,8 @@ export type WorkingTree = { branch?: string | null; experimentId?: string | null
 export type WorkspaceState = { version: number; lastTaskId?: string | null; lastLocation?: string | null; tasks: Record<string, TaskWorkspace> };
 
 export type WorktreeChanges = { exists: true; branch?: string | null; baselineBranch: string; baseSha: string; files: ChangedFile[]; diff: DiffView };
+
+export type WriteArtifactFileReq = { path: string; content: string; expectedVersion?: string | null };
 
 export type WriteProjectFileReq = { path: string; content: string; sessionId?: string | null; expectedVersion?: string | null };
 
@@ -1156,6 +1174,12 @@ export interface Commands {
   "agentProfiles.setKey": {
     params: EntryPath;
     input: SetAgentProfileKeyReq;
+    output: OkReply;
+    error: ApiError;
+  };
+  "agentProfiles.setKeyFromEnv": {
+    params: EntryPath;
+    input: SavedEnvVar;
     output: OkReply;
     error: ApiError;
   };
@@ -1230,6 +1254,12 @@ export interface Commands {
     input: ArtifactRevealReq;
     output: Done;
     error: ApiError;
+  };
+  "artifacts.write": {
+    params: ProjectIdPath;
+    input: WriteArtifactFileReq;
+    output: SavedProjectFile;
+    error: SaveFileError;
   };
   "chat.milestone": {
     params: SessionPath;
@@ -1363,6 +1393,12 @@ export interface Commands {
     output: QueueRemoved;
     error: ApiError;
   };
+  "chats.queue.edit": {
+    params: QueueItemPath;
+    input: EditQueuedReq;
+    output: OkReply;
+    error: ApiError;
+  };
   "chats.queue.retry": {
     params: QueueItemPath;
     input: null;
@@ -1423,6 +1459,12 @@ export interface Commands {
     output: OkReply;
     error: ApiError;
   };
+  "chats.resume": {
+    params: SessionPath;
+    input: ResumeChatReq;
+    output: Resumed;
+    error: ApiError;
+  };
   "chats.selectBranch": {
     params: SessionPath;
     input: SelectBranchReq;
@@ -1461,6 +1503,12 @@ export interface Commands {
   };
   "chats.stopBackground": {
     params: BackgroundTaskPath;
+    input: null;
+    output: OkReply;
+    error: ApiError;
+  };
+  "chats.stopResearch": {
+    params: SessionPath;
     input: null;
     output: OkReply;
     error: ApiError;
@@ -1705,6 +1753,12 @@ export interface Commands {
     output: Preset[];
     error: ApiError;
   };
+  "harnesses.acp.saveKey": {
+    params: EntryPath;
+    input: SaveAcpKeyReq;
+    output: OkReply;
+    error: ApiError;
+  };
   "harnesses.acp.test": {
     params: null;
     input: AcpHarnessInput;
@@ -1852,6 +1906,12 @@ export interface Commands {
   "opencode.providers.add": {
     params: null;
     input: AddProvider;
+    output: CreatedId;
+    error: OpenCodeError;
+  };
+  "opencode.providers.addFromEnv": {
+    params: null;
+    input: AddProviderFromEnvReq;
     output: CreatedId;
     error: OpenCodeError;
   };
@@ -2898,6 +2958,7 @@ export const commands = {
   "agentProfiles.create": { method: "POST", path: "/api/agent-profiles" },
   "agentProfiles.delete": { method: "DELETE", path: "/api/agent-profiles/{id}" },
   "agentProfiles.setKey": { method: "PUT", path: "/api/agent-profiles/{id}/key" },
+  "agentProfiles.setKeyFromEnv": { method: "PUT", path: "/api/agent-profiles/{id}/key/from-env" },
   "agents.edit": { method: "PATCH", path: "/api/agents/{key}" },
   "alphaxiv.folders": { method: "GET", path: "/api/alphaxiv/folders" },
   "alphaxiv.me": { method: "GET", path: "/api/alphaxiv/me" },
@@ -2910,6 +2971,7 @@ export const commands = {
   "artifacts.list": { method: "GET", path: "/api/projects/{id}/files" },
   "artifacts.manage": { method: "PATCH", path: "/api/projects/{id}/files" },
   "artifacts.reveal": { method: "POST", path: "/api/projects/{id}/files/reveal" },
+  "artifacts.write": { method: "PUT", path: "/api/projects/{id}/files" },
   "chat.milestone": { method: "POST", path: "/api/chat/sessions/{id}/milestone" },
   "chats.activeRuns": { method: "GET", path: "/api/chat/active-runs" },
   "chats.cancelProjectMove": { method: "DELETE", path: "/api/chat/sessions/{id}/project" },
@@ -2932,6 +2994,7 @@ export const commands = {
   "chats.native.list": { method: "GET", path: "/api/chat/native-sessions" },
   "chats.openSide": { method: "POST", path: "/api/chat/sessions/{id}/side" },
   "chats.queue.cancel": { method: "DELETE", path: "/api/chat/sessions/{id}/queue/{itemId}" },
+  "chats.queue.edit": { method: "PATCH", path: "/api/chat/sessions/{id}/queue/{itemId}" },
   "chats.queue.retry": { method: "POST", path: "/api/chat/sessions/{id}/queue/{itemId}" },
   "chats.queue.steer": { method: "POST", path: "/api/chat/sessions/{id}/queue/{itemId}/steer" },
   "chats.recoverTurn": { method: "POST", path: "/api/chat/sessions/{id}/turns/{turnId}/recover" },
@@ -2942,6 +3005,7 @@ export const commands = {
   "chats.report.setEnabled": { method: "POST", path: "/api/chat/sessions/{id}/report/enabled" },
   "chats.report.setModel": { method: "POST", path: "/api/chat/sessions/{id}/report/model" },
   "chats.respond": { method: "POST", path: "/api/chat/sessions/{id}/respond" },
+  "chats.resume": { method: "POST", path: "/api/chat/sessions/{id}/resume" },
   "chats.selectBranch": { method: "POST", path: "/api/chat/sessions/{id}/branch" },
   "chats.send": { method: "POST", path: "/api/chat/sessions/{id}/message" },
   "chats.setLimitTimer": { method: "POST", path: "/api/chat/sessions/{id}/limit-timer" },
@@ -2949,6 +3013,7 @@ export const commands = {
   "chats.shownRuns": { method: "GET", path: "/api/chat/shown-runs" },
   "chats.stopAndArchive": { method: "POST", path: "/api/chat/sessions/{id}/stop-and-archive" },
   "chats.stopBackground": { method: "POST", path: "/api/chat/sessions/{id}/background/{task}/stop" },
+  "chats.stopResearch": { method: "POST", path: "/api/chat/sessions/{id}/stop-research" },
   "chats.subagent": { method: "GET", path: "/api/chat/sessions/{id}/subagent" },
   "chats.submission": { method: "GET", path: "/api/chat/sessions/{id}/submissions/{client_id}" },
   "chats.swarm": { method: "GET", path: "/api/chat/sessions/{id}/swarm" },
@@ -2989,6 +3054,7 @@ export const commands = {
   "harnesses.acp.delete": { method: "DELETE", path: "/api/harnesses/acp/{id}" },
   "harnesses.acp.list": { method: "GET", path: "/api/harnesses/acp" },
   "harnesses.acp.presets": { method: "GET", path: "/api/harnesses/acp/presets" },
+  "harnesses.acp.saveKey": { method: "PUT", path: "/api/harnesses/acp/{id}/key" },
   "harnesses.acp.test": { method: "POST", path: "/api/harnesses/acp/test" },
   "harnesses.acp.update": { method: "PUT", path: "/api/harnesses/acp/{id}" },
   "harnesses.claude.allowRootFullAccess": { method: "POST", path: "/api/harnesses/claude-code/root-full-access" },
@@ -3014,6 +3080,7 @@ export const commands = {
   "opencode.foundProviders.remove": { method: "DELETE", path: "/api/opencode/found-providers/{id}" },
   "opencode.integrations": { method: "GET", path: "/api/opencode/integrations" },
   "opencode.providers.add": { method: "POST", path: "/api/opencode/providers" },
+  "opencode.providers.addFromEnv": { method: "POST", path: "/api/opencode/providers/from-env" },
   "opencode.providers.list": { method: "GET", path: "/api/opencode/providers" },
   "opencode.providers.remove": { method: "DELETE", path: "/api/opencode/providers/{id}" },
   "opencode.providers.replaceKey": { method: "PUT", path: "/api/opencode/providers/{id}/key" },

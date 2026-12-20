@@ -89,11 +89,11 @@ pub async fn run(args: crate::ExpArgs) -> Result<()> {
             run,
             json,
         } => {
-            turns::targets::record_chat_target("experiments", &exp_id);
+            turns::transcript::record_chat_target("experiments", &exp_id);
             status(&exp_id, scheduler, run.as_deref(), json).await
         }
         ExpCommand::Desc { exp_id, set, stdin } => {
-            turns::targets::record_chat_target("experiments", &exp_id);
+            turns::transcript::record_chat_target("experiments", &exp_id);
             desc(&exp_id, set, stdin).await
         }
         ExpCommand::Cancel {
@@ -119,7 +119,7 @@ pub async fn run(args: crate::ExpArgs) -> Result<()> {
 }
 
 async fn launch(mut args: crate::ExpRunArgs) -> Result<()> {
-    let in_chat = system::session::launching_chat_session().is_some();
+    let in_chat = system::shell_env::launching_chat_session().is_some();
     args.agent_origin = crate::agent_origin();
     args.caller_config_dir = Some(crate::commands::up::absolute_config_dir());
     args.caller_python_overrides = compute::jobs::caller_python_overrides();
@@ -170,13 +170,23 @@ async fn launch(mut args: crate::ExpRunArgs) -> Result<()> {
     println!("\u{2713} Run {} submitted ({}).", run.id, run.status);
     println!(
         "{}",
-        system::invocation::follow_up(&run.experiment_id, &run.id, in_chat)
+        system::shell_env::follow_up(&run.experiment_id, &run.id, in_chat)
     );
     if launched.backend != "openresearch" {
-        account::telemetry::capture_experiment_started("run", true, Some(&launched.backend));
+        account::telemetry::capture(account::telemetry::Event::ExperimentStarted {
+            kind: "run",
+            local: true,
+            target: Some(&launched.backend),
+        });
         if let Some(label) = launched.demo_run_label {
-            account::telemetry::capture_demo_experiment_started("run", &label);
-            account::telemetry::capture_first_action("demo", "run_experiment");
+            account::telemetry::capture(account::telemetry::Event::DemoExperimentStarted {
+                kind: "run",
+                experiment: &label,
+            });
+            account::telemetry::capture(account::telemetry::Event::FirstAction {
+                surface: "demo",
+                action: "run_experiment",
+            });
         }
     }
     Ok(())
@@ -357,7 +367,7 @@ async fn status(exp_id: &str, scheduler: bool, run_id: Option<&str>, json: bool)
     }
     for row in rows.iter().skip(1) {
         let run = &row.run;
-        if matches!(run.contact, Some(store::Contact::Stopping { .. }))
+        if matches!(run.contact, Some(compute::Contact::Stopping { .. }))
             || run.cancel_unconfirmed.is_some()
         {
             println!("  run {}: {}", run.id, run.display_status());
@@ -403,7 +413,7 @@ async fn cancel(exp_id: Option<String>, run: Option<String>, reason: Option<Stri
     let in_flight: Vec<&str> = listing
         .runs
         .iter()
-        .filter(|run| !store::is_terminal_status(&run.status))
+        .filter(|run| !runs::is_terminal_status(&run.status))
         .map(|run| run.id.as_str())
         .collect();
     if in_flight.is_empty() {
@@ -802,7 +812,7 @@ fn checked(report: &serde_json::Value) -> String {
         ));
         return lines.join("\n");
     }
-    let active = !store::is_terminal_status(status);
+    let active = !runs::is_terminal_status(status);
     for block in report["tree"]["blocks"].as_array().into_iter().flatten() {
         if let Some(glob) = block["media"].as_str() {
             let last = block["last"].as_u64().unwrap_or_default() as usize;

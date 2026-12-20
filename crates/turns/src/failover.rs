@@ -6,12 +6,14 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::ctx::{TurnCtx, TurnOverrides};
+use crate::db::TurnsDb;
 use crate::slot::TurnState;
 use crate::steer::{SteerReceiver, TurnSettings};
-use crate::{sink, TurnEvent, Turns};
+use crate::{sink, Turns};
 use agents::accounts;
-use agents::api::{DeliveryState, WirePart};
-use agents::{CarriedPermission, TurnFailure, TurnResult};
+use agents::contract::DeliveryState;
+use agents::transcript::WirePart;
+use agents::{CarriedPermission, Harness, TurnFailure, TurnResult};
 use store::Store;
 
 /// Where a turn that stopped on a usage limit continues.
@@ -42,13 +44,15 @@ pub async fn run_harness_turn(ctx: &mut TurnCtx) -> TurnResult {
             delivery: DeliveryState::NotSent,
         });
     }
-    match sink::session_harness(&ctx.harness, &ctx.session_id) {
+    match sink::session_harness(ctx.host.owners.chats, &ctx.harness, &ctx.session_id) {
         Some(harness) => {
             // Last line of defence for paths that skip `send_message_showing`
             // (recovery, queued and stored turns): never pass a model to a
             // harness that cannot serve it.
             if let Some(model) = ctx.model.as_deref() {
-                if let Err(mismatch) = agents::check_model_for_harness(&ctx.harness, model) {
+                if let Err(mismatch) =
+                    agents::check_model_for_harness(&ctx.harness.to_string(), model)
+                {
                     return Err(TurnFailure {
                         kind: "model_harness_mismatch",
                         message: mismatch.to_string(),
@@ -60,7 +64,7 @@ pub async fn run_harness_turn(ctx: &mut TurnCtx) -> TurnResult {
         }
         None => Err(TurnFailure {
             kind: "unknown_harness",
-            message: format!("unknown agent: {}", ctx.harness),
+            message: agents::unknown_agent(&ctx.harness).to_string(),
             delivery: DeliveryState::Rejected,
         }),
     }
@@ -75,7 +79,7 @@ pub async fn run_with_failover(ctx: &mut TurnCtx) -> TurnResult {
     ctx.select_account();
     let mut result = run_harness_turn(ctx).await;
     ctx.record_account_attempt(&result);
-    let mut tried = vec![ctx.harness.clone()];
+    let mut tried = vec![ctx.harness.to_string()];
     let mut tried_accounts = Vec::new();
     while let Some(step) = ctx
         .host
@@ -121,10 +125,11 @@ impl Turns {
         if !agents::is_usage_limit_failure(kind, message) {
             return None;
         }
+        let harness = ctx.harness.to_string();
         // Another account of the same harness keeps the chat where it is.
         if let Some(account) = ctx.account.clone() {
-            accounts::record_limit(&ctx.harness, &account, ctx.model.as_deref(), message);
-            let pool = accounts::pool_for(&ctx.harness, ctx.model.as_deref()).to_string();
+            accounts::record_limit(&harness, &account, ctx.model.as_deref(), message);
+            let pool = accounts::pool_for(&harness, ctx.model.as_deref()).to_string();
             tried_accounts.push((pool.clone(), account.clone()));
             if !self.owns_turn(&ctx.session_id, &ctx.turn_id).await {
                 return None;
@@ -134,8 +139,7 @@ impl Turns {
                 .filter(|(tried_pool, _)| *tried_pool == pool)
                 .map(|(_, id)| id.clone())
                 .collect();
-            if let Some(next) =
-                accounts::next_account(&ctx.harness, ctx.model.as_deref(), &tried_here)
+            if let Some(next) = accounts::next_account(&harness, ctx.model.as_deref(), &tried_here)
             {
                 return Some(FailoverStep::Account {
                     account: next,
@@ -144,7 +148,7 @@ impl Turns {
                 });
             }
         }
-        let stored = match Store::open().and_then(|store| store.ui_state()) {
+        let stored = match Store::open().and_then(|store| account::ui_state(&store)) {
             Ok(state) => state.harness_failover,
             Err(error) => {
                 eprintln!(
@@ -157,10 +161,10 @@ impl Turns {
         let policy = agents::HarnessFailover::from_value(&stored.0);
         // Then a model in another of the harness's quota pools (Antigravity's
         // Gemini models and its Claude/GPT models are metered apart).
-        if policy.enabled && accounts::pools(&ctx.harness).len() > 1 {
+        if policy.enabled && accounts::pools(&harness).len() > 1 {
             let info = tokio::time::timeout(
                 FAILOVER_DETECT_TIMEOUT,
-                agents::detect_harness(&ctx.harness),
+                agents::detect(&ctx.harness, agents::Depth::Full),
             )
             .await
             .ok()
@@ -171,7 +175,7 @@ impl Turns {
                     .clone()
                     .unwrap_or_else(|| accounts::DEFAULT.to_string());
                 if let Some((model, account)) = accounts::other_pool_model(
-                    &ctx.harness,
+                    &harness,
                     ctx.model.as_deref(),
                     &current,
                     &info.models,
@@ -185,22 +189,25 @@ impl Turns {
                 }
             }
         }
-        for id in policy.candidates(&ctx.harness, tried) {
+        for id in policy.candidates(&harness, tried) {
             if !self.owns_turn(&ctx.session_id, &ctx.turn_id).await {
                 return None;
             }
             tried.push(id.clone());
             // A harness that cannot run as narrowly as this chat is not a fallback.
             let Some(permission) =
-                agents::carry_permission(&ctx.harness, ctx.permission_mode, ctx.plan_mode, &id)
+                agents::carry_permission(&harness, ctx.permission_mode, ctx.plan_mode, &id)
             else {
                 continue;
             };
-            let ready = tokio::time::timeout(FAILOVER_DETECT_TIMEOUT, agents::detect_harness(&id))
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|info| info.agent_ready);
+            let ready = tokio::time::timeout(
+                FAILOVER_DETECT_TIMEOUT,
+                agents::detect(&Harness::stored(&id), agents::Depth::Full),
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|info| info.agent_ready);
             if ready {
                 return Some(FailoverStep::Harness(id, message.to_string(), permission));
             }
@@ -213,7 +220,7 @@ impl Turns {
     /// it (queueing what was sent) if the reverse, and match sends against the
     /// settings the turn now runs under.
     fn refresh_steering(self: Arc<Self>, ctx: &mut TurnCtx) {
-        if !agents::supports_steering(&ctx.harness) {
+        if !agents::spec(&ctx.harness).is_some_and(|spec| spec.caps.steering) {
             // Dropping the receiver runs every steer it never delivered as a queued message.
             drop(ctx.steering.take());
             return;
@@ -316,12 +323,13 @@ impl TurnCtx {
     /// Run this turn on the account with the most quota left for its model,
     /// staying on the chat's last account while that one has room.
     pub fn select_account(&mut self) {
-        if !accounts::supports_accounts(&self.harness) {
+        let harness = self.harness.to_string();
+        if !accounts::supports_accounts(&harness) {
             self.account = None;
             return;
         }
         let sticky = Store::open()
-            .and_then(|store| store.chat_session_account(&self.session_id, &self.harness))
+            .and_then(|store| store.chat_session_account(&self.session_id, &harness))
             .unwrap_or_else(|error| {
                 eprintln!(
                     "orx up: could not read chat {}'s account: {error:#}",
@@ -329,8 +337,8 @@ impl TurnCtx {
                 );
                 None
             })
-            .filter(|id| accounts::find(&self.harness, id).is_some());
-        let chosen = accounts::choose(&self.harness, self.model.as_deref(), sticky.as_deref())
+            .filter(|id| accounts::find(&harness, id).is_some());
+        let chosen = accounts::choose(&harness, self.model.as_deref(), sticky.as_deref())
             .or_else(|| sticky.clone())
             .unwrap_or_else(|| accounts::DEFAULT.to_string());
         let previous = sticky.unwrap_or_else(|| accounts::DEFAULT.to_string());
@@ -338,7 +346,7 @@ impl TurnCtx {
     }
 
     fn adopt_account(&mut self, account: &str, previous: &str) {
-        if self.harness == "antigravity"
+        if self.harness == Harness::Antigravity
             && account != previous
             && self.native_session_id.take().is_some()
         {
@@ -354,7 +362,7 @@ impl TurnCtx {
         }
         self.account = Some(account.to_string());
         if let Err(error) = Store::open().and_then(|store| {
-            store.set_chat_session_account(&self.session_id, &self.harness, account)
+            store.set_chat_session_account(&self.session_id, &self.harness.to_string(), account)
         }) {
             eprintln!(
                 "orx up: could not save chat {}'s account: {error:#}",
@@ -370,7 +378,7 @@ impl TurnCtx {
         };
         let failed = self.terminal_error.is_some() || result.is_err();
         accounts::record_turn(
-            &self.harness,
+            &self.harness.to_string(),
             account,
             self.model.as_deref(),
             &self.usage_execution_id,
@@ -379,14 +387,13 @@ impl TurnCtx {
     }
 
     fn emit_session(&self, store: &Store) {
-        if let Ok(Some(session)) = store.get_chat_session(&self.session_id) {
-            self.host.emit(TurnEvent::ChatSession {
-                session: Box::new(
-                    self.host
-                        .observer()
-                        .session_json(Some(store), &session, true),
-                ),
-            });
+        if let Ok(Some(session)) = self
+            .host
+            .owners
+            .chats
+            .get_chat_session(store, &self.session_id)
+        {
+            self.host.observer().session_view(Some(store), &session)(true);
         }
     }
 
@@ -400,8 +407,7 @@ impl TurnCtx {
         reason: &str,
         base_text: &str,
     ) {
-        let harness_name = agents::chat_harness(&self.harness)
-            .map_or_else(|| self.harness.clone(), |h| h.name().to_string());
+        let harness_name = harness_name(&self.harness);
         let from = self
             .account
             .clone()
@@ -437,7 +443,7 @@ impl TurnCtx {
             if let Err(error) = store
                 .as_ref()
                 .map_err(|error| system::error::anyhow!("{error:#}"))
-                .and_then(|store| store.set_chat_session_model(&self.session_id, Some(&model)))
+                .and_then(|store| store.set_fork_session_model(&self.session_id, Some(&model)))
             {
                 eprintln!(
                     "orx up: could not save chat {}'s model: {error:#}",
@@ -448,9 +454,11 @@ impl TurnCtx {
         self.text = base_text.to_string();
         self.adopt_account(account, &from);
         if let Ok(store) = store.as_ref() {
-            if let Err(error) =
-                store.begin_usage_execution(&self.usage_execution_id, &self.turn_id, &self.harness)
-            {
+            if let Err(error) = TurnsDb(store).begin_usage_execution(
+                &self.usage_execution_id,
+                &self.turn_id,
+                &self.harness,
+            ) {
                 eprintln!(
                     "orx up: could not record usage for chat {}: {error:#}",
                     self.session_id
@@ -458,10 +466,6 @@ impl TurnCtx {
             }
             self.emit_session(store);
         }
-        account::telemetry::capture(
-            "chat_account_failover",
-            json!({ "harness": self.harness, "model_switch": switching_model }),
-        );
     }
 
     /// Continue this turn on `to` after the current harness stopped on a usage
@@ -475,21 +479,26 @@ impl TurnCtx {
         permission: CarriedPermission,
         base_text: &str,
     ) {
-        let from = std::mem::replace(&mut self.harness, to.to_string());
-        let name = |id: &str| {
-            agents::chat_harness(id).map_or_else(|| id.to_string(), |h| h.name().to_string())
-        };
-        let (from_name, to_name) = (name(&from), name(to));
-        let command_plan = agents::supports_command_plan(to);
+        let to_harness = Harness::stored(to);
+        let from = std::mem::replace(&mut self.harness, to_harness.clone()).to_string();
+        let (from_name, to_name) = (
+            harness_name(&Harness::stored(&from)),
+            harness_name(&to_harness),
+        );
+        let options = agents::harness_options(&to_harness);
+        let command_plan = options.as_ref().is_some_and(|options| {
+            options.plan_activation == Some(agents::PlanActivation::Command)
+        });
         let permission_id = permission.permission_id.clone();
         self.permission_mode = permission_id
             .as_deref()
-            .and_then(|id| agents::permission_mode_for(to, id));
+            .zip(options.as_ref())
+            .and_then(|(id, options)| options.permission_mode(id));
         self.plan_mode = permission.plan_mode;
         self.plan_reset_pending = false;
         self.native_session_id = None;
         self.model = None;
-        self.reset_codex_model = false;
+        self.reset_native_model = false;
         self.service_tier = None;
         self.reasoning_level = None;
         self.context_usage = None;
@@ -509,7 +518,10 @@ impl TurnCtx {
         let prior = self
             .host
             .observer()
-            .context_snapshot(&self.session_id, &self.turn_id)
+            .transcript(crate::Transcript::Recovery {
+                session_id: &self.session_id,
+                current_turn_id: &self.turn_id,
+            })
             .unwrap_or_else(|error| {
                 eprintln!(
                     "orx up: could not snapshot chat {} for the failover: {error:#}",
@@ -540,10 +552,14 @@ impl TurnCtx {
                             plan_mode: command_plan.then_some(self.plan_mode),
                             ..TurnOverrides::default()
                         })?;
-                        store.set_chat_turn_settings(&self.turn_id, &settings)
+                        crate::db::set_chat_turn_settings(&store, &self.turn_id, &settings)
                     })
                     .and_then(|_| {
-                        store.begin_usage_execution(&self.usage_execution_id, &self.turn_id, to)
+                        TurnsDb(&store).begin_usage_execution(
+                            &self.usage_execution_id,
+                            &self.turn_id,
+                            &to_harness,
+                        )
                     });
                 if let Err(error) = saved {
                     eprintln!(
@@ -561,6 +577,9 @@ impl TurnCtx {
                 self.session_id
             ),
         }
-        account::telemetry::capture("chat_harness_failover", json!({ "from": from, "to": to }));
     }
+}
+
+fn harness_name(harness: &Harness) -> String {
+    agents::spec(harness).map_or_else(|| harness.to_string(), |spec| spec.name.to_string())
 }

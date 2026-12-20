@@ -43,7 +43,7 @@ impl Delivered {
         let Some(native) = session.native_session_id.as_deref() else {
             return Self::none();
         };
-        let Ok(messages) = store.list_chat_messages(&session.id) else {
+        let Ok(messages) = crate::Turns::messages(store, &session.id) else {
             return Self::none();
         };
         let mut assistants = Vec::new();

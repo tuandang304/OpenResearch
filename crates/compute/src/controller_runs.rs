@@ -7,14 +7,16 @@
 //! stored intent alone can start the run again. The controller's output is the
 //! run's log and its exit code the run's.
 
+use crate::fork_store::ForkStore as _;
 use std::path::Path;
 
 use serde_json::{json, Value};
 
 use crate::SourceSnapshot;
-use remote::ssh::sh_quote;
-use store::{LaunchSpec, Store, StoredRun};
+use crate::{LaunchSpec, StoredRun};
+use store::Store;
 use system::error::{anyhow, Result};
+use system::process::sh_quote;
 
 /// A `run.sh` that writes `files` (paths relative to the run dir) and runs
 /// `then`. `printf` is a bash builtin, so no file is too long for argv.
@@ -54,7 +56,7 @@ fn spec(kind: &str, target: Option<String>, run_sh: String, extra: Value) -> Lau
     }
 }
 
-fn timeout(args: &crate::api::RunSpec, default: u64) -> Result<u64> {
+fn timeout(args: &crate::backend::RunSpec, default: u64) -> Result<u64> {
     match args.timeout.as_deref() {
         Some(timeout) => crate::jobs::huggingface::parse_timeout(timeout),
         None => Ok(default),
@@ -65,7 +67,7 @@ fn timeout(args: &crate::api::RunSpec, default: u64) -> Result<u64> {
 /// its own environment at launch. Called while preparing, before the run is in
 /// the store, so it reads them for the run the submission is about to insert.
 fn forwarded_env_keys(
-    args: &crate::api::RunSpec,
+    args: &crate::backend::RunSpec,
     source: &SourceSnapshot,
     run_id: &str,
 ) -> Result<Vec<String>> {
@@ -89,7 +91,7 @@ fn forwarded_env_keys(
         cancel_reason: None,
         chat_session_id: None,
     };
-    let mut keys: Vec<String> = crate::launch_env(&run)?.into_keys().collect();
+    let mut keys: Vec<String> = crate::fork_store::run_env(&run)?.into_keys().collect();
     keys.sort();
     keys.dedup();
     Ok(keys)
@@ -98,7 +100,7 @@ fn forwarded_env_keys(
 /// Synced secrets and the Hugging Face token: what a Kaggle kernel cannot be
 /// given, since its source is stored on Kaggle.
 fn synced_secret_keys() -> Vec<String> {
-    let mut keys: Vec<String> = system::synced_env::list_synced_env()
+    let mut keys: Vec<String> = system::shell_env::list_synced_env()
         .into_iter()
         .map(|(key, _)| key)
         .collect();
@@ -111,7 +113,7 @@ fn synced_secret_keys() -> Vec<String> {
 }
 
 pub async fn colab_launch_spec(
-    args: &crate::api::RunSpec,
+    args: &crate::backend::RunSpec,
     source: &SourceSnapshot,
     run_id: &str,
     command: &str,
@@ -160,7 +162,7 @@ pub async fn colab_launch_spec(
 }
 
 pub async fn kaggle_launch_spec(
-    args: &crate::api::RunSpec,
+    args: &crate::backend::RunSpec,
     source: &SourceSnapshot,
     run_id: &str,
     command: &str,
@@ -194,7 +196,7 @@ pub async fn kaggle_launch_spec(
         timeout_secs,
         skipped_env: synced_secret_keys(),
     })?;
-    let archive = sh_quote(&system::bash::bash_path(&source.path));
+    let archive = sh_quote(&system::process::bash_path(&source.path));
     let copy = sh_quote(&crate::jobs::kaggle::archive_path());
     let run_sh = materialize(
         &files,
@@ -217,7 +219,7 @@ pub async fn kaggle_launch_spec(
 }
 
 pub async fn gcp_launch_spec(
-    args: &crate::api::RunSpec,
+    args: &crate::backend::RunSpec,
     source: &SourceSnapshot,
     run_id: &str,
     command: &str,
@@ -236,7 +238,7 @@ pub async fn gcp_launch_spec(
         &files,
         &format!(
             "exec {} gcp-run {}",
-            sh_quote(&system::bash::bash_path(&orx)),
+            sh_quote(&system::process::bash_path(&orx)),
             sh_quote(crate::prepare::gcp::CONTROLLER_FILE)
         ),
     );
@@ -259,5 +261,5 @@ pub fn run_backend(store: &Store, run: &StoredRun) -> Option<Value> {
         .flatten()
         .filter(|_| crate::handle::is_engine_row(run))
         .and_then(|state| state.launch);
-    Some(store::public_backend(&run.backend_json, launch.as_ref()))
+    Some(crate::public_backend(&run.backend_json, launch.as_ref()))
 }

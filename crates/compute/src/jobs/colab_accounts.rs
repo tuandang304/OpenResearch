@@ -18,6 +18,7 @@
 //! A paused account is never picked by `@auto` or for runs without an
 //! account; naming it explicitly still works.
 
+use crate::fork_store::ForkStore as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -60,7 +61,7 @@ pub fn valid_account_id(id: &str) -> bool {
 // --- folders -------------------------------------------------------------------
 
 fn root() -> PathBuf {
-    system::data_dir::data_dir().join("colab")
+    system::paths::data_dir().join("colab")
 }
 
 fn accounts_file() -> PathBuf {
@@ -135,7 +136,7 @@ fn keyring_backend_dir() -> Result<PathBuf> {
     create_private_dir(&dir)?;
     let file = dir.join("orx_colab_keyring.py");
     if std::fs::read_to_string(&file).ok().as_deref() != Some(KEYRING_BACKEND) {
-        system::atomic_write_with_mode(&file, KEYRING_BACKEND.as_bytes(), Some(0o600))
+        system::paths::atomic_write_with_mode(&file, KEYRING_BACKEND.as_bytes(), Some(0o600))
             .with_context(|| format!("Could not write {}", file.display()))?;
     }
     Ok(dir)
@@ -143,7 +144,7 @@ fn keyring_backend_dir() -> Result<PathBuf> {
 
 /// The user's real home, where the CLI keeps its own sign-in.
 pub fn cli_home() -> Option<PathBuf> {
-    system::config::home_dir()
+    system::paths::home_dir()
 }
 
 /// The CLI's own sign-in, if it has one.
@@ -213,7 +214,7 @@ pub fn load_accounts() -> AccountsFile {
 fn save_accounts(file: &AccountsFile) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(file)?;
     create_private_dir(&root())?;
-    system::atomic_write_with_mode(&accounts_file(), &bytes, Some(0o600))?;
+    system::paths::atomic_write_with_mode(&accounts_file(), &bytes, Some(0o600))?;
     Ok(())
 }
 
@@ -408,7 +409,7 @@ fn live_runs() -> HashMap<String, String> {
         return HashMap::new();
     };
     runs.into_iter()
-        .filter(|run| !store::is_terminal_status(&run.status))
+        .filter(|run| !crate::Phase::parse(&run.status).is_some_and(crate::Phase::is_terminal))
         .filter_map(|run| {
             let backend = crate::controller_runs::run_backend(&store, &run)?;
             if backend["kind"] != "colab_job" {
@@ -428,7 +429,7 @@ pub async fn import_cli_account() -> Result<AccountStatus> {
     let home = pending_home();
     create_private_dir(token_file(&home).parent().expect("token folder"))?;
     let bytes = std::fs::read(&source)?;
-    system::atomic_write_with_mode(&token_file(&home), &bytes, Some(0o600))?;
+    system::paths::atomic_write_with_mode(&token_file(&home), &bytes, Some(0o600))?;
     let result = finish_pending(&home).await;
     let _ = std::fs::remove_dir_all(&home);
     result

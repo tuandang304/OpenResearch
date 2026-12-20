@@ -7,7 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::PermissionMode;
+use super::{HarnessOptions, PermissionMode, PlanActivation};
+use agents_contract::Harness;
 use system::error::{anyhow, Result};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +26,7 @@ impl HarnessFailover {
     pub fn validated(self) -> Result<Self> {
         let mut order = Vec::new();
         for id in self.order {
-            if !super::is_chat_harness(&id) {
+            if !is_chat_harness(&id) {
                 return Err(anyhow!("unknown harness: {id}"));
             }
             if !order.contains(&id) {
@@ -54,17 +55,16 @@ impl HarnessFailover {
             return Vec::new();
         }
         let order = if self.order.is_empty() {
-            super::registry()
+            super::all()
                 .iter()
-                .filter(|harness| harness.supports_chat())
-                .map(|harness| harness.id().to_string())
+                .map(|agent| agent.spec().id.to_string())
                 .collect()
         } else {
             self.order.clone()
         };
         order
             .into_iter()
-            .filter(|id| id != current && !tried.contains(id) && super::is_chat_harness(id))
+            .filter(|id| id != current && !tried.contains(id) && is_chat_harness(id))
             .collect()
     }
 }
@@ -76,6 +76,14 @@ pub struct CarriedPermission {
     pub permission_id: Option<String>,
     /// Plan on the independent axis (harnesses that enter Plan by command).
     pub plan_mode: bool,
+}
+
+fn is_chat_harness(id: &str) -> bool {
+    super::agent(&Harness::stored(id)).is_some()
+}
+
+fn options(id: &str) -> Option<HarnessOptions> {
+    super::harness_options(&Harness::stored(id))
 }
 
 /// How much a permission mode lets the agent do without asking.
@@ -100,7 +108,8 @@ pub fn carry_permission(
     to: &str,
 ) -> Option<CarriedPermission> {
     let current = mode.or_else(|| {
-        super::effective_permission_id(from, None)
+        options(from)
+            .and_then(|options| options.effective_permission_id(None))
             .as_deref()
             .and_then(PermissionMode::from_id)
     });
@@ -109,9 +118,10 @@ pub fn carry_permission(
     let limit = current
         .filter(|mode| *mode != PermissionMode::Plan)
         .map_or(reach(PermissionMode::Ask), reach);
-    let best = super::chat_harness(to)?
-        .options()
+    let target = options(to)?;
+    let best = target
         .permission_modes
+        .clone()
         .into_iter()
         .filter_map(|choice| Some((PermissionMode::from_id(&choice.id)?, choice.id)))
         .filter(|(mode, _)| *mode != PermissionMode::Plan && reach(*mode) <= limit)
@@ -123,14 +133,14 @@ pub fn carry_permission(
             plan_mode: false,
         });
     }
-    if super::supports_command_plan(to) {
+    if target.plan_activation == Some(PlanActivation::Command) {
         Some(CarriedPermission {
             permission_id: Some(best?),
             plan_mode: true,
         })
     } else {
         Some(CarriedPermission {
-            permission_id: Some(super::permission_id_for_mode(to, PermissionMode::Plan)?),
+            permission_id: Some(target.permission_id_for_mode(PermissionMode::Plan)?),
             plan_mode: false,
         })
     }

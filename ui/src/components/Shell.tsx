@@ -15,7 +15,6 @@ import { m } from "../paraglide/messages.js";
 import { mutDeleteChatSession, mutPatchChatSession, sortsAfter, useSidebarLists } from "../queries/chat";
 import { mutCreateScratchProject } from "../queries/projects";
 import { RuntimeContext, usable } from "../RemoteRuntime";
-import { sessionLeadRun } from "../runMonitor/model";
 import type { ShownRun } from "../runMonitor/types";
 import { DONE_PREVIEW_HEIGHT, UNNAMED_GROUP, fitSidebarRows, sidebarGroup, sidebarRowHeight, type RailSection, type SidebarMachine, type SidebarRow } from "../sidebarLayout";
 import { hasStoredSidebarGrouping, useSidebarGrouping, useWorkingPlace, type SidebarGrouping } from "../sidebarPrefs";
@@ -826,7 +825,6 @@ function Sidebar({
         kind: "inbox",
         section,
         ...chat,
-        run: sessionLeadRun(chatRuns(chat), chat.session.id, chat.session.lastRun),
         swarm: chatSwarm(chat)?.status === "running",
       }));
       return collapsed;
@@ -1228,7 +1226,7 @@ function Sidebar({
         </div>
       );
     }
-    const sessionRow = (chat: InboxChat, variant: "list" | "inbox" | "done", leadRun: ShownRun | null, markBelowDone: boolean) => {
+    const sessionRow = (chat: InboxChat, variant: "list" | "inbox" | "done", markBelowDone: boolean) => {
       const { machine, project, session: s } = chat;
       const element = (
         <SidebarSessionRow
@@ -1245,7 +1243,6 @@ function Sidebar({
           waiting={sessionWaiting(s)}
           runs={chatRuns(chat)}
           swarm={chatSwarm(chat)}
-          leadRun={leadRun}
           markBelowDone={markBelowDone}
           variant={variant}
           revealTitle={machine ? undefined : titleReveals.get(s.id)}
@@ -1299,7 +1296,7 @@ function Sidebar({
           return rowMachine ? <WorkspaceContext value={rowMachine.workspace}>{card}</WorkspaceContext> : card;
         })() : s ? (
           <div className={sidebarGrouping === "projects" && !project.unnamed ? "ms-5.5" : undefined}>
-            {sessionRow({ machine: rowMachine, project, session: s }, row.kind === "inbox" ? "inbox" : row.kind === "done" ? "done" : "list", row.kind === "inbox" ? row.run : null, row.kind === "inbox" && row.section === "inbox" && (!row.machine?.status || usable(row.machine.status)))}
+            {sessionRow({ machine: rowMachine, project, session: s }, row.kind === "inbox" ? "inbox" : row.kind === "done" ? "done" : "list", row.kind === "inbox" && row.section === "inbox" && (!row.machine?.status || usable(row.machine.status)))}
           </div>
         ) : row.kind === "more" ? (() => {
           const moreGroup = groupKey(rowMachine, project);
@@ -1333,7 +1330,7 @@ function Sidebar({
         onPointerDown={onResize}
       />}
       <RailHeader onCollapse={onCollapse} />
-      <div data-titlebar-drag className="rail-section-head @container flex items-center justify-between gap-2 shrink-0 pt-0 pe-2 pb-0.5 ps-3.25 select-none mac-titlebar:-mt-1">
+      <div data-titlebar-drag className="rail-section-head @container flex items-center justify-between gap-2 shrink-0 pt-0 pe-2 pb-0.5 ps-3.25 select-none">
         <Button variant="ghost" size="small" className="-ms-2 min-w-0 px-2 font-normal text-subtext hover:text-text" aria-label={m.chat_panel_new_chat()} onClick={() => { void startNewTask(); }}>
           <SquarePen size={14} aria-hidden="true" />
           {/* Beside the new project button, a rail at its narrowest has room for the icon only. */}

@@ -188,8 +188,12 @@ pub fn disk_free_bytes(path: &std::path::Path) -> Option<u64> {
     if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
         return None;
     }
-    #[allow(clippy::unnecessary_cast)]
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+    Some(widen(stat.f_bavail)? * widen(stat.f_frsize)?)
+}
+
+#[cfg(unix)]
+fn widen<T: TryInto<u64>>(value: T) -> Option<u64> {
+    value.try_into().ok()
 }
 
 #[cfg(windows)]
