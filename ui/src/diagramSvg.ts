@@ -1,20 +1,15 @@
-// Agent-drawn diagrams in chat: ```svg and ```mermaid fences render as
+// Agent-drawn diagrams in chat: ```svg fences render as
 // pictures. The markup comes from model output (which may echo untrusted
 // papers or web pages), so it is reduced to an allowlist of drawing elements
 // and attributes before it reaches the page: no scripts, no event handlers,
 // no external references, no embedded HTML beyond plain text containers.
 
 /** System faces only: an SVG drawn through <img> cannot load the page's fonts. */
-export const DIAGRAM_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", sans-serif';
+const DIAGRAM_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", sans-serif';
 
-export type DiagramKind = "svg" | "mermaid";
-
-/** The fence languages that render as diagrams. */
-export function diagramKind(lang: string | null | undefined): DiagramKind | null {
-  const value = lang?.trim().toLowerCase();
-  if (value === "svg") return "svg";
-  if (value === "mermaid" || value === "mmd") return "mermaid";
-  return null;
+/** Whether a fence language renders as an SVG diagram. */
+export function isSvgFence(lang: string | null | undefined): boolean {
+  return lang?.trim().toLowerCase() === "svg";
 }
 
 const SVG_ELEMENTS = new Set([

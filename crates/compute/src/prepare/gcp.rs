@@ -6,6 +6,7 @@
 //! Engine also deletes the VM on its own an hour past the run's timeout, and
 //! `orx up` deletes any left behind by an ended run (`jobs::gcp::reap_orphans`).
 
+use crate::fork_store::ForkStore as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::jobs::gcp;
 use crate::SourceSnapshot;
-use remote::ssh::{sh_quote, SshTarget};
+use remote::ssh::SshTarget;
 use system::error::{anyhow, Result};
+use system::process::sh_quote;
 
 /// The flavor a launch without `--flavor` gets: the cheapest GPU.
 pub const DEFAULT_FLAVOR: &str = "t4";
@@ -56,7 +58,7 @@ impl ControllerSpec {
 
 /// Check the launch and resolve where the VM goes; nothing is created yet.
 pub async fn controller_spec(
-    args: &crate::api::RunSpec,
+    args: &crate::backend::RunSpec,
     source: &SourceSnapshot,
     run_id: &str,
     command: &str,
@@ -114,7 +116,7 @@ pub fn cancel_script(spec: &ControllerSpec) -> Result<String> {
          [ -n \"$zone\" ] || exit 0\n\
          {cli} compute instances delete {name} --project={project} --zone=\"$zone\" --delete-disks=all --quiet --async </dev/null >/dev/null 2>&1 || true\n",
         zone_file = sh_quote(ZONE_FILE),
-        cli = sh_quote(&system::bash::bash_path(&cli)),
+        cli = sh_quote(&system::process::bash_path(&cli)),
         name = sh_quote(&spec.name()),
         project = sh_quote(&spec.project),
     ))
@@ -257,7 +259,7 @@ async fn drive(spec: &ControllerSpec, zone_cell: &std::sync::Mutex<Option<String
     let mut launch_error = None;
     for backoff in LAUNCH_BACKOFF_SECS {
         if backoff > 0 {
-            tokio::time::sleep(system::config::paced(Duration::from_secs(backoff))).await;
+            tokio::time::sleep(system::clock::paced(Duration::from_secs(backoff))).await;
         }
         let attempt = async {
             ssh(&target, &stage, Some(&archive)).await?;
@@ -330,14 +332,14 @@ async fn follow(target: &SshTarget, dir: &str, timeout_secs: u64) -> Result<i32>
                 "The run did not finish within its {timeout_secs}s timeout."
             ));
         }
-        tokio::time::sleep(system::config::paced(POLL)).await;
+        tokio::time::sleep(system::clock::paced(POLL)).await;
     }
 }
 
 async fn ssh(target: &SshTarget, command: &str, stdin: Option<&[u8]>) -> Result<String> {
     tokio::time::timeout(
         SSH_CALL_TIMEOUT,
-        remote::ssh::direct_run_bytes(target, command, stdin),
+        remote::ssh::service::execute(target, command, stdin),
     )
     .await
     .map_err(|_| {

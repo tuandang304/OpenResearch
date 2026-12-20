@@ -1,5 +1,3 @@
-#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
-
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -11,29 +9,42 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncReadExt as _;
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt as _;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
-use crate::{RemoteHostArgs, RemoteHostCommand};
-use chats::ChatHost;
+use crate::RemoteHostArgs;
+#[cfg(unix)]
+use crate::RemoteHostCommand;
+use chats::Chats;
+use remote::host::HostDescriptor;
+#[cfg(unix)]
 use remote::host::{
-    ControlRequest, ControlResponse, HostDescriptor, StopPreview, StopRequest, ATTACHED_MARKER,
-    HOST_MARKER, HOST_NOT_RESPONDING,
+    ControlRequest, ControlResponse, StopPreview, StopRequest, ATTACHED_MARKER, HOST_MARKER,
+    HOST_NOT_RESPONDING,
 };
+#[cfg(unix)]
 use store::Store;
-pub(crate) use system::data_dir::canonical_data_dir;
 use system::error::{anyhow, Context, Result};
+pub(crate) use system::paths::canonical_data_dir;
+use turns::Turns;
 
+#[cfg(unix)]
 static RESTART_BINARY: Mutex<Option<PathBuf>> = Mutex::new(None);
 pub(crate) static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+#[cfg(unix)]
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
 const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(unix)]
 const MAX_CONTROL_LINE: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -50,10 +61,12 @@ impl RemoteAuth {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn register(&self, token: &str) {
         self.attachments.write().unwrap().insert(digest(token));
     }
 
+    #[cfg(unix)]
     pub(crate) fn unregister(&self, token: &str) {
         self.attachments.write().unwrap().remove(&digest(token));
     }
@@ -66,6 +79,7 @@ impl RemoteAuth {
         constant_time_eq(provided, &self.callback)
     }
 
+    #[cfg(unix)]
     pub(crate) fn attachment_count(&self) -> usize {
         self.attachments.read().unwrap().len()
     }
@@ -160,9 +174,9 @@ impl ControlServer {
         task.abort();
         let _ = task.await;
         let _ = std::fs::remove_file(socket_path);
-        if read_descriptor(&descriptor_path).is_some_and(|descriptor| {
-            descriptor.instance_id == instance_id && !remote::keep::handing_off()
-        }) {
+        if read_descriptor(&descriptor_path)
+            .is_some_and(|descriptor| descriptor.instance_id == instance_id && !keep::handing_off())
+        {
             let _ = std::fs::remove_file(descriptor_path);
         }
     }
@@ -172,7 +186,8 @@ impl ControlServer {
 pub(crate) async fn start_control_server(
     _descriptor: HostDescriptor,
     _auth: RemoteAuth,
-    _chat: Arc<ChatHost>,
+    _chat: Arc<Chats>,
+    _turns: Arc<Turns>,
     _stopping: Arc<AtomicBool>,
     _stop: watch::Sender<bool>,
 ) -> Result<ControlServer> {
@@ -186,7 +201,8 @@ pub(crate) async fn start_control_server(
 pub(crate) async fn start_control_server(
     descriptor: HostDescriptor,
     auth: RemoteAuth,
-    chat: Arc<ChatHost>,
+    chat: Arc<Chats>,
+    turns: Arc<Turns>,
     stopping: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
 ) -> Result<ControlServer> {
@@ -225,13 +241,13 @@ pub(crate) async fn start_control_server(
             }
             let descriptor = task_descriptor.clone();
             let auth = auth.clone();
-            let chat = chat.clone();
+            let work = (chat.clone(), turns.clone());
             let stopping = stopping.clone();
             let stop = stop.clone();
             let control_gate = control_gate.clone();
             tokio::spawn(async move {
                 let _ =
-                    handle_control(stream, descriptor, auth, chat, stopping, stop, control_gate)
+                    handle_control(stream, descriptor, auth, work, stopping, stop, control_gate)
                         .await;
             });
         }
@@ -249,7 +265,7 @@ async fn handle_control(
     stream: UnixStream,
     descriptor: HostDescriptor,
     auth: RemoteAuth,
-    chat: Arc<ChatHost>,
+    (chat, turns): (Arc<Chats>, Arc<Turns>),
     stopping: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
     control_gate: Arc<tokio::sync::Mutex<()>>,
@@ -302,7 +318,7 @@ async fn handle_control(
                 write_response(reader.get_mut(), &ControlResponse::Stopping { descriptor }).await?;
                 return Ok(());
             }
-            let preview = stop_preview(&chat, &auth).await;
+            let preview = stop_preview(&chat, &turns, &auth).await;
             write_response(
                 reader.get_mut(),
                 &ControlResponse::Status {
@@ -376,7 +392,7 @@ async fn handle_control(
                 .await?;
                 return Ok(());
             }
-            let preview = stop_preview(&chat, &auth).await;
+            let preview = stop_preview(&chat, &turns, &auth).await;
             if expected_instance_id != descriptor.instance_id || expected_preview != preview {
                 write_response(
                     reader.get_mut(),
@@ -412,14 +428,16 @@ async fn handle_control(
 }
 
 #[cfg(unix)]
-async fn stop_preview(chat: &ChatHost, auth: &RemoteAuth) -> StopPreview {
+async fn stop_preview(chat: &Chats, turns: &Arc<Turns>, auth: &RemoteAuth) -> StopPreview {
     StopPreview {
-        active_turn_count: chat.turns.busy_sessions().await.len(),
+        active_turn_count: turns.busy().await.len(),
         queued_message_count: chat.queued_count(),
-        pending_permission_count: chat.turns.pending_permission_count(),
+        pending_permission_count: turns.permissions().pending_permission_count(),
         // Read-only: opening for writing queues behind every chat writer, past the control timeout.
-        active_run_count: Store::open_read_only(system::data_dir::data_dir())
-            .and_then(|store| store.count_active_runs())
+        active_run_count: Store::open_read_only(system::paths::data_dir())
+            .and_then(|store| {
+                runs::count_active_runs(&store, compute::jobs::localbox::orphaned_job_is_running)
+            })
             .unwrap_or(0),
         attachment_count: auth.attachment_count(),
     }
@@ -463,7 +481,7 @@ async fn ensure(expected_instance: Option<String>) -> Result<()> {
                 "Timed out waiting for the OpenResearch host to restart."
             ));
         }
-        tokio::time::sleep(system::config::paced(Duration::from_millis(100))).await;
+        tokio::time::sleep(system::clock::paced(Duration::from_millis(100))).await;
     }
     match live_descriptor(&data_dir).await? {
         LiveHost::Running(descriptor) => {
@@ -568,6 +586,7 @@ async fn attach(expected_instance: &str) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -727,6 +746,7 @@ async fn write_response(stream: &mut UnixStream, response: &ControlResponse) -> 
     Ok(())
 }
 
+#[cfg(unix)]
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<String> {
     let mut line = String::new();
     let read = (&mut *reader)
@@ -742,6 +762,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+#[cfg(unix)]
 fn validate_token(token: &str) -> Result<()> {
     if token.len() < 32 || token.len() > 256 || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(anyhow!("Invalid remote attachment credential."));
@@ -749,6 +770,7 @@ fn validate_token(token: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_expected(descriptor: &HostDescriptor, expected: Option<&str>) -> Result<()> {
     if expected.is_some_and(|expected| expected != descriptor.instance_id) {
         return Err(anyhow!(
@@ -759,6 +781,7 @@ fn verify_expected(descriptor: &HostDescriptor, expected: Option<&str>) -> Resul
     Ok(())
 }
 
+#[cfg(unix)]
 fn print_descriptor(descriptor: &HostDescriptor) -> Result<()> {
     println!("{HOST_MARKER}{}", serde_json::to_string(descriptor)?);
     Ok(())
@@ -793,6 +816,7 @@ pub(crate) fn prepare_readiness_pipe() -> Result<()> {
 
 #[derive(Clone, Copy)]
 enum ServerMode {
+    #[cfg(unix)]
     Persistent,
     Headless,
 }
@@ -1169,7 +1193,7 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn write_descriptor(path: &Path, descriptor: &HostDescriptor) -> Result<()> {
-    system::atomic_write_with_mode(
+    system::paths::atomic_write_with_mode(
         path,
         serde_json::to_string(descriptor)?.as_bytes(),
         Some(0o600),
@@ -1248,7 +1272,7 @@ impl ServerDescriptor {
     }
 
     pub fn publish(&self, data_dir: &Path) -> Result<()> {
-        system::atomic_write_with_mode(
+        system::paths::atomic_write_with_mode(
             &runtime_path(data_dir, "server.json")?,
             &serde_json::to_vec(self)?,
             Some(0o600),
@@ -1279,14 +1303,14 @@ impl ServerDescriptor {
         if let Some(pid) = successor {
             announcement["pid"] = pid.into();
         }
-        system::atomic_write_with_mode(
+        system::paths::atomic_write_with_mode(
             &runtime_path(data_dir, "relaunch.json")?,
             &serde_json::to_vec(&announcement)?,
             Some(0o600),
         )
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     pub(crate) fn announced_successor(data_dir: &Path) -> Option<u32> {
         let announcement: serde_json::Value = serde_json::from_slice(
             &std::fs::read(runtime_path(data_dir, "relaunch.json").ok()?).ok()?,

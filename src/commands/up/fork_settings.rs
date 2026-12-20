@@ -6,7 +6,7 @@
 use super::*;
 use crate::commands::discover::extra_sources;
 
-pub(super) fn routes() -> Router<AppState> {
+pub(super) fn routes() -> Router<Server> {
     Router::new()
         .route(
             "/api/chat/sessions/{id}/run-commands",
@@ -85,30 +85,32 @@ struct HandoffChatReq {
 /// untouched; the new chat gets a transcript snapshot as its first-turn
 /// context and a worktree seeded from the original's current checkout.
 async fn handoff_chat_session(
-    State(state): State<AppState>,
+    State(state): State<Server>,
     Path(id): Path<String>,
     Json(req): Json<HandoffChatReq>,
 ) -> ApiResult {
-    reject_if_moving(&state)?;
-    let parent = Store::open()?
-        .get_chat_session(&id)?
+    state.lifecycle.reject_if_moving()?;
+    let parent = crate::OWNERS
+        .chats
+        .get_chat_session(&Store::open()?, &id)?
         .ok_or_else(|| not_found("chat session"))?;
     if parent.side_parent_session_id.is_some() {
         return Err(bad_request(
             "a side chat cannot be continued on another harness",
         ));
     }
-    if req.harness == parent.harness {
+    let harness = agents::Harness::stored(&req.harness);
+    if harness == parent.harness {
         return Err(bad_request("the chat already runs on this harness"));
     }
-    let _admission = state.admit_project(&parent.project_id)?;
-    let catalog = harness_catalog::harnesses_payload(&state, &HarnessQuery::default()).await;
+    let _admission = state.lifecycle.admit_project(&parent.project_id)?;
+    let catalog = state.harnesses.payload(&Default::default()).await;
     let session = chats::commands::build_chat_session(
         &catalog,
         chats::commands::CreateChatSessionReq {
             profile: None,
             project_id: parent.project_id.clone(),
-            harness: Some(req.harness),
+            harness: Some(harness),
             model: req.model,
             service_tier: req.service_tier,
             permission_mode: req.permission_mode,
@@ -118,12 +120,10 @@ async fn handoff_chat_session(
         },
     )?;
     let session = state.chat.open_handoff_chat(&parent, session).await?;
-    Ok(Json(
-        json!({ "session": state.chat.session_json(&session, false).await }),
-    ))
+    Ok(Json(json!({ "session": session })))
 }
 
-async fn chat_permissions(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+async fn chat_permissions(State(state): State<Server>, Path(id): Path<String>) -> ApiResult {
     let view = state
         .chat
         .permissions(&id)
@@ -133,12 +133,12 @@ async fn chat_permissions(State(state): State<AppState>, Path(id): Path<String>)
 }
 
 async fn edit_chat_permission(
-    State(state): State<AppState>,
+    State(state): State<Server>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(edit): Json<chats::permissions::RuleEdit>,
 ) -> ApiResult {
-    reject_if_stopping(&state)?;
+    state.lifecycle.reject_if_stopping()?;
     if !headers.contains_key(header::ORIGIN) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -160,17 +160,17 @@ async fn edit_chat_permission(
 
 /// arXiv and Semantic Scholar toggles, kept apart from upstream's four so the
 /// upstream `/api/settings/lit-sources` request shape stays unchanged.
-fn fork_lit_sources_json() -> Value {
-    let disabled = crate::config::disabled_lit_sources();
+fn fork_lit_sources_json() -> Result<Value> {
+    let disabled = system::settings::read()?.disabled_lit_sources;
     let enabled = |name: &str| !disabled.iter().any(|d| d == name);
-    json!({
+    Ok(json!({
         "arxiv": enabled(extra_sources::ARXIV),
         "semanticscholar": enabled(extra_sources::SEMANTIC_SCHOLAR),
-    })
+    }))
 }
 
 async fn fork_lit_sources_settings() -> ApiResult {
-    tokio::task::spawn_blocking(|| Ok(Json(fork_lit_sources_json())))
+    tokio::task::spawn_blocking(|| Ok(Json(fork_lit_sources_json()?)))
         .await
         .map_err(|e| ApiError::from(anyhow!("lit-sources task failed: {e}")))?
 }
@@ -187,7 +187,8 @@ async fn set_fork_lit_sources_settings(Json(req): Json<SetForkLitSourcesReq>) ->
             (req.arxiv, extra_sources::ARXIV),
             (req.semanticscholar, extra_sources::SEMANTIC_SCHOLAR),
         ];
-        let mut disabled: Vec<String> = crate::config::disabled_lit_sources()
+        let mut disabled: Vec<String> = system::settings::read()?
+            .disabled_lit_sources
             .into_iter()
             .filter(|name| !fork.iter().any(|(_, source)| source == name))
             .collect();
@@ -196,9 +197,9 @@ async fn set_fork_lit_sources_settings(Json(req): Json<SetForkLitSourcesReq>) ->
                 .filter(|(enabled, _)| !enabled)
                 .map(|(_, source)| source.to_string()),
         );
-        system::settings::set_disabled_lit_sources(disabled)
+        system::settings::update(|settings| settings.disabled_lit_sources = disabled)
             .map_err(|e| ApiError::from(anyhow!("could not save literature sources: {e}")))?;
-        Ok(Json(fork_lit_sources_json()))
+        Ok(Json(fork_lit_sources_json()?))
     })
     .await
     .map_err(|e| ApiError::from(anyhow!("lit-sources task failed: {e}")))?
@@ -231,7 +232,7 @@ async fn set_cross_harness_settings(Json(req): Json<SetCrossHarnessReq>) -> ApiR
         if let Some(excluded) = req.excluded {
             if let Some(unknown) = excluded
                 .iter()
-                .find(|id| agents::chat_harness(id).is_none())
+                .find(|id| agents::agent(&agents::Harness::stored(id)).is_none())
             {
                 return Err(ApiError::from(anyhow!("Unknown harness {unknown}.")));
             }
@@ -259,7 +260,7 @@ async fn set_delegation_policy_settings(
 ) -> ApiResult {
     tokio::task::spawn_blocking(move || {
         let policy = policy
-            .normalized(|id| agents::chat_harness(id).is_some())
+            .normalized(|id| agents::agent(&agents::Harness::stored(id)).is_some())
             .map_err(|error| ApiError::from(anyhow!(error)))?;
         crate::config::set_delegation_policy(policy).map_err(|error| {
             ApiError::from(anyhow!("could not save the sub-agent limits: {error}"))

@@ -1,8 +1,7 @@
 // Separate test crate; it runs the built orx binary directly.
-#![allow(clippy::disallowed_methods)]
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 struct Sandbox(PathBuf);
 impl Sandbox {
@@ -12,7 +11,8 @@ impl Sandbox {
         Self(path)
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_orx"))
+        orx_test_support::command(env!("CARGO_BIN_EXE_orx"))
+            .env("ORX_PARENT_TEST_ROOT", &self.0)
             .env("ORX_DATA_DIR", self.0.join("data"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("ORX_NO_UPDATE_CHECK", "1")
@@ -48,8 +48,8 @@ fn imports_metrics_only_into_the_named_run_and_requires_explicit_replacement() {
         .run(&["exp", "metrics", "exp", "--run", "missing"])
         .status
         .success());
-    let conn = rusqlite::Connection::open(sandbox.0.join("data/orx.db")).unwrap();
-    conn.execute("INSERT INTO runs (id, experiment_id, project_id, status, backend_json, created_at, updated_at) VALUES ('run', 'exp', 'project', 'done', '{}', 0, 0)", []).unwrap();
+    let conn = rusqlite::Connection::open(sandbox.0.join("data/store.db")).unwrap();
+    conn.execute("INSERT INTO runs (id, experiment_id, project_id, status, backend_json, created_at, updated_at) VALUES ('run', 'exp', 'project', 'done', jsonb('{}'), 0, 0)", []).unwrap();
     let path = sandbox.0.join("metrics.json");
     let payload = json!({"version":1,"dataset":"fixture-v1","split":"test","metrics":{"accuracy":0.9},"parameters":{"batch":32},"seed":0});
     std::fs::write(&path, payload.to_string()).unwrap();

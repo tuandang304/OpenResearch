@@ -282,7 +282,7 @@ fn largest_gpu() -> Accelerator {
 /// The `colab` executable: PATH first, then uv/pipx's `~/.local/bin`.
 pub fn find_cli() -> Option<PathBuf> {
     system::shell_env::find_on_path("colab").or_else(|| {
-        system::config::home_dir()
+        system::paths::home_dir()
             .and_then(|home| system::shell_env::find_in_dir(&home.join(".local/bin"), "colab"))
     })
 }
@@ -445,7 +445,7 @@ fn remote_archive_name(archive: &Path) -> String {
 /// The bash controller that drives one run (see the module docs). Run again
 /// after it died, it skips straight to following the run.
 pub fn controller_script(spec: &ControllerSpec<'_>) -> Result<String> {
-    use remote::ssh::sh_quote;
+    use system::process::sh_quote;
     let new_args = spec
         .flavor
         .cli_args()
@@ -494,7 +494,7 @@ pub fn controller_script(spec: &ControllerSpec<'_>) -> Result<String> {
         .replace("__NEW_ARGS__", &new_args)
         .replace(
             "__ARCHIVE__",
-            &sh_quote(&system::bash::bash_path(spec.archive)),
+            &sh_quote(&system::process::bash_path(spec.archive)),
         )
         .replace("__REMOTE_ARCHIVE_Q__", &sh_quote(&remote_archive))
         .replace("__REMOTE_ARCHIVE__", &remote_archive)

@@ -9,6 +9,7 @@
 //! Compute Engine itself deletes it once `--max-run-duration` passes, and
 //! `orx up` deletes VMs whose run has already ended ([`reap_orphans`]).
 
+use crate::fork_store::ForkStore as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -71,7 +72,7 @@ pub struct GcpSettings {
 }
 
 fn settings_path() -> PathBuf {
-    system::config::config_dir().join("gcp.json")
+    system::paths::config_dir().join("gcp.json")
 }
 
 pub fn load_settings() -> Result<Option<GcpSettings>> {
@@ -104,7 +105,7 @@ pub fn save_settings(settings: &GcpSettings) -> Result<()> {
 
 pub fn find_cli() -> Option<PathBuf> {
     system::shell_env::find_on_path("gcloud").or_else(|| {
-        system::config::home_dir().and_then(|home| {
+        system::paths::home_dir().and_then(|home| {
             system::shell_env::find_in_dir(&home.join("google-cloud-sdk/bin"), "gcloud")
         })
     })
@@ -201,7 +202,7 @@ fn gcloud_error(stderr: &str) -> String {
 pub fn configured_project_on_disk() -> Option<String> {
     let dir = std::env::var_os("CLOUDSDK_CONFIG")
         .map(PathBuf::from)
-        .or_else(|| system::config::home_dir().map(|home| home.join(".config/gcloud")))?;
+        .or_else(|| system::paths::home_dir().map(|home| home.join(".config/gcloud")))?;
     let active = std::fs::read_to_string(dir.join("active_config"))
         .map(|name| name.trim().to_string())
         .unwrap_or_else(|_| "default".into());
@@ -1002,7 +1003,7 @@ pub async fn wait_running(
 /// machine has none yet.
 pub fn ssh_key_path() -> Result<PathBuf> {
     let home =
-        system::config::home_dir().ok_or_else(|| anyhow!("No home directory for the SSH key."))?;
+        system::paths::home_dir().ok_or_else(|| anyhow!("No home directory for the SSH key."))?;
     Ok(home.join(".ssh").join("google_compute_engine"))
 }
 
@@ -1140,11 +1141,9 @@ pub async fn reap_orphans() -> Vec<String> {
         let Some(run_id) = &instance.run_id else {
             continue;
         };
-        let ended = store
-            .get_run(run_id)
-            .ok()
-            .flatten()
-            .is_some_and(|run| store::is_terminal_status(&run.status));
+        let ended = store.get_run(run_id).ok().flatten().is_some_and(|run| {
+            crate::Phase::parse(&run.status).is_some_and(crate::Phase::is_terminal)
+        });
         if !ended {
             continue;
         }

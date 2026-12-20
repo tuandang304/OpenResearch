@@ -5,15 +5,17 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::ChatHost;
-use agents::api::{
-    Denial, OrxDisplay, OrxKind, OrxSource, PromptAnswer, WirePrompt, ORX_MESSAGE_PREFIX,
+use crate::db::ChatStore as _;
+use crate::Chats;
+use crate::QueueMessageRequest;
+use agents::contract::Denial;
+use agents::native_store::NativeStore;
+use agents::transcript::{
+    OrxDisplay, OrxKind, OrxSource, PromptAnswer, WirePrompt, ORX_MESSAGE_PREFIX,
 };
-use agents::native_store::{self, NativeStore};
 use store::{Store, StoredChatSession};
 use system::error::{anyhow, bail, Context, Result};
-use turns::answer::mark_prompt_resolved;
-use turns::ctx::TurnOverrides;
+use turns::TurnOverrides;
 
 const GRANT_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -111,28 +113,36 @@ enum Relink {
     Profile(String),
 }
 
-fn worktree(store: &Store, session: &StoredChatSession) -> Result<PathBuf> {
-    let project = store
-        .get_local_project(&session.project_id)?
+fn worktree(
+    owners: store::Owners,
+    store: &Store,
+    session: &StoredChatSession,
+) -> Result<Option<PathBuf>> {
+    let project = projects::get_local_project(store, &session.project_id)?
         .ok_or_else(|| anyhow!("This chat's project is no longer in OpenResearch."))?;
-    projects::git::existing_session_worktree_path(store, &project, &session.id)
+    crate::existing_worktree(owners, store, &project, &session.id)
 }
 
-fn files(store: &Store, session: &StoredChatSession, scope: Scope) -> Result<Files> {
+fn files(
+    owners: store::Owners,
+    store: &Store,
+    session: &StoredChatSession,
+    scope: Scope,
+) -> Result<Files> {
     match scope {
         Scope::User => {
             let (home, relink) = match session.profile_id.as_deref() {
                 Some(profile) => (
-                    agents::profiles::home(profile, "claude-code")?,
+                    agents::profiles::home(profile, &agents::Harness::stored("claude-code"))?,
                     Relink::Profile(profile.to_string()),
                 ),
                 None => (
-                    native_store::claude_home(NativeStore::Isolated),
+                    agents::accounts::claude_home(NativeStore::Isolated),
                     Relink::Isolated,
                 ),
             };
             let shown = home.join("settings.json");
-            let legacy = native_store::claude_home(NativeStore::Legacy).join("settings.json");
+            let legacy = agents::accounts::claude_home(NativeStore::Legacy).join("settings.json");
             let mut marker = shown.clone().into_os_string();
             marker.push(".orx-managed-link");
             let linked = std::fs::symlink_metadata(&shown)
@@ -158,13 +168,13 @@ fn files(store: &Store, session: &StoredChatSession, scope: Scope) -> Result<Fil
             }
         }
         Scope::Project | Scope::Local => {
-            let dir = worktree(store, session)?;
-            if !dir.is_dir() {
+            let dir = worktree(owners, store, session)?.filter(|dir| dir.is_dir());
+            let Some(dir) = dir else {
                 bail!(
                     "This chat has no working copy yet, so it has no {} settings. Send a message first.",
                     scope.label()
                 );
-            }
+            };
             let name = if scope == Scope::Project {
                 "settings.json"
             } else {
@@ -299,7 +309,7 @@ fn edit_settings_file(path: &Path, list: RuleList, rule: &str, add: bool) -> Res
     }
     let mut bytes = serde_json::to_vec_pretty(&settings)?;
     bytes.push(b'\n');
-    system::atomic_write_with_mode(&target, &bytes, None)
+    system::paths::atomic_write_with_mode(&target, &bytes, None)
         .map_err(|error| anyhow!("Could not save {}: {error:#}", target.display()))?;
     Ok(true)
 }
@@ -520,13 +530,18 @@ fn claude_session(store: &Store, session_id: &str) -> Result<StoredChatSession> 
     let session = store
         .get_chat_session(session_id)?
         .ok_or_else(|| anyhow!("This chat no longer exists."))?;
-    if session.harness != "claude-code" {
+    if session.harness.to_string() != "claude-code" {
         bail!("Permission rules are Claude Code settings; this chat runs another agent.");
     }
     Ok(session)
 }
 
-fn scope_view(store: &Store, session: &StoredChatSession, scope: Scope) -> ScopeView {
+fn scope_view(
+    owners: store::Owners,
+    store: &Store,
+    session: &StoredChatSession,
+    scope: Scope,
+) -> ScopeView {
     let mut view = ScopeView {
         scope,
         path: String::new(),
@@ -538,7 +553,7 @@ fn scope_view(store: &Store, session: &StoredChatSession, scope: Scope) -> Scope
         overridden: Vec::new(),
         error: None,
     };
-    let read = files(store, session, scope).and_then(|files| {
+    let read = files(owners, store, session, scope).and_then(|files| {
         view.path = files.shown.display().to_string();
         if files.write != files.shown {
             view.target = Some(files.write.display().to_string());
@@ -572,13 +587,14 @@ fn mark_overridden(scopes: &mut [ScopeView]) {
 }
 
 fn blocking_deny(
+    owners: store::Owners,
     store: &Store,
     session: &StoredChatSession,
     tool: &str,
     input: &Value,
 ) -> Option<(Scope, String)> {
     Scope::ALL.into_iter().find_map(|scope| {
-        let view = scope_view(store, session, scope);
+        let view = scope_view(owners, store, session, scope);
         view.deny
             .into_iter()
             .find(|rule| rule_matches(rule, tool, input))
@@ -586,15 +602,16 @@ fn blocking_deny(
     })
 }
 
-impl ChatHost {
+impl Chats {
     pub async fn permissions(&self, session_id: &str) -> Result<PermissionsView> {
         let id = session_id.to_string();
+        let owners = self.owners;
         let mut scopes = tokio::task::spawn_blocking(move || -> Result<Vec<ScopeView>> {
             let store = Store::open()?;
             let session = claude_session(&store, &id)?;
             Ok(Scope::ALL
                 .into_iter()
-                .map(|scope| scope_view(&store, &session, scope))
+                .map(|scope| scope_view(owners, &store, &session, scope))
                 .collect())
         })
         .await
@@ -602,10 +619,7 @@ impl ChatHost {
         mark_overridden(&mut scopes);
         Ok(PermissionsView {
             scopes,
-            running: agents::claude::host::host()
-                .live(session_id)
-                .await
-                .is_some(),
+            running: agents::accounts::claude_live(session_id).await.is_some(),
         })
     }
 
@@ -613,10 +627,13 @@ impl ChatHost {
         let rule = validate_rule(&edit.rule)?.to_string();
         let id = session_id.to_string();
         let written = rule.clone();
+        let owners = self.owners;
         tokio::task::spawn_blocking(move || -> Result<bool> {
             let store = Store::open()?;
             let session = claude_session(&store, &id)?;
-            save_rule(&store, &session, edit.scope, edit.list, &written, edit.add)
+            save_rule(
+                owners, &store, &session, edit.scope, edit.list, &written, edit.add,
+            )
         })
         .await
         .context("Couldn't save the permission rule")??;
@@ -632,10 +649,10 @@ impl ChatHost {
         rule: &str,
         present: bool,
     ) -> Applied {
-        let Some(client) = agents::claude::host::host().live(session_id).await else {
+        let Some(client) = agents::accounts::claude_live(session_id).await else {
             return Applied::NextStart;
         };
-        let deadline = tokio::time::Instant::now() + system::config::paced(Duration::from_secs(3));
+        let deadline = tokio::time::Instant::now() + system::clock::paced(Duration::from_secs(3));
         let pointer = format!("/effective/permissions/{}", list.key());
         loop {
             match client
@@ -665,7 +682,7 @@ impl ChatHost {
             if tokio::time::Instant::now() >= deadline {
                 return Applied::Restart;
             }
-            tokio::time::sleep(system::config::paced(Duration::from_millis(200))).await;
+            tokio::time::sleep(system::clock::paced(Duration::from_millis(200))).await;
         }
     }
 
@@ -674,11 +691,11 @@ impl ChatHost {
         let session_id = session_id.to_string();
         tokio::spawn(async move {
             let prompt_id = format!("deny_{}", denial.tool_use_id);
-            let shown =
-                Store::open().and_then(|store| store.get_chat_message(&format!("msg_{prompt_id}")));
+            let message_id = format!("msg_{prompt_id}");
+            let shown = Store::open().and_then(|store| turns::Turns::messages(&store, &session_id));
             match shown {
-                Ok(Some(_)) => return,
-                Ok(None) => {}
+                Ok(messages) if messages.iter().any(|message| message.id == message_id) => return,
+                Ok(_) => {}
                 Err(error) => {
                     eprintln!("orx up: could not check for an earlier denial card in chat {session_id}: {error:#}");
                     return;
@@ -697,7 +714,12 @@ impl ChatHost {
                 tool_input: Some(denial.input),
                 ..Default::default()
             };
-            if let Err(error) = host.turns.post_card(&session_id, &prompt_id, prompt).await {
+            if let Err(error) = host
+                .turns
+                .permissions()
+                .post_card(&session_id, &prompt_id, prompt)
+                .await
+            {
                 eprintln!("orx up: could not show the denial card in chat {session_id}: {error:#}");
             }
         });
@@ -721,7 +743,7 @@ impl ChatHost {
         req.answers = vec![choice.clone()];
         req.approve = choice != "deny";
         if choice == "deny" {
-            self.finish_denial(&session.id, &req);
+            self.finish_denial(&req);
             return Ok(());
         }
         let tool = prompt
@@ -734,11 +756,12 @@ impl ChatHost {
         }
         let rule = prompt.rule.clone();
         let saved = {
+            let owners = self.owners;
             let (session, tool, input, choice) =
                 (session.clone(), tool.clone(), input.clone(), choice.clone());
             tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
                 let store = Store::open()?;
-                if let Some((scope, rule)) = blocking_deny(&store, &session, &tool, &input) {
+                if let Some((scope, rule)) = blocking_deny(owners, &store, &session, &tool, &input) {
                     bail!(
                         "The deny rule `{rule}` in your {} settings still blocks this call, and deny rules win. Remove it with /permissions first.",
                         scope.label()
@@ -747,8 +770,8 @@ impl ChatHost {
                 let mut saved = None;
                 if choice == "always" {
                     let rule = rule.ok_or_else(|| anyhow!("This card has no rule to save."))?;
-                    save_rule(&store, &session, Scope::User, RuleList::Allow, &rule, true)?;
-                    saved = Some(files(&store, &session, Scope::User)?.write);
+                    save_rule(owners, &store, &session, Scope::User, RuleList::Allow, &rule, true)?;
+                    saved = Some(files(owners, &store, &session, Scope::User)?.write);
                 }
                 store.add_permission_grant(
                     &session.id,
@@ -784,47 +807,29 @@ impl ChatHost {
                 post_ids: Vec::new(),
             },
         };
-        let text = format!("{ORX_MESSAGE_PREFIX}{told}");
-        if self.turns.is_busy(&session.id).await && agents::supports_steering(&session.harness) {
-            self.steer_message(
-                &session.id,
-                text,
-                TurnOverrides::default(),
-                Vec::new(),
-                Vec::new(),
-                None,
-                Some(display),
-            )
-            .await?;
-        } else {
-            self.send_message(
-                &session.id,
-                text,
-                TurnOverrides::default(),
-                Vec::new(),
-                Vec::new(),
-                None,
-                Some(display),
-            )
-            .await?;
-        }
-        self.finish_denial(&session.id, &req);
+        self.steer_message(
+            &session.id,
+            QueueMessageRequest {
+                text: format!("{ORX_MESSAGE_PREFIX}{told}"),
+                overrides: TurnOverrides::default(),
+                attachments: Vec::new(),
+                annotations: Vec::new(),
+                client_turn_id: None,
+                orx: Some(display),
+            },
+        )
+        .await?;
+        self.finish_denial(&req);
         Ok(())
     }
 
-    fn finish_denial(&self, session_id: &str, req: &PromptAnswer) {
-        match mark_prompt_resolved(&self.turns.msg_write, session_id, &req.prompt_id, Some(req)) {
-            Ok(Some(msg)) => self.emit(turns::message_event(&msg, session_id)),
-            Ok(None) => {}
-            Err(error) => eprintln!(
-                "orx up: denial card {} could not be marked answered: {error:#}",
-                req.prompt_id
-            ),
-        }
+    fn finish_denial(&self, req: &PromptAnswer) {
+        self.turns.permissions().resolve_prompt_card(req);
     }
 }
 
 fn save_rule(
+    owners: store::Owners,
     store: &Store,
     session: &StoredChatSession,
     scope: Scope,
@@ -832,11 +837,11 @@ fn save_rule(
     rule: &str,
     add: bool,
 ) -> Result<bool> {
-    let files = files(store, session, scope)?;
+    let files = files(owners, store, session, scope)?;
     let changed = edit_settings_file(&files.write, list, rule, add)?;
     match files.relink {
         Some(Relink::Isolated) => {
-            native_store::prepare_claude(NativeStore::Isolated).map_err(|error| {
+            agents::accounts::prepare_claude(NativeStore::Isolated).map_err(|error| {
                 anyhow!(
                     "Saved {}, but couldn't link it into the agent's settings at {}: {error:#}",
                     files.write.display(),
@@ -845,7 +850,7 @@ fn save_rule(
             })?;
         }
         Some(Relink::Profile(profile)) => {
-            agents::profiles::prepare(&profile, "claude-code").map_err(|error| {
+            agents::profiles::login_env(&profile).map_err(|error| {
                 anyhow!(
                     "Saved {}, but couldn't link it into the agent's settings at {}: {error:#}",
                     files.write.display(),

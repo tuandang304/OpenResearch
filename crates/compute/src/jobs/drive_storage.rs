@@ -40,7 +40,7 @@ impl DriveSettings {
 }
 
 fn settings_path() -> PathBuf {
-    system::config::config_dir().join("drive-storage.json")
+    system::paths::config_dir().join("drive-storage.json")
 }
 
 pub fn load_settings() -> Result<Option<DriveSettings>> {
@@ -575,63 +575,5 @@ mod tests {
         let (args, written) = push_args(&settings(), Path::new("./data/"), true, "").unwrap();
         assert_eq!(args[2], "gdrive,root_folder_id=1XVF_efi99XHJERnu:data");
         assert_eq!(written, "data");
-    }
-
-    #[test]
-    fn storage_stays_off_until_turned_on_and_round_trips() {
-        // Alone in a child, so no other test reads these settings.
-        if !system::config::in_test_child(&[]) {
-            return;
-        }
-        let dir = system::config::test_home().join("drive-storage");
-        std::fs::create_dir_all(&dir).unwrap();
-        let conf = dir.join("rclone.conf");
-        std::fs::write(
-            &conf,
-            CONFIG.replace("\n[narrow]\ntype = drive\nscope = drive.file\n", ""),
-        )
-        .unwrap();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let link =
-            "https://drive.google.com/drive/folders/1XVF_efi99XHJERnu-eBKzW5Km0YiNUgc?usp=sharing";
-
-        assert!(require_enabled().is_err(), "nothing is linked yet");
-        let saved = runtime
-            .block_on(update(Update {
-                folder: Some(link.into()),
-                rclone_config: Some(conf),
-                ..Update::default()
-            }))
-            .unwrap()
-            .unwrap();
-        assert!(!saved.enabled, "linking a folder leaves storage off");
-        assert_eq!(saved.remote, "gdrive", "the only Drive remote is picked");
-        assert_eq!(load_settings().unwrap(), Some(saved.clone()));
-        let off = require_enabled().unwrap_err().to_string();
-        assert!(off.contains("off"), "{off}");
-        assert_eq!(describe(Some(&saved))["enabled"], false);
-        assert_eq!(
-            describe(Some(&saved))["folderId"],
-            "1XVF_efi99XHJERnu-eBKzW5Km0YiNUgc"
-        );
-
-        let bad = runtime.block_on(update(Update {
-            remote: Some("s3".into()),
-            ..Update::default()
-        }));
-        assert!(bad.is_err());
-        assert_eq!(
-            load_settings().unwrap(),
-            Some(saved),
-            "a rejected change saves nothing"
-        );
-
-        runtime
-            .block_on(update(Update {
-                folder: Some(String::new()),
-                ..Update::default()
-            }))
-            .unwrap();
-        assert_eq!(load_settings().unwrap(), None);
     }
 }

@@ -231,7 +231,7 @@ pub fn valid_username(name: &str) -> bool {
 /// The `kaggle` executable: PATH first, then pip/uv/pipx's `~/.local/bin`.
 pub fn find_cli() -> Option<PathBuf> {
     system::shell_env::find_on_path("kaggle").or_else(|| {
-        system::config::home_dir()
+        system::paths::home_dir()
             .and_then(|home| system::shell_env::find_in_dir(&home.join(".local/bin"), "kaggle"))
     })
 }
@@ -289,7 +289,7 @@ fn major_version(version: &str) -> Option<u32> {
 // --- accounts ------------------------------------------------------------------
 
 fn root() -> PathBuf {
-    system::data_dir::data_dir().join("kaggle")
+    system::paths::data_dir().join("kaggle")
 }
 
 fn accounts_file() -> PathBuf {
@@ -343,7 +343,7 @@ pub fn load_accounts() -> AccountsFile {
 fn save_accounts(file: &AccountsFile) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(file)?;
     std::fs::create_dir_all(root())?;
-    system::atomic_write_with_mode(&accounts_file(), &bytes, Some(0o600))?;
+    system::paths::atomic_write_with_mode(&accounts_file(), &bytes, Some(0o600))?;
     Ok(())
 }
 
@@ -468,7 +468,7 @@ fn account_env(home: &Path) -> Vec<(&'static str, String)> {
         ),
     ];
     if std::env::var_os("PYTHONUSERBASE").is_none() {
-        if let Some(real) = system::config::home_dir() {
+        if let Some(real) = system::paths::home_dir() {
             env.push((
                 "PYTHONUSERBASE",
                 real.join(".local").to_string_lossy().into_owned(),
@@ -541,7 +541,7 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
     }
-    system::atomic_write_with_mode(path, contents, Some(0o600))?;
+    system::paths::atomic_write_with_mode(path, contents, Some(0o600))?;
     Ok(())
 }
 
@@ -643,7 +643,7 @@ pub async fn import_cli_account() -> Result<AccountStatus> {
 
 /// The CLI's own saved sign-in, if any (never its contents).
 pub fn cli_credentials() -> Option<(PathBuf, &'static str)> {
-    let real = system::config::home_dir()?;
+    let real = system::paths::home_dir()?;
     let mut dirs = vec![real.join(".kaggle")];
     if let Some(dir) = std::env::var_os("KAGGLE_CONFIG_DIR") {
         dirs.insert(0, PathBuf::from(dir));
@@ -1244,7 +1244,7 @@ fn kernel_metadata(spec: &RunSpec<'_>) -> Value {
 
 /// The bash controller that drives one run (see the module docs).
 pub fn controller_script(spec: &RunSpec<'_>) -> String {
-    use remote::ssh::sh_quote;
+    use system::process::sh_quote;
     let home = account_home(spec.username);
     let env = account_env(&home)
         .into_iter()

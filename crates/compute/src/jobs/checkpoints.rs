@@ -6,6 +6,7 @@
 //! The remote's credentials come from the user's own rclone config and travel to the run as
 //! `RCLONE_CONFIG_<NAME>_<KEY>` variables, never through a stored launch intent.
 
+use crate::fork_store::ForkStore as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -54,7 +55,7 @@ impl CheckpointSettings {
 }
 
 fn settings_path() -> PathBuf {
-    system::config::config_dir().join("checkpoints.json")
+    system::paths::config_dir().join("checkpoints.json")
 }
 
 pub fn load_settings() -> Result<Option<CheckpointSettings>> {
@@ -136,7 +137,7 @@ pub fn default_rclone_config() -> Option<PathBuf> {
     if let Some(path) = system::shell_env::var("RCLONE_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    let home = system::config::home_dir();
+    let home = system::paths::home_dir();
     let mut candidates = Vec::new();
     if cfg!(windows) {
         if let Some(appdata) = system::shell_env::var("APPDATA") {
@@ -300,8 +301,8 @@ fn env_for(
 /// `script` exits, keeping its exit code. Off, it says where checkpoints go and that they are
 /// lost with the machine.
 pub fn wrap(script: &str) -> String {
-    let script = remote::ssh::sh_quote(script);
-    let installer = remote::ssh::sh_quote(INSTALLER);
+    let script = system::process::sh_quote(script);
+    let installer = system::process::sh_quote(INSTALLER);
     format!(
         r#"export ORX_CHECKPOINT_DIR="${{ORX_CHECKPOINT_DIR:-${{HOME:-/tmp}}/orx-checkpoints}}"
 mkdir -p "$ORX_CHECKPOINT_DIR"

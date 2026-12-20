@@ -1,7 +1,7 @@
 #[cfg(all(desktop_app, target_os = "linux"))]
 pub mod media;
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 pub(crate) fn is_bundle_exe_launch(exe: &std::path::Path, argv0: Option<&std::ffi::OsStr>) -> bool {
     let in_bundle = exe
         .parent()
@@ -23,9 +23,10 @@ pub fn launched_as_app_bundle() -> bool {
     is_bundle_exe_launch(&exe, std::env::args_os().next().as_deref())
 }
 
-#[cfg_attr(not(all(desktop_app, not(target_os = "macos"))), allow(dead_code))]
+#[cfg(all(desktop_app, not(target_os = "macos")))]
 pub const APP_ARG: &str = "app";
 
+#[cfg(all(desktop_app, not(target_os = "macos")))]
 const LINK_SCHEME: &str = "openresearch:";
 
 #[cfg(all(desktop_app, not(target_os = "macos")))]
@@ -41,7 +42,7 @@ fn launch_link() -> Option<String> {
     app_launch(std::env::args_os().skip(1)).flatten()
 }
 
-#[cfg_attr(not(all(desktop_app, not(target_os = "macos"))), allow(dead_code))]
+#[cfg(all(desktop_app, not(target_os = "macos")))]
 fn app_launch(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Option<String>> {
     if args.next()? != APP_ARG {
         return None;
@@ -57,7 +58,7 @@ fn app_launch(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Opti
     args.next().is_none().then_some(link)
 }
 
-#[cfg_attr(not(all(desktop_app, not(target_os = "macos"))), allow(dead_code))]
+#[cfg(all(desktop_app, not(target_os = "macos")))]
 fn app_link(arg: &str) -> Option<String> {
     let starts_with = |prefix: &str| {
         arg.get(..prefix.len())
@@ -78,7 +79,7 @@ fn app_link(arg: &str) -> Option<String> {
 fn install_desktop_entry() {
     let (Some(appimage), Some(data)) = (
         crate::updates::running_appimage(),
-        system::config::data_local_dir(),
+        system::paths::data_local_dir(),
     ) else {
         return;
     };
@@ -148,7 +149,7 @@ fn write_if_changed(path: &std::path::Path, contents: &[u8]) -> std::io::Result<
     Ok(true)
 }
 
-#[cfg_attr(not(all(desktop_app, target_os = "linux")), allow(dead_code))]
+#[cfg(all(desktop_app, target_os = "linux"))]
 fn desktop_entry(appimage: &str, icon: &str) -> String {
     let string = |value: &str| value.replace('\\', "\\\\");
     let mut arg = String::new();
@@ -175,7 +176,7 @@ fn desktop_entry(appimage: &str, icon: &str) -> String {
         .collect()
 }
 
-#[cfg_attr(not(desktop_app), allow(dead_code))]
+#[cfg(desktop_app)]
 #[derive(Clone, Copy)]
 enum CloseAnswer {
     Background,
@@ -183,13 +184,22 @@ enum CloseAnswer {
     Cancel,
 }
 
-#[cfg_attr(not(desktop_app), allow(dead_code))]
-fn close_alert_description(work: &store::PendingWork) -> String {
-    use store::AfterQuit;
+#[cfg(desktop_app)]
+fn close_alert_description(work: &runs::PendingWork) -> String {
+    use runs::AfterQuit;
+    use system::holds::SessionKind;
 
     let mut lines = Vec::new();
-    if work.blocks_quit() {
+    let runs = |fate| work.runs.iter().filter(move |run| run.after_quit == fate);
+    if runs(AfterQuit::NeedsApp).next().is_some() {
         lines.push("Force Quit stops the experiments that need OpenResearch open.".to_string());
+    }
+    if work
+        .sessions
+        .iter()
+        .any(|session| session.kind == SessionKind::DataDirectoryMove)
+    {
+        lines.push("Force Quit interrupts the data folder move.".to_string());
     }
     let mut section = |heading: &str, items: Vec<String>| {
         if !items.is_empty() {
@@ -206,7 +216,24 @@ fn close_alert_description(work: &store::PendingWork) -> String {
         }
     });
     section("Agents stop when you quit:", agents.collect());
-    let runs = |fate| work.runs.iter().filter(move |run| run.after_quit == fate);
+    let sessions = work.sessions.iter().map(|session| {
+        let detail = session.detail.as_deref().unwrap_or_default();
+        let name = match session.kind {
+            SessionKind::Terminal => "Terminal".to_string(),
+            SessionKind::Command => format!("Running {detail}"),
+            SessionKind::SignIn => format!("Signing in to {detail}"),
+            SessionKind::AgentSetup => format!("Setting up {detail}"),
+            SessionKind::Ssh => format!("SSH session to {detail}"),
+            SessionKind::Share => "Publishing a project link".to_string(),
+            SessionKind::Import => "Importing a project".to_string(),
+            SessionKind::DataDirectoryMove => "Moving the data folder".to_string(),
+        };
+        match &session.project {
+            Some(project) => format!("{name} ({project})"),
+            None => name,
+        }
+    });
+    section("Tasks that stop when you quit:", sessions.collect());
     let needs_app = runs(AfterQuit::NeedsApp).map(|run| {
         let reason = match run.backend.as_deref() {
             Some("local_job") => "runs on this computer",
@@ -243,7 +270,7 @@ fn windowless() -> bool {
     *WINDOWLESS.borrow()
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 fn native_quit_goes_through_window(system_reason: Option<u32>) -> bool {
     system_reason.is_none()
 }
@@ -266,7 +293,7 @@ pub async fn run() {
     hydrate_shell_env().await;
     #[cfg(target_os = "linux")]
     install_desktop_entry();
-    let _telemetry = account::telemetry::TelemetrySession::start_app();
+    let _telemetry = account::telemetry::TelemetrySession::start_app(crate::OWNERS);
     #[cfg(target_os = "linux")]
     let media_available = media::available().await;
     let discovered = match crate::commands::remote_host::canonical_data_dir() {
@@ -480,13 +507,13 @@ fn adopt_probe(
     }
 }
 
-#[cfg_attr(not(desktop_app), allow(dead_code))]
+#[cfg(desktop_app)]
 fn is_dashboard_url(url: &str, origin: &str) -> bool {
     url.strip_prefix(origin)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-#[cfg_attr(not(desktop_app), allow(dead_code))]
+#[cfg(desktop_app)]
 fn opens_in_browser(url: &str) -> bool {
     [
         "http:",
@@ -498,7 +525,7 @@ fn opens_in_browser(url: &str) -> bool {
     .any(|scheme| url.starts_with(scheme))
 }
 
-#[cfg_attr(not(desktop_app), allow(dead_code))]
+#[cfg(desktop_app)]
 fn deep_link_path(url: &url::Url) -> Option<String> {
     if url.scheme() == "file" {
         let file = url.to_file_path().ok()?;
@@ -523,7 +550,7 @@ fn deep_link_path(url: &url::Url) -> Option<String> {
     Some(format!("/reproduce{path}"))
 }
 
-#[cfg_attr(not(desktop_app), allow(dead_code))]
+#[cfg(desktop_app)]
 fn link_path(link: &str) -> Option<String> {
     deep_link_path(&url::Url::parse(link).ok()?)
 }
@@ -579,7 +606,7 @@ mod instance {
     unsafe impl Send for FocusRequests {}
 
     pub(super) fn claim(link: Option<&str>) -> Option<FocusRequests> {
-        let link_dir = system::config::data_local_dir().map(|dir| dir.join("OpenResearch"));
+        let link_dir = system::paths::data_local_dir().map(|dir| dir.join("OpenResearch"));
         // Bound before the calls, so no drop runs between CreateMutexW and GetLastError.
         let (event_name, mutex_name) = (super::wide(FOCUS_EVENT), super::wide(MUTEX));
         // SAFETY: both names are NUL-terminated and outlive the calls; null security
@@ -644,7 +671,7 @@ mod instance {
             return Some((dir, "openresearch-app".to_string()));
         }
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-        let dir = system::config::cache_dir()?.join("openresearch");
+        let dir = system::paths::cache_dir()?.join("openresearch");
         Some((dir, format!("openresearch-app-{}", host.trim())))
     }
 
@@ -720,11 +747,11 @@ mod instance {
         socket: &Path,
         wait: Duration,
         link: Option<&str>,
-    ) -> std::io::Result<Option<system::file_lock::FileLock>> {
+    ) -> std::io::Result<Option<system::lock::FileLock>> {
         let deadline = Instant::now() + wait;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(system::file_lock::FileLock::new(file))),
+                Ok(()) => return Ok(Some(system::lock::FileLock::new(file))),
                 Err(TryLockError::Error(error)) => return Err(error),
                 Err(TryLockError::WouldBlock) => {}
             }
@@ -1263,7 +1290,16 @@ mod imp {
         #[cfg(target_os = "macos")]
         add_window_material(&webview);
 
-        let mut zoom_percent = crate::config::desktop_zoom_percent();
+        let mut zoom_percent = match system::settings::read() {
+            Ok(settings) => settings
+                .desktop_zoom_percent
+                .filter(|percent| (50..=200).contains(percent))
+                .unwrap_or(100),
+            Err(error) => {
+                eprintln!("openresearch app: could not read the saved page zoom: {error:#}");
+                100
+            }
+        };
         if let Err(error) = sync_page_zoom(&webview, zoom_percent, false) {
             eprintln!("openresearch app: could not restore page zoom: {error}");
         }
@@ -1511,7 +1547,9 @@ mod imp {
                             zoom_percent = next;
                             #[cfg(target_os = "macos")]
                             align_traffic_lights(&window, zoom_percent);
-                            if let Err(error) = crate::config::set_desktop_zoom_percent(next) {
+                            if let Err(error) = system::settings::update(|settings| {
+                                settings.desktop_zoom_percent = Some(next)
+                            }) {
                                 eprintln!("openresearch app: could not save page zoom: {error}");
                             }
                         }
@@ -2024,7 +2062,8 @@ mod imp {
         match read {
             Ok(work) => {
                 let empty = |list: &str| work[list].as_array().is_some_and(Vec::is_empty);
-                (!(empty("agents") && empty("runs"))).then_some(work)
+                let sessions = work["sessions"].is_null() || empty("sessions");
+                (!(empty("agents") && empty("runs") && sessions)).then_some(work)
             }
             Err(error) => {
                 eprintln!("openresearch app: could not check for pending work: {error:#}");
@@ -2123,7 +2162,7 @@ mod imp {
 
     fn ask_natively(window: &Window, pending: &serde_json::Value) {
         let title = "Work is still running";
-        let pending = serde_json::from_value::<store::PendingWork>(pending.clone());
+        let pending = serde_json::from_value::<runs::PendingWork>(pending.clone());
         let description = pending.as_ref().map_or_else(
             |_| "Agents or experiments are still running.".to_string(),
             super::close_alert_description,
@@ -2718,10 +2757,7 @@ mod imp {
         true
     }
 
-    fn open_outside(
-        #[cfg_attr(not(target_os = "linux"), allow(unused))] window: &Window,
-        url: &str,
-    ) {
+    fn open_outside(window: &Window, url: &str) {
         if !super::opens_in_browser(url) {
             return;
         }
@@ -2745,7 +2781,10 @@ mod imp {
             })
         };
         #[cfg(not(target_os = "linux"))]
-        let activation_token: Option<String> = None;
+        let activation_token: Option<String> = {
+            let _ = window;
+            None
+        };
 
         crate::browser::open_browser(url, activation_token.as_deref());
     }

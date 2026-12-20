@@ -1,11 +1,13 @@
 //! Per-account harness usage: what orx saw each account spend, the limits
 //! providers reported, and which account each chat sticks to. The tables come
-//! from the fork's migration, `migrations/9001_tuna_fork`.
+//! from the fork's migration, `crates/store/migrations/9001_tuna_fork`.
 
 use diesel::prelude::*;
 
-use super::{schema, Store, TokenUsage};
+use super::fork_schema as schema;
+use super::Store;
 use system::error::Result;
+use system::usage::TokenUsage;
 
 diesel::table! {
     harness_account_usage (id) {

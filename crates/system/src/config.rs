@@ -14,45 +14,7 @@ pub fn config_dir() -> PathBuf {
     base.join("openresearch")
 }
 
-pub use user_dirs::*;
-
-#[allow(clippy::disallowed_methods)]
-mod user_dirs {
-    use std::path::PathBuf;
-
-    #[cfg(feature = "test-hooks")]
-    fn test_home() -> Option<PathBuf> {
-        Some(super::test_home())
-    }
-
-    #[cfg(not(feature = "test-hooks"))]
-    fn test_home() -> Option<PathBuf> {
-        None
-    }
-
-    pub fn home_dir() -> Option<PathBuf> {
-        test_home().or_else(dirs::home_dir)
-    }
-
-    pub fn cache_dir() -> Option<PathBuf> {
-        test_home()
-            .map(|home| home.join(".cache"))
-            .or_else(dirs::cache_dir)
-    }
-
-    pub fn data_local_dir() -> Option<PathBuf> {
-        test_home()
-            .map(|home| home.join(".local/share"))
-            .or_else(dirs::data_local_dir)
-    }
-
-    #[cfg(windows)]
-    pub fn roaming_config_dir() -> Option<PathBuf> {
-        test_home()
-            .map(|home| home.join("AppData/Roaming"))
-            .or_else(dirs::config_dir)
-    }
-}
+pub use user_env::home::*;
 
 pub fn test_contained(path: PathBuf) -> PathBuf {
     #[cfg(feature = "test-hooks")]
@@ -222,26 +184,6 @@ pub fn paced(wait: std::time::Duration) -> std::time::Duration {
     wait / (*speedup).max(1)
 }
 
-/// Stands in for `$HOME` and the XDG dirs under test: one fresh, existing
-/// directory per process, so no test reads or writes the user's config or data.
-/// Its name stays short: fixtures nest git objects under it, within Windows' 260-character paths.
-#[cfg(feature = "test-hooks")]
-static TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-#[cfg(feature = "test-hooks")]
-pub fn test_home() -> PathBuf {
-    TEST_HOME
-        .get_or_init(|| {
-            let home = std::env::temp_dir().join(format!(
-                "orx-test-{}",
-                &uuid::Uuid::new_v4().simple().to_string()[..8]
-            ));
-            std::fs::create_dir_all(&home).unwrap();
-            home
-        })
-        .clone()
-}
-
 #[cfg(feature = "test-hooks")]
 pub const TEST_CHILD: &str = "ORX_TEST_CHILD";
 
@@ -327,7 +269,11 @@ pub fn cache_root() -> PathBuf {
     crate::shell_env::var("ORX_CACHE_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| crate::settings::persisted_cache_dir().map(PathBuf::from))
+        .or_else(|| {
+            crate::settings::read_for_paths()?
+                .cache_dir()
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| {
             crate::config::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))

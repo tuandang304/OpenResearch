@@ -24,15 +24,14 @@ use store::Store;
 use system::error::Result;
 
 pub(crate) fn project_run_commands(store: &Store, session_id: &str) -> Result<Vec<String>> {
-    let Some(session) = store.get_chat_session(session_id)? else {
+    let Some(session) = crate::OWNERS.chats.get_chat_session(store, session_id)? else {
         return Ok(Vec::new());
     };
-    let mut commands: Vec<String> = store
-        .list_experiments_by_project(&session.project_id)?
+    let mut commands: Vec<String> = ::runs::experiments(store, &session.project_id)?
         .into_iter()
         .map(|experiment| experiment.run_command)
         .collect();
-    if let Some(project) = store.get_local_project(&session.project_id)? {
+    if let Some(project) = projects::get_local_project(store, &session.project_id)? {
         commands.extend(project.run_command);
     }
     commands.retain(|command| !command.trim().is_empty());
@@ -44,7 +43,7 @@ pub(crate) fn project_run_commands(store: &Store, session_id: &str) -> Result<Ve
 /// The fixed run commands of the chat's project. Best effort: without them the
 /// gate still catches scheduler and provider launches.
 pub(crate) async fn run_commands() -> Vec<String> {
-    let Some(session) = system::session::launching_chat_session() else {
+    let Some(session) = system::shell_env::launching_chat_session() else {
         return Vec::new();
     };
     let path = format!(
@@ -220,7 +219,7 @@ fn script_path(tokens: &[&str], cwd: Option<&Path>) -> Option<PathBuf> {
         return None;
     }
     let path = match candidate.strip_prefix("~/") {
-        Some(rest) => system::config::home_dir()?.join(rest),
+        Some(rest) => system::paths::home_dir()?.join(rest),
         None => PathBuf::from(candidate),
     };
     let path = if path.is_relative() {
@@ -362,7 +361,7 @@ fn contains_tokens(haystack: &[&str], needle: &[&str]) -> bool {
 }
 
 pub async fn take_grant(payload: &Value) -> bool {
-    let Some(session) = system::session::launching_chat_session() else {
+    let Some(session) = system::shell_env::launching_chat_session() else {
         return false;
     };
     let Some(tool) = payload.get("tool_name").and_then(Value::as_str) else {
@@ -402,7 +401,7 @@ mod tests {
     }
 
     fn scratch() -> PathBuf {
-        let dir = system::config::test_root().join(format!("launch-gate-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("orx-launch-gate-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

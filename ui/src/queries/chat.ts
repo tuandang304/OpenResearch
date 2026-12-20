@@ -579,6 +579,15 @@ export const mutInterruptChat = mutations.define({
   describeResult: null,
 });
 
+export const mutStopResearch = mutations.define({
+  id: "chat/research/stop",
+  mutate: (ws: Workspace, sessionId: string) => ws.api.stopResearch(sessionId),
+  optimistic: () => {},
+  key: ({ args: [ws, sessionId] }) => [ws.identity, sessionId],
+  describe: "stop researching",
+  describeResult: null,
+});
+
 export const mutStopBackgroundTask = mutations.define({
   id: "chat/background/stop",
   mutate: (ws: Workspace, sessionId: string, taskId: string) => ws.api.stopBackgroundTask(sessionId, taskId),
@@ -604,6 +613,16 @@ export const mutRecoverChatTurn = mutations.define({
   optimistic: () => {},
   key: ({ args: [ws, sessionId] }) => [ws.identity, sessionId],
   describe: "recover the turn",
+  describeResult: null,
+});
+
+export const mutResumeChat = mutations.define({
+  id: "chat/resume",
+  mutate: (ws: Workspace, sessionId: string, options: TurnOptions) =>
+    ws.api.resumeChat(sessionId, options),
+  optimistic: () => {},
+  key: ({ args: [ws, sessionId] }) => [ws.identity, sessionId],
+  describe: "resume the chat",
   describeResult: null,
 });
 
@@ -666,24 +685,38 @@ export const mutRetryQueuedMessage = mutations.define({
   describeResult: null,
 });
 
+export const mutEditQueuedMessage = mutations.define({
+  id: "chat/queue/edit",
+  mutate: (ws: Workspace, sessionId: string, itemId: string, text: string) => ws.api.editQueuedMessage(sessionId, itemId, text),
+  optimistic({ helpers, args: [ws, sessionId, itemId, text] }) {
+    helpers(ws.queryClient).updateExisting(ws.queries.getChatMessagesQuery(sessionId), (snapshot) => ({
+      ...snapshot,
+      queued: snapshot.queued.map((item) => item.id === itemId ? { ...item, text } : item),
+    }));
+  },
+  key: ({ args: [ws, sessionId] }) => [ws.identity, sessionId],
+  describe: "edit the queued message",
+  describeResult: null,
+});
+
 export const mutSteerQueuedMessage = mutations.define({
   id: "chat/queue/steer",
-  mutate: (ws: Workspace, sessionId: string, itemId: string) => ws.api.steerQueuedMessage(sessionId, itemId),
-  optimistic({ helpers, args: [ws, sessionId, itemId] }) {
+  mutate: (ws: Workspace, sessionId: string, itemId: string, _steerLive: boolean) => ws.api.steerQueuedMessage(sessionId, itemId),
+  optimistic({ helpers, args: [ws, sessionId, itemId, steerLive] }) {
     helpers(ws.queryClient).updateExisting(ws.queries.getChatMessagesQuery(sessionId), (snapshot) => {
       const target = snapshot.queued.find((item) => item.id === itemId);
       if (!target) return snapshot;
+      const remaining = snapshot.queued.filter((item) => item.id !== itemId);
       return {
         ...snapshot,
-        queued: [
-          ...snapshot.queued.filter((item) => item.id !== itemId),
-          { ...target, dispatchState: "steering" as const, canSteer: false },
-        ],
+        queued: steerLive
+          ? [...remaining, { ...target, dispatchState: "steering" as const, canSteer: false }]
+          : remaining,
       };
     });
   },
   key: ({ args: [ws, sessionId] }) => [ws.identity, sessionId],
-  describe: "steer with the queued message",
+  describe: "send the queued message now",
   describeResult: null,
 });
 

@@ -299,9 +299,7 @@ fn rates(measured: &BTreeMap<String, f64>) -> Vec<Rate> {
 }
 
 fn measured_path() -> PathBuf {
-    system::data_dir::data_dir()
-        .join("colab")
-        .join("rates.json")
+    system::paths::data_dir().join("colab").join("rates.json")
 }
 
 fn load_measured() -> BTreeMap<String, f64> {

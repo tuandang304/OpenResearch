@@ -1,5 +1,6 @@
 //! Additive routes for diagnostics and structured measurements.
 use super::*;
+use compute::fork_store::ForkStore as _;
 use store::run_metrics::RunMetrics;
 
 pub(super) async fn compute_doctor(Path(backend): Path<String>) -> ApiResult {

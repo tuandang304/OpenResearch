@@ -678,7 +678,12 @@ async fn openresearch() -> Provider {
             return provider;
         }
     };
-    match tokio::time::timeout(REQUEST_TIMEOUT, account::openresearch::list_catalog(&creds)).await {
+    match tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        account::openresearch::OpenResearch::new(&creds).catalog(),
+    )
+    .await
+    {
         Ok(Ok(catalog)) => provider.offers = cheapest_catalog_offers(catalog.offers),
         Ok(Err(error)) => provider.error = Some(error.to_string()),
         Err(_) => provider.error = Some("OpenResearch did not answer in time.".into()),
@@ -776,7 +781,7 @@ fn own_hardware() -> Vec<Provider> {
 
 /// Whether `~/.ssh/config` names at least one concrete host.
 fn ssh_config_has_host() -> bool {
-    system::config::home_dir()
+    system::paths::home_dir()
         .and_then(|home| std::fs::read_to_string(home.join(".ssh/config")).ok())
         .is_some_and(|raw| {
             raw.lines().any(|line| {

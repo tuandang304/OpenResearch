@@ -1,12 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use agents::opencode::host::PLAYBOOK_REL;
-use projects::git;
+use crate::db::{ChatStore as _, ChatsDb};
+use agents::PLAYBOOK_REL;
+use projects::git::Repo;
 use store::LocalProject;
 use system::error::{anyhow, Result};
-
-const CHAT_FORMAT_REL: &str = ".openresearch/agent/chat-format.md";
-pub const CHAT_FORMAT: &str = include_str!("../../../agent-playbook/chat-format.md");
 
 const SYSTEM_PROMPT: &str = include_str!("../../../SYSTEM_PROMPT.md");
 const SWARM_DIRECTOR_SKILL: &str =
@@ -24,8 +22,8 @@ pub struct ProjectState {
 impl ProjectState {
     fn load(project_id: &str) -> Result<Self> {
         let store = store::Store::open()?;
-        let experiments = store.list_experiments_by_project(project_id)?.len();
-        let runs = store.list_runs_by_project(project_id)?;
+        let experiments = ::runs::experiments(&store, project_id)?.len();
+        let runs = runs::Runs::find(&store, runs::Find::Project(project_id))?;
         let active_runs = runs
             .iter()
             .filter(|run| matches!(run.status.as_str(), "starting" | "running"))
@@ -93,25 +91,24 @@ pub fn playbook_md(project: &LocalProject, state: &ProjectState) -> String {
 }
 
 /// The cross-harness bullet, present only while the user has it turned on.
-fn cross_harness_bullet(session_harness: Option<&str>) -> String {
+fn cross_harness_bullet(session_harness: Option<&agents::Harness>) -> String {
     if !system::settings::cross_harness_review() {
         return String::new();
     }
     let runs_on = session_harness
-        .and_then(agents::chat_harness)
+        .and_then(agents::agent)
         .map_or(String::new(), |harness| {
-            format!(" This session runs on **{}**.", harness.name())
+            format!(" This session runs on **{}**.", harness.spec().name)
         });
     let excluded = system::settings::cross_harness_excluded();
     let allowed = if excluded.is_empty() {
         String::new()
     } else {
-        let names: Vec<_> = agents::registry()
+        let names: Vec<_> = agents::all()
             .into_iter()
-            .filter(|harness| {
-                harness.supports_chat() && !excluded.iter().any(|id| id == harness.id())
-            })
-            .map(|harness| format!("`{}`", harness.id()))
+            .map(|harness| harness.spec().id.to_string())
+            .filter(|id| !excluded.contains(id))
+            .map(|id| format!("`{id}`"))
             .collect();
         if names.is_empty() {
             " The user turned every harness off for review, so do not create cross-harness review chats."
@@ -132,13 +129,18 @@ fn cross_harness_bullet(session_harness: Option<&str>) -> String {
 
 /// The sub-agent limits bullet, present only while the user has them on.
 fn delegation_bullet() -> String {
-    let harnesses: Vec<_> = agents::registry()
+    let harnesses: Vec<(String, String)> = agents::all()
         .into_iter()
-        .filter(|harness| harness.supports_chat())
+        .map(|harness| {
+            (
+                harness.spec().id.to_string(),
+                harness.spec().name.to_string(),
+            )
+        })
         .collect();
     let names: Vec<(&str, &str)> = harnesses
         .iter()
-        .map(|harness| (harness.id(), harness.name()))
+        .map(|(id, name)| (id.as_str(), name.as_str()))
         .collect();
     agents::delegation_policy::delegation_policy().playbook_bullet(&names)
 }
@@ -169,7 +171,7 @@ fn compute_routing_bullet() -> String {
 fn playbook_md_for_session(
     project: &LocalProject,
     state: &ProjectState,
-    session_harness: Option<&str>,
+    session_harness: Option<&agents::Harness>,
 ) -> String {
     let id = &project.id;
     let name = &project.name;
@@ -178,7 +180,7 @@ fn playbook_md_for_session(
     } else {
         "- GitHub publication: disabled"
     };
-    let artifacts = projects::files::files_dir(project)
+    let artifacts = projects::artifacts::dir(project)
         .to_string_lossy()
         .into_owned();
     let paper_line = project.paper_id.as_deref().map_or(String::new(), |p| {
@@ -233,8 +235,7 @@ fn playbook_md_for_session(
         .replace("{paper_line}", &paper_line)
         .replace("{compute_bullet}", &compute_bullet)
         .replace("{artifacts}", &artifacts)
-        .replace("{project_state}", &project_state)
-        .replace("{chat_format}", CHAT_FORMAT_REL);
+        .replace("{project_state}", &project_state);
     let instructions = state.instructions.trim();
     if instructions.is_empty() {
         return playbook;
@@ -248,7 +249,7 @@ fn playbook_md_for_session(
     )
 }
 
-fn append_director_playbook(playbook: String, swarm: &store::StoredSwarm) -> String {
+fn append_director_playbook(playbook: String, swarm: &crate::db::StoredSwarm) -> String {
     let mut facts = vec![
         format!(
             "- Swarm: **{}** (`{}` · status: `{}`)",
@@ -271,7 +272,7 @@ fn append_director_playbook(playbook: String, swarm: &store::StoredSwarm) -> Str
     if let Some(usd) = swarm.config.compute_spend_limit_usd {
         facts.push(format!("- Compute spend limit: ${usd:.2}"));
     }
-    let body = projects::user_skills::strip_frontmatter(SWARM_DIRECTOR_SKILL)
+    let body = projects::skills::strip_frontmatter(SWARM_DIRECTOR_SKILL)
         .unwrap_or(SWARM_DIRECTOR_SKILL)
         .trim();
     format!(
@@ -282,7 +283,7 @@ fn append_director_playbook(playbook: String, swarm: &store::StoredSwarm) -> Str
 }
 
 fn exclude_agent_files(hub: &Path) {
-    let Ok(git_dir) = git::common_git_dir(hub) else {
+    let Ok(git_dir) = Repo::open(hub).common_git_dir() else {
         return;
     };
     let path = git_dir.join("info").join("exclude");
@@ -319,12 +320,20 @@ fn exclude_agent_files(hub: &Path) {
 }
 
 pub fn ensure_playbook(
+    owners: store::Owners,
     project: &LocalProject,
     session_id: &str,
     session_skills_dir: Option<&str>,
 ) -> Result<(PathBuf, PathBuf)> {
     let store = store::Store::open()?;
-    let workdir = git::ensure_session_worktree(&store, project, session_id)?;
+    let workdir = projects::checkout(
+        &store,
+        owners,
+        project,
+        Some(session_id),
+        projects::Create::Yes,
+    )?
+    .root;
     let playbook = workdir.join(PLAYBOOK_REL);
     if let Some(parent) = playbook.parent() {
         std::fs::create_dir_all(parent)
@@ -334,21 +343,14 @@ pub fn ensure_playbook(
     let session_harness = store
         .get_chat_session(session_id)?
         .map(|session| session.harness);
-    let mut rendered = playbook_md_for_session(project, &project_state, session_harness.as_deref());
-    if let Some(swarm) = store.get_swarm_by_companion_session(session_id)? {
+    let mut rendered = playbook_md_for_session(project, &project_state, session_harness.as_ref());
+    if let Some(swarm) = ChatsDb(&store).get_swarm_by_companion_session(session_id)? {
         rendered = append_director_playbook(rendered, &swarm);
     }
     std::fs::write(&playbook, rendered)
         .map_err(|e| anyhow!("Could not write {}: {}", playbook.display(), e))?;
-    let chat_format = workdir.join(CHAT_FORMAT_REL);
-    std::fs::write(&chat_format, CHAT_FORMAT)
-        .map_err(|e| anyhow!("Could not write {}: {}", chat_format.display(), e))?;
-    if let Some(dir) = session_skills_dir {
-        projects::agent_skills::ensure_session_skills(&workdir, dir)?;
-        projects::user_skills::write_into_session(&workdir, dir)?;
-    }
-    projects::latex_templates::write_into_session(&workdir)?;
+    projects::skills::install_into(&workdir, session_skills_dir)?;
     exclude_agent_files(Path::new(&project.repo_path));
-    let _ = projects::files::ensure_dir(project);
+    let _ = system::paths::create_dir_all(&projects::artifacts::dir(project));
     Ok((workdir, playbook))
 }

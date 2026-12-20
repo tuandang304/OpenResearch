@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model_routes::{self, Model, Route};
+use crate::models::routes::{self as model_routes, Model, Route};
 
 /// The user's limits on the helper chats agents create (Settings → Harnesses
 /// → Sub-agent limits). Read fresh on every spawn and playbook rewrite.
@@ -354,8 +354,8 @@ impl DelegationPolicy {
     pub fn limit_routes(&self, mut models: Vec<Model>) -> Vec<Model> {
         for model in &mut models {
             model.routes.retain(|route| {
-                self.allows_harness(&route.harness)
-                    && self.allows_model(&route.harness, &route.model)
+                self.allows_harness(&route.harness.to_string())
+                    && self.allows_model(&route.harness.to_string(), &route.model)
             });
         }
         models.retain(|model| !model.routes.is_empty());
@@ -383,7 +383,7 @@ impl DelegationPolicy {
                     Some(route) => format!("`{}` on {route}", blocked.model),
                     None => format!("`{model}`"),
                 };
-                let wanted = model_routes::canonical(model);
+                let wanted = agents_shared::models::names::canonical(model);
                 let others: Vec<String> = allowed
                     .iter()
                     .find(|candidate| candidate.id == wanted)
@@ -412,7 +412,7 @@ impl DelegationPolicy {
         let mut notes = Vec::new();
         let asked = effort.map(str::trim).filter(|effort| !effort.is_empty());
         let effort = match self
-            .active_rule(&resolved.harness)
+            .active_rule(&resolved.harness.to_string())
             .and_then(|rule| rule.effort.as_deref())
         {
             None => asked.map(str::to_string),
@@ -422,7 +422,7 @@ impl DelegationPolicy {
                         "Effort `{}` was replaced by `{fixed}`, the effort the user set for \
                          sub-agent chats on {}.",
                         asked.unwrap_or_default(),
-                        display(&resolved.harness)
+                        display(&resolved.harness.to_string())
                     ));
                 }
                 if fixed == crate::REASONING_DEFAULT_ID {
@@ -836,7 +836,7 @@ mod tests {
         Route {
             profile: None,
             name: name.into(),
-            harness: harness.into(),
+            harness: agents_contract::Harness::stored(harness),
             model: model.into(),
             free: false,
             efforts: efforts.iter().map(ToString::to_string).collect(),
@@ -876,7 +876,7 @@ mod tests {
         let listed = policy.limit_routes(models.clone());
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].routes.len(), 1);
-        assert_eq!(listed[0].routes[0].harness, "claude-code");
+        assert_eq!(listed[0].routes[0].harness.to_string(), "claude-code");
 
         let refusal = policy
             .delegate_route(&models, "gpt-6.1", None, None)
@@ -890,7 +890,7 @@ mod tests {
         let (route, _, notes) = policy
             .delegate_route(&models, "claude-opus-5.5", None, None)
             .unwrap();
-        assert_eq!(route.harness, "claude-code");
+        assert_eq!(route.harness.to_string(), "claude-code");
         assert!(notes.is_empty());
 
         // A model nobody can run keeps its own error, not a limits refusal.
@@ -906,7 +906,7 @@ mod tests {
         let (route, effort, _) = DelegationPolicy::default()
             .delegate_route(&models, "gpt-6.1", None, Some("xhigh"))
             .unwrap();
-        assert_eq!(route.harness, "codex");
+        assert_eq!(route.harness.to_string(), "codex");
         assert_eq!(effort.as_deref(), Some("xhigh"));
 
         let off = ["claude-code", "codex", "opencode"].map(|id| {

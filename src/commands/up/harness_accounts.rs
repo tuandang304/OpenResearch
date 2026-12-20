@@ -114,11 +114,13 @@ pub(super) async fn remove(Json(req): Json<AccountRef>) -> ApiResult {
 
 /// The harness's own sign-in command, run with the account's home.
 fn login_program(harness: &str) -> Option<(std::path::PathBuf, Vec<String>)> {
-    use agents::{antigravity, claude, codex};
     match harness {
-        "claude-code" => Some((claude::find_claude()?, vec!["auth".into(), "login".into()])),
-        "codex" => Some((codex::find_codex()?, vec!["login".into()])),
-        "antigravity" => Some((antigravity::find_agy()?, Vec::new())),
+        "claude-code" => Some((
+            agents::accounts::find_claude()?,
+            vec!["auth".into(), "login".into()],
+        )),
+        "codex" => Some((agents::accounts::find_codex()?, vec!["login".into()])),
+        "antigravity" => Some((agents::accounts::find_agy()?, Vec::new())),
         _ => None,
     }
 }
@@ -169,9 +171,9 @@ async fn run_login(
     .map_err(|error| error.to_string())?
     .map_err(|error| error.to_string())?;
     let mut output = String::new();
-    let mut screen = super::harness_setup::TerminalScreen {
-        completed: (req.harness == "antigravity")
-            .then_some(super::harness_setup::antigravity_prompt_ready as fn(&str) -> bool),
+    let mut screen = agents::setup::TerminalScreen {
+        completed: agents::agent(&agents::Harness::stored(&req.harness))
+            .and_then(|agent| agent.login_completed()),
         sign_in: None,
     };
     match super::relay_pty(socket, session, Some(&mut output), size, Some(&mut screen)).await {

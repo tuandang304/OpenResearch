@@ -1,12 +1,13 @@
 //! Optional, versioned research measurements. Keep the core run schema untouched.
-//! The table comes from the fork's migration, `migrations/9001_tuna_fork`.
+//! The table comes from the fork's migration, `crates/store/migrations/9001_tuna_fork`.
 use std::collections::BTreeMap;
 
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{schema, Store};
+use super::fork_schema as schema;
+use super::Store;
 use system::error::{anyhow, Result};
 
 diesel::table! {
