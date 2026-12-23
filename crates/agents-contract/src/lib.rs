@@ -276,9 +276,6 @@ pub struct TurnInput {
     pub project_id: String,
     pub turn_id: String,
     pub profile: Option<String>,
-    /// The harness account this turn runs on (`default` is the harness's own
-    /// sign-in); `None` for harnesses without accounts.
-    pub account: Option<String>,
     pub text: String,
     pub native_session_id: Option<String>,
     pub native_fork_at: Option<String>,
@@ -303,8 +300,6 @@ pub struct CompactInput {
     pub session_id: String,
     pub project_id: String,
     pub profile: Option<String>,
-    /// The chat's sticky harness account, so compaction runs where its turns do.
-    pub account: Option<String>,
     pub native_session_id: Option<String>,
     pub model: Option<String>,
     pub reasoning_level: Option<String>,

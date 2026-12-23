@@ -151,7 +151,6 @@ pub(in crate::commands::up) fn remote_route_forbidden(path: &str) -> bool {
             | "/api/alphaxiv/folders"
             | "/api/alphaxiv/papers"
             | "/api/settings/commands/run"
-            | "/api/harnesses/accounts/login"
     ) || path.starts_with("/api/remote/")
         || (path.starts_with("/api/projects/")
             && (path.ends_with("/file/open")

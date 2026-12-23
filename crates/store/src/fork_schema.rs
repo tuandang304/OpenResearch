@@ -41,14 +41,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    chat_usage_samples (execution_id, sample_id) {
-        execution_id -> Text,
-        sample_id -> Text,
-        usage_json -> Jsonb,
-    }
-}
-
-diesel::table! {
     runs (id) {
         id -> Text,
         project_id -> Text,

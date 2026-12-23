@@ -54,7 +54,6 @@ mod event_stream;
 mod fork_settings;
 pub(crate) mod frozen;
 mod git_settings;
-mod harness_accounts;
 mod harness_catalog;
 mod harness_setup;
 mod install_cli;

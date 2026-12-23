@@ -159,38 +159,6 @@ pub fn isolated_session_files(agents: &Path) -> Result<SessionFiles> {
     Ok(sessions)
 }
 
-/// A Claude config home for one extra account: its own credentials and
-/// `.claude.json`, with the user's settings, skills, and plugins linked in, and
-/// transcripts shared with the isolated home so a chat resumes on any account.
-fn prepare_claude_account(home: &Path) -> Result<PathBuf> {
-    let isolated = claude_home(NativeStore::Isolated);
-    let legacy = claude_home(NativeStore::Legacy);
-    std::fs::create_dir_all(isolated.join("projects"))?;
-    prepare_links(
-        home,
-        &legacy,
-        &[
-            legacy.join("settings.json"),
-            legacy.join("settings.local.json"),
-            legacy.join("CLAUDE.md"),
-            legacy.join("plugins"),
-            legacy.join("skills"),
-            isolated.join("projects"),
-        ],
-    )?;
-    Ok(home.to_path_buf())
-}
-
-/// The environment that points Claude Code at an extra account's home.
-pub fn account_env(home: &Path) -> Result<Vec<(&'static str, OsString)>> {
-    let home = prepare_claude_account(home)?;
-    Ok(vec![
-        ("CLAUDE_CONFIG_DIR", home.clone().into_os_string()),
-        // Keeps each account's Keychain entry apart on macOS.
-        ("CLAUDE_SECURESTORAGE_CONFIG_DIR", home.into_os_string()),
-    ])
-}
-
 /// Hands a token Claude Code refreshed in orx's home back to the user's own, so their CLI and
 /// orx's next probe don't spend the rotated refresh token and sign the user out.
 pub fn sync_claude_credentials() -> Result<()> {

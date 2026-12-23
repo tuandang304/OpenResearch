@@ -1,5 +1,5 @@
-//! Settings routes owned by the tuandang304 fork: research tools, harness
-//! accounts, cross-harness review, sub-agent limits and compute routing, plus the compute
+//! Settings routes owned by the tuandang304 fork: research tools,
+//! cross-harness review, sub-agent limits and compute routing, plus the compute
 //! routes in `fork_compute`. `up.rs` mounts them all with one
 //! `.merge(fork_settings::routes())`. See `docs/fork-maintenance.md`.
 
@@ -39,22 +39,6 @@ pub(super) fn routes() -> Router<Server> {
         .route(
             "/api/settings/compute-routing",
             get(compute_routing_settings).post(set_compute_routing_settings),
-        )
-        .route(
-            "/api/harnesses/accounts",
-            get(harness_accounts::list).post(harness_accounts::add),
-        )
-        .route(
-            "/api/harnesses/accounts/update",
-            post(harness_accounts::update),
-        )
-        .route(
-            "/api/harnesses/accounts/remove",
-            post(harness_accounts::remove),
-        )
-        .route(
-            "/api/harnesses/accounts/login",
-            get(harness_accounts::login),
         )
         .route(
             "/api/settings/fork-lit-sources",

@@ -83,11 +83,6 @@ fn spawn_config(ctx: &mut Turn<'_>, native_store: NativeStore) -> SpawnConfig {
         effort: claude_effort(ctx.reasoning_level.as_deref()).map(str::to_string),
         model: ctx.model.clone(),
         native_store,
-        account: agents_shared::harness_accounts::extra_account(
-            ctx.account.as_deref(),
-            native_store,
-        )
-        .map(str::to_string),
         profile: ctx.profile.clone(),
         alphaxiv_signed_in: account::alphaxiv::signed_in(),
         bridge_active: uses_permission_bridge(ctx.permission_mode)
@@ -684,11 +679,6 @@ pub(super) async fn compact(
             effort: claude_effort(input.reasoning_level.as_deref()).map(str::to_string),
             model: input.model.clone(),
             native_store: native_session.store,
-            account: agents_shared::harness_accounts::extra_account(
-                input.account.as_deref(),
-                native_session.store,
-            )
-            .map(str::to_string),
             profile: input.profile.clone(),
             alphaxiv_signed_in: ::account::alphaxiv::signed_in(),
             bridge_active: uses_permission_bridge(input.permission_mode)

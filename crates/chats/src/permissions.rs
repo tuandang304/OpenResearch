@@ -136,13 +136,10 @@ fn files(
                     agents::profiles::home(profile, &agents::Harness::stored("claude-code"))?,
                     Relink::Profile(profile.to_string()),
                 ),
-                None => (
-                    agents::accounts::claude_home(NativeStore::Isolated),
-                    Relink::Isolated,
-                ),
+                None => (agents::claude_home(NativeStore::Isolated), Relink::Isolated),
             };
             let shown = home.join("settings.json");
-            let legacy = agents::accounts::claude_home(NativeStore::Legacy).join("settings.json");
+            let legacy = agents::claude_home(NativeStore::Legacy).join("settings.json");
             let mut marker = shown.clone().into_os_string();
             marker.push(".orx-managed-link");
             let linked = std::fs::symlink_metadata(&shown)
@@ -619,7 +616,7 @@ impl Chats {
         mark_overridden(&mut scopes);
         Ok(PermissionsView {
             scopes,
-            running: agents::accounts::claude_live(session_id).await.is_some(),
+            running: agents::claude_live(session_id).await.is_some(),
         })
     }
 
@@ -649,7 +646,7 @@ impl Chats {
         rule: &str,
         present: bool,
     ) -> Applied {
-        let Some(client) = agents::accounts::claude_live(session_id).await else {
+        let Some(client) = agents::claude_live(session_id).await else {
             return Applied::NextStart;
         };
         let deadline = tokio::time::Instant::now() + system::clock::paced(Duration::from_secs(3));
@@ -841,7 +838,7 @@ fn save_rule(
     let changed = edit_settings_file(&files.write, list, rule, add)?;
     match files.relink {
         Some(Relink::Isolated) => {
-            agents::accounts::prepare_claude(NativeStore::Isolated).map_err(|error| {
+            agents::prepare_claude(NativeStore::Isolated).map_err(|error| {
                 anyhow!(
                     "Saved {}, but couldn't link it into the agent's settings at {}: {error:#}",
                     files.write.display(),

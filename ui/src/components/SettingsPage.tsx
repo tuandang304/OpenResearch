@@ -146,7 +146,7 @@ import { remoteConnection } from "./WorkspaceConnection";
 import { m } from "../paraglide/messages.js";
 import { ComputeDoctor } from "../features/research/ComputeDoctor";
 import { ColabSection, KaggleSection } from "../features/fork/ComputeSections";
-import { ACCOUNT_HARNESSES, HarnessAccountsCard, ComputeRoutingCard, CheckpointStorageCard, DriveStorageCard, fmtUsd, ProviderPricesCard, GcpSection, ForkHarnessCards } from "../features/fork/SettingsCards";
+import { ComputeRoutingCard, CheckpointStorageCard, DriveStorageCard, fmtUsd, ProviderPricesCard, GcpSection, ForkHarnessCards } from "../features/fork/SettingsCards";
 import { autoDir, fmtBytes, fmtClock, ltr } from "../i18n";
 import { setLocale, useLocale } from "../locale";
 import { getLocale, isLocale, type Locale } from "../paraglide/runtime.js";
@@ -328,7 +328,7 @@ function settingsCommandPath(command: string) {
 
 type CommandRun = { command: string; path: string; attempt: number; owner?: string };
 
-export function useCommandRun() {
+function useCommandRun() {
   const [run, setRun] = useState<CommandRun | null>(null);
   const start = (command: string, path: string, owner?: string) =>
     setRun((current) => ({ command, path, owner, attempt: (current?.attempt ?? 0) + 1 }));
@@ -356,7 +356,7 @@ function RunnableNote({ note, className, disabled, resolve = settingsCommandPath
   );
 }
 
-export function CommandRunTerminal({ run, onComplete, onClose }: {
+function CommandRunTerminal({ run, onComplete, onClose }: {
   run: CommandRun | null;
   onComplete: () => void;
   onClose: () => void;
@@ -748,7 +748,6 @@ export function AgentList({ remote, host, onboarding }: {
           onRun={(command, path) => setupRun.start(command, path, h.id)}
         />}
         {!h.installed && h.needsConnectionAdapter && <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{m.acp_adapter_help({ name: h.name })}</p>}
-        {!onboarding && ACCOUNT_HARNESSES.includes(h.id) && <HarnessAccountsCard harness={h} remote={remote} />}
         {(replaceKey || (remove && !acp)) && (
           <div className="mt-3 flex items-center gap-2">
             {replaceKey && <Button size="small" onClick={() => openAuth(h)} aria-haspopup="dialog">{m.settings_replace_key()}</Button>}

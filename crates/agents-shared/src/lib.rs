@@ -2,7 +2,6 @@ pub mod accounts;
 mod cards;
 pub mod detect;
 mod env;
-pub mod harness_accounts;
 pub mod lifecycle;
 pub mod models;
 pub mod native_chats;

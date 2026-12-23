@@ -1,4 +1,3 @@
-pub mod accounts;
 pub mod catalog;
 pub mod commands;
 pub mod delegation_policy;
@@ -34,6 +33,7 @@ pub use agents_acp::{
     SessionState as AcpSessionState,
 };
 pub use agents_antigravity::invocation_sample_id as gate_invocation_sample_id;
+pub use agents_claude::{claude_home, prepare_claude};
 pub use agents_contract::options::{
     HarnessOptions, PermissionMode, PlanActivation, REASONING_DEFAULT_ID,
 };
@@ -65,6 +65,10 @@ pub use registry::{
     resolve_model, shutdown, sign_in_revision, skips_saved_env, spec, start, telemetry_harness,
     unknown_agent, AgentRef, Depth, StarterAgent,
 };
+
+pub async fn claude_live(session_id: &str) -> Option<std::sync::Arc<agents_claude::ClaudeClient>> {
+    agents_claude::host().live(session_id).await
+}
 
 pub fn gate_asks_before_tools(session_id: &str) -> bool {
     let path = agents_antigravity::approvals_path(session_id);

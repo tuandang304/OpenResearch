@@ -18,12 +18,10 @@ use agents_contract::{
 };
 use agents_contract::{Adoption, CompactOutcome, OneShot, OneShotReply, ResumeAction, TurnResult};
 use driver::{interrupt, run_turn};
-pub use process::home::{
-    codex_spawned_threads, isolated_session_files, prepare_codex, prepare_codex_account,
-};
+pub use process::home::{codex_spawned_threads, isolated_session_files};
 pub use process::host::host;
 use process::native::SPEC;
-pub use process::native::{codex_home, find_codex, COPY};
+pub use process::native::{find_codex, COPY};
 pub use process::running_turn_attribution;
 use system::error::Result;
 
