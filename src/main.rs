@@ -151,6 +151,10 @@ enum Command {
     /// an OpenResearch chat; orx writes the report itself.
     Milestone(MilestoneArgs),
 
+    /// Keep this chat researching between the user's messages, or stop. Runs from an
+    /// OpenResearch chat.
+    Research(ResearchArgs),
+
     /// Internal: the Claude plan-mode `PreToolUse` hook body. Reads the hook
     /// payload on stdin and prints an allow decision for read-only `orx`
     /// inspection; not a user command.
@@ -810,6 +814,10 @@ pub enum RemoteHostCommand {
     Restart {
         #[arg(long)]
         expected_instance: String,
+        #[arg(long, hide = true)]
+        require_dashboard_protocol: Option<u32>,
+        #[arg(long, hide = true)]
+        channel: Option<String>,
     },
     Ensure {
         #[arg(long)]
@@ -1033,13 +1041,34 @@ pub struct FeedbackArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct ResearchArgs {
+    #[command(subcommand)]
+    pub command: ResearchCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ResearchCommand {
+    /// Keep this chat working toward an open-ended goal: after each turn, orx asks it to have a
+    /// fresh reviewer check its progress and decide the next step. Run it again to change the goal.
+    Start {
+        /// The goal, in at most 500 characters, such as "beat 1.47 val loss within 2e15 FLOPs".
+        #[arg(allow_hyphen_values = true)]
+        goal: String,
+    },
+    /// End the reviews, once the goal is met, the ideas are exhausted, or only the user can
+    /// unblock the work.
+    Stop {
+        /// Why the work ends here, in at most 500 characters. The status report keeps it.
+        #[arg(allow_hyphen_values = true)]
+        why: String,
+    },
+}
+
+#[derive(Args, Debug)]
 pub struct MilestoneArgs {
     /// What changed, in at most 500 characters, such as "-0.3 BLEU against the baseline".
     #[arg(allow_hyphen_values = true)]
     pub note: String,
-    /// Also stop researching this chat on its own: only after several pivots that all hit the same roadblock. orx refuses until it has asked the chat for 3 direction reviews since the user last wrote or resumed it.
-    #[arg(long)]
-    pub stop: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1150,6 +1179,9 @@ impl DiscoveryPriority {
 
 #[derive(Args, Debug)]
 pub struct VersionArgs {
+    /// Print the version, build identity and dashboard protocol together.
+    #[arg(long, hide = true, conflicts_with_all = ["check", "json", "build_channel", "build_id", "dashboard_protocol"])]
+    pub identity: bool,
     /// Print the desktop build identity.
     #[arg(long, hide = true, conflicts_with_all = ["check", "json", "build_channel", "dashboard_protocol"])]
     pub build_id: bool,
@@ -1180,6 +1212,12 @@ pub struct UpdateArgs {
     /// repeated failures back off.
     #[arg(long, hide = true)]
     pub background: bool,
+    /// Internal: refuse to stage or install a release whose dashboard protocol differs.
+    #[arg(long, hide = true)]
+    pub require_dashboard_protocol: Option<u32>,
+    /// Internal: override the release channel for this update invocation.
+    #[arg(long, hide = true)]
+    pub channel: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1650,6 +1688,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Telemetry(_) => "telemetry",
         Command::Feedback(_) => "feedback",
         Command::Milestone(_) => "milestone",
+        Command::Research(_) => "research",
         Command::PlanGate => "plan-gate",
         Command::InvocationGate => "invocation-gate",
         Command::LaunchGate => "launch-gate",
@@ -1666,8 +1705,15 @@ fn command_name(command: &Command) -> &'static str {
 
 async fn dispatch(command: Command) -> system::error::Result<()> {
     let uses_lock = command_uses_lifecycle_lock(&command);
-    if matches!(&command, Command::Up(args) if args.remote.is_none()) {
-        local::storage::prepare().await?;
+    if let Command::Up(args) = &command {
+        if args.app_window {
+            if let Err(error) = commands::up::relay_stderr() {
+                eprintln!("orx up: could not relay stderr to the app window: {error}");
+            }
+        }
+        if args.remote.is_none() {
+            local::storage::prepare().await?;
+        }
     }
     let lifecycle_lock = uses_lock
         .then(system::lock::open_lifecycle_lock)
@@ -1730,6 +1776,7 @@ async fn dispatch(command: Command) -> system::error::Result<()> {
         Command::Telemetry(args) => commands::telemetry::run(args).await,
         Command::Feedback(args) => commands::feedback::run(args).await,
         Command::Milestone(args) => commands::milestone::run(args).await,
+        Command::Research(args) => commands::research::run(args).await,
         Command::PlanGate => commands::plan_gate::run().await,
         Command::InvocationGate | Command::LaunchGate => unreachable!("handled before dispatch"),
         Command::Mcp => commands::mcp::run().await,

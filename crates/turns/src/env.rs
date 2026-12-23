@@ -146,6 +146,10 @@ impl AgentEnv {
         self.up_port
     }
 
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
     pub fn agent_token(&self, session_id: &str) -> String {
         Sha256::digest(format!("{}:{session_id}", self.agent_key).as_bytes())
             .iter()
@@ -167,14 +171,16 @@ impl AgentEnv {
         })
     }
 
-    pub fn prepare(
+    pub async fn prepare(
         &self,
         cmd: &mut tokio::process::Command,
         session_id: &str,
         harness: &agents::Harness,
         up_port: Option<u16>,
     ) -> Result<()> {
-        set_chat_session_env(cmd, session_id, harness, up_port, self)
+        set_chat_session_env(cmd, session_id, harness, up_port, self)?;
+        system::shell_env::offer_desktop_ssh_agent(cmd.as_std_mut()).await;
+        Ok(())
     }
 }
 

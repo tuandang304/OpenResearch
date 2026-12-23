@@ -496,6 +496,7 @@ pub enum Report<'a> {
     },
     FailureCleared,
     UsageResets(UsageResets),
+    ModelSwitched(&'a str),
     NativeRetry {
         reason: &'a str,
         attempt: i64,
@@ -632,7 +633,7 @@ pub struct Provisions {
 #[async_trait]
 pub trait SessionHost: Send + Sync {
     fn notify(&self, note: SessionNote<'_>);
-    fn prepare_command(&self, command: &mut tokio::process::Command) -> Result<()>;
+    async fn prepare_command(&self, command: &mut tokio::process::Command) -> Result<()>;
     async fn playbook(&self, skills_dir: Option<&'static str>) -> Result<(PathBuf, PathBuf)>;
     fn provisions(&self) -> Provisions;
     fn delegated(&self) -> bool;
