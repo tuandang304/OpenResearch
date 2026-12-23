@@ -5,7 +5,6 @@ use std::time::Duration;
 use crate::ctx::{turn_ctx_from_stored, TurnCtx, TurnOverrides};
 use crate::db::StoredChatTurn;
 use crate::interrupt::StopMode;
-use crate::launch::held_reply;
 use crate::{LeaseGate, Turns};
 use agents::contract::DeliveryState;
 use agents::transcript::WireMessage;
@@ -14,6 +13,7 @@ use system::error::Result;
 
 pub(crate) struct ActiveTurn {
     pub(crate) handle: tokio::task::JoinHandle<()>,
+    pub(crate) stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub(crate) message_id: String,
     pub(crate) turn_id: String,
 }
@@ -89,14 +89,13 @@ impl<'a> Admission<'a> {
         Reservation::adopt(self.host, self.session_id)
     }
 
-    pub async fn launching(self, mut guard: Reservation, turn_id: &str) -> Option<Launching<'a>> {
+    pub fn launching(self, guard: Reservation, turn_id: &str) -> Option<Launching<'a>> {
         let Admission {
             host, mut slots, ..
         } = self;
         let Some(TurnState::Reserved { turn_id: reserved }) = slots.get_mut(&guard.session_id)
         else {
-            drop(slots);
-            guard.release_in_place().await;
+            guard.defuse();
             return None;
         };
         *reserved = Some(turn_id.to_string());
@@ -113,14 +112,6 @@ pub struct Launching<'a> {
 impl Launching<'_> {
     pub fn reservation(&self) -> &Reservation {
         &self.guard
-    }
-
-    pub async fn skip(self) {
-        let Launching {
-            slots, mut guard, ..
-        } = self;
-        drop(slots);
-        guard.release_in_place().await;
     }
 
     pub fn launch(self, start: TurnStart) -> Result<Option<String>> {
@@ -251,7 +242,7 @@ impl Reservation {
             return;
         }
         self.armed = false;
-        let held = held_reply(&self.session_id).await;
+        let held = self.host.held_reply(&self.session_id).await;
         let delegator = Store::open()
             .ok()
             .and_then(|store| self.host.delegator(&store, &self.session_id));
@@ -412,6 +403,9 @@ impl Turns {
                 let mut turns = self.slots.lock().await;
                 if self.deleting_sessions.lock().unwrap().contains(session_id)
                     || turns.contains_key(session_id)
+                    || self
+                        .observer()
+                        .queue_state(session_id, crate::QueueQuery::WaitingForSignIn)
                     || !self.claim_durable_turn(session_id)
                 {
                     None

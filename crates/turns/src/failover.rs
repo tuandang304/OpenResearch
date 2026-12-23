@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use crate::ctx::{TurnCtx, TurnOverrides};
 use crate::db::TurnsDb;
 use crate::slot::TurnState;
-use crate::steer::{SteerReceiver, TurnSettings};
+use crate::steer::SteerReceiver;
 use crate::{sink, Turns};
 use agents::accounts;
 use agents::contract::DeliveryState;
@@ -229,14 +229,14 @@ impl Turns {
             if let Some(route) = &receiver._route {
                 if let Some(sink) = self.steering.lock().unwrap().get_mut(&ctx.session_id) {
                     if sink.tx.same_channel(&route.tx) {
-                        sink.settings = TurnSettings::of(ctx);
+                        sink.planning = ctx.planning();
                     }
                 }
             }
             return;
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        let route = self.register_steering(&ctx.session_id, tx, TurnSettings::of(ctx));
+        let route = self.register_steering(&ctx.session_id, tx, ctx.planning());
         ctx.steering = Some(SteerReceiver {
             rx,
             host: self,
@@ -257,6 +257,10 @@ impl Turns {
 }
 
 impl TurnCtx {
+    fn planning(&self) -> bool {
+        self.plan_mode || self.permission_mode == Some(agents::PermissionMode::Plan)
+    }
+
     /// Start another attempt of this turn after a usage limit: reset the
     /// attempt's delivery state, move the earlier attempt's parts out of the
     /// way, and record the switch as a `harnessFailover` part.
@@ -552,7 +556,7 @@ impl TurnCtx {
                             plan_mode: command_plan.then_some(self.plan_mode),
                             ..TurnOverrides::default()
                         })?;
-                        crate::db::set_chat_turn_settings(&store, &self.turn_id, &settings)
+                        TurnsDb(&store).set_chat_turn_settings(&self.turn_id, &settings)
                     })
                     .and_then(|_| {
                         TurnsDb(&store).begin_usage_execution(

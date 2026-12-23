@@ -74,7 +74,7 @@ older builds ignore this extension; validate migrations when updating upstream.
 
 ## Deep research across harnesses
 
-The bundled [orx-deep-research skill](../agent-skills/orx-deep-research/SKILL.md)
+The bundled [orx-deep-research skill](../shipped-prompts/skills/orx-deep-research/SKILL.md)
 is available to new agent sessions and through:
 
 ```sh

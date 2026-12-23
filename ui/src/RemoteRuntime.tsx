@@ -44,6 +44,9 @@ export const RuntimeContext = createContext<RuntimeInfo | null>(null);
 
 export const usable = (status: RemoteSessionStatus) => status === "connected";
 
+export const sessionPollMs = (...sessions: RemoteSessionInfo[]) =>
+  sessions.some(({ status }) => status === "connecting" || status === "applying" || status === "restarting") ? 250 : 2_000;
+
 function workspaceKey(runtime: RuntimeInfo): string {
   return runtime.kind === "local" ? "local" : `${runtime.session.id}:${runtime.session.installPaths?.database ?? ""}`;
 }
@@ -137,7 +140,7 @@ function applyRemotePreferences(runtime: RuntimeInfo) {
 }
 
 function needsInteractiveSsh(error: string) {
-  return error.includes("ssh ") && error.includes("failed");
+  return /\bssh \S+ failed(?: \(exit \d+\))?: /.test(error);
 }
 
 function connectionPhase(session: RemoteSessionInfo, gatewayError: string | null): RemoteConnection["phase"] | null {
@@ -586,9 +589,10 @@ export function RuntimeRoot() {
     enabled: !launchPlaceholder,
     // Keeps watching the gateway while hidden, but at a slower pace; becoming
     // visible refetches at once (staleTime is 2s).
-    refetchInterval: (query) => query.state.status === "error" || query.state.data?.kind === "ssh"
-      ? (document.visibilityState === "hidden" ? 10_000 : 2_000)
-      : false,
+    refetchInterval: ({ state: { status, data } }) => {
+      const ms = status === "error" ? 2_000 : data?.kind === "ssh" && sessionPollMs(data.session);
+      return ms && document.visibilityState === "hidden" ? 10_000 : ms;
+    },
     refetchIntervalInBackground: true,
   });
   const runtime = runtimeQuery.data ?? null;

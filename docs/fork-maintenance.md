@@ -9,7 +9,7 @@ future upstream change remains compatible.
 | Diagnostics | `src/commands/compute_doctor.rs`, `ui/src/features/research/ComputeDoctor.tsx` | Compute subcommand, settings mount, API route, Colab login probe |
 | Measurements | `src/store/run_metrics.rs`, `src/commands/run_metrics.rs` | Module declarations, `exp metrics` subcommand, API routes |
 | Local API | `src/commands/up/research_tools.rs` | Three routes in `up.rs`; existing workspace/auth handling |
-| Deep research | `agent-skills/orx-deep-research/`, `src/local/deep_research.rs` | Two skill catalogs; scoped exceptions in delegation/literature skills |
+| Deep research | `shipped-prompts/skills/orx-deep-research/`, `src/local/deep_research.rs` | Two skill catalogs; scoped exceptions in delegation/literature skills |
 
 No new dependencies, replacement harness framework or companion-service APIs
 are required. UI strings follow the existing catalogs; compiled assets follow
@@ -40,7 +40,7 @@ git diff --numstat upstream/main -- . ':!ui/dist' ':!ui/messages' \
 | `ui/src/features/fork/computeApi.ts` (Colab, GCP, Kaggle types and calls) | `export * from "./features/fork/computeApi";` in `api.ts` |
 | `src/jobs/{colab,colab_account,colab_accounts,colab_runtimes,gcp,gcp_billing,kaggle,provider_prices}.rs` | `mod` lines in `jobs/mod.rs` and the backend adapters in `compute.rs` |
 | `src/jobs/checkpoints.rs` (checkpoint storage over rclone for GCP and Modal); `CheckpointStorageCard` in `SettingsCards.tsx`; `/api/settings/checkpoints` in `fork_compute.rs` | `pub mod checkpoints;` in `jobs/mod.rs`; the `Checkpoints` subcommand in `compute.rs`; the script wrap and env in `local/modal.rs` and `engine/adapters/modal.rs`; `config::user_home` |
-| `src/jobs/drive_storage.rs` (opt-in Google Drive folder over rclone), `src/commands/compute/drive.rs` (`orx compute drive`), `agent-skills/orx-compute/references/drive.md`; `DriveStorageCard` in `SettingsCards.tsx`; `/api/settings/drive-storage` in `fork_compute.rs` | `pub mod drive_storage;` in `jobs/mod.rs`; `mod drive;` and the `Drive` subcommand in `compute.rs`; the resource entry in `local/agent_skills.rs` and one paragraph in `orx-compute/SKILL.md`; the card mount in `SettingsPage.tsx`; the query in `queries/settings.ts` |
+| `src/jobs/drive_storage.rs` (opt-in Google Drive folder over rclone), `src/commands/compute/drive.rs` (`orx compute drive`), `shipped-prompts/skills/orx-compute/references/drive.md`; `DriveStorageCard` in `SettingsCards.tsx`; `/api/settings/drive-storage` in `fork_compute.rs` | `pub mod drive_storage;` in `jobs/mod.rs`; `mod drive;` and the `Drive` subcommand in `compute.rs`; the resource entry in `local/agent_skills.rs` and one paragraph in `orx-compute/SKILL.md`; the card mount in `SettingsPage.tsx`; the query in `queries/settings.ts` |
 | `src/local/harness/{accounts,failover}.rs`, `src/store/harness_accounts.rs`, `src/commands/up/harness_accounts.rs` | Turn routing in `local/chat/mod.rs`, account homes in `native_store.rs`, harness CLI in `commands/agent.rs` |
 | `migrations/9001_tuna_fork/` (the fork's tables and the two `ui_state` columns), `src/store/fork.rs` (failover, sub-agent access, one-time approvals, harness switch, and the copy of fork tables out of a 0.2.x `orx.db`) | `mod` lines in `store.rs`; two columns in `schema.rs` `ui_state` and two fields on `StoredUiState`; one `fork::import_legacy` call in `store/import.rs` `transfer` |
 

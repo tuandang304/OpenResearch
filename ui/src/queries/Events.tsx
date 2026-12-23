@@ -161,7 +161,8 @@ export function QueryEvents() {
       }
     },
     onUsageChanged() {
-      invalidateFamilies(["getUsage"], scope);
+      if (!isCurrentScope(scope)) return;
+      invalidateFamilies(["getUsage", "getSessionSwarm", "getSwarm"], scope);
     },
     onReconnect() {
       if (!isCurrentScope(scope)) return;

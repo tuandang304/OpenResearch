@@ -76,11 +76,14 @@ pub(in crate::commands::up) async fn require_remote_auth(
     if session {
         next.run(request).await
     } else {
-        ApiError(
-            StatusCode::UNAUTHORIZED,
-            "Remote session authentication required.".into(),
+        (
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            ApiError(
+                StatusCode::UNAUTHORIZED,
+                "Remote session authentication required.".into(),
+            ),
         )
-        .into_response()
+            .into_response()
     }
 }
 
@@ -134,6 +137,7 @@ pub(in crate::commands::up) fn remote_route_forbidden(path: &str) -> bool {
             | "/api/update/restart"
             | "/api/app-window"
             | "/api/app-window/quit"
+            | "/api/headless/hand-off"
             | "/api/update/auto"
             | "/api/update/channel"
             | "/api/update/install-cli"
@@ -205,10 +209,12 @@ pub(crate) async fn track_active(request: axum::extract::Request, next: Next) ->
     if matches!(
         path,
         "/api/events"
+            | "/api/events/ws"
             | "/api/run-events"
             | "/api/v2/hello"
             | "/api/internal/permissions"
             | "/api/headless/stop-if-idle"
+            | "/api/headless/hand-off"
     ) {
         return next.run(request).await;
     }

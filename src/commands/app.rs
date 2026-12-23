@@ -279,6 +279,18 @@ fn native_quit_goes_through_window(system_reason: Option<u32>) -> bool {
 const APP_PORT: u16 = 4792;
 
 #[cfg(desktop_app)]
+fn can_self_update_app() -> bool {
+    !crate::updates::opted_out()
+        && crate::updates::current_channel().is_ok_and(crate::updates::InstallChannel::self_updates)
+}
+
+#[cfg(desktop_app)]
+fn needs_newer_orx(reason: &str) -> bool {
+    reason.contains("was written by a newer orx")
+        || reason.contains("A newer OpenResearch remote host")
+}
+
+#[cfg(desktop_app)]
 pub async fn run() {
     #[cfg(not(target_os = "macos"))]
     let (focus_requests, link) = {
@@ -289,6 +301,23 @@ pub async fn run() {
             None => return,
         }
     };
+    #[cfg(windows)]
+    if wry::webview_version().is_err() {
+        let answer = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("OpenResearch can't open its window")
+            .set_description("Microsoft Edge WebView2, which shows the window, is missing or damaged. Repairing it takes about a minute and may need an administrator. OpenResearch opens when it's done.")
+            .set_buttons(rfd::MessageButtons::OkCancelCustom("Repair".into(), "Quit".into()))
+            .show();
+        if answer != rfd::MessageDialogResult::Custom("Repair".into()) {
+            return;
+        }
+        if let Err(error) = crate::updates::windows::repair_webview2().await {
+            crate::show_error_dialog(&format!("Could not repair WebView2.\n\n{error}"));
+            return;
+        }
+    }
+    crate::updates::note_startup_image();
     #[cfg(target_os = "linux")]
     hydrate_shell_env().await;
     #[cfg(target_os = "linux")]
@@ -296,24 +325,56 @@ pub async fn run() {
     let _telemetry = account::telemetry::TelemetrySession::start_app(crate::OWNERS);
     #[cfg(target_os = "linux")]
     let media_available = media::available().await;
+    #[cfg(target_os = "macos")]
+    tokio::spawn(load_keychain_ssh_keys());
     let discovered = match crate::commands::remote_host::canonical_data_dir() {
         Ok(data_dir) => crate::commands::remote_host::ServerDescriptor::live(&data_dir).await,
         Err(error) => Err(error),
     };
+    #[cfg(unix)]
+    let mut remote_host_port: Option<u16> = None;
+    #[cfg(not(unix))]
+    let remote_host_port: Option<u16> = None;
+    let mut initial_stop: Option<imp::ServerStop> = None;
     match discovered {
         Ok(Some(server)) => {
-            #[cfg(target_os = "macos")]
-            imp::run_event_loop(server.port, None);
-            #[cfg(not(target_os = "macos"))]
-            imp::run_event_loop(
-                server.port,
-                None,
-                #[cfg(target_os = "linux")]
-                media_available,
-                focus_requests,
-                link.as_deref().and_then(link_path),
-            );
-            return;
+            let remote_auth_server = if server.remote_host {
+                Ok(true)
+            } else {
+                crate::commands::remote_host::is_remote_auth_server(server.port).await
+            };
+            match remote_auth_server {
+                Ok(true) => {
+                    #[cfg(unix)]
+                    {
+                        remote_host_port = Some(server.port);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        initial_stop = Some(imp::ServerStop::message(format!(
+                            "An OpenResearch remote host is already running on port {}.",
+                            server.port
+                        )));
+                    }
+                }
+                Ok(false) => {
+                    #[cfg(target_os = "macos")]
+                    imp::run_event_loop(server.port, imp::ServerLaunch::External);
+                    #[cfg(not(target_os = "macos"))]
+                    imp::run_event_loop(
+                        server.port,
+                        imp::ServerLaunch::External,
+                        #[cfg(target_os = "linux")]
+                        media_available,
+                        focus_requests,
+                        link.as_deref().and_then(link_path),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    initial_stop = Some(imp::ServerStop::message(format!("{error:#}")));
+                }
+            }
         }
         Ok(None) => {}
         Err(error) => {
@@ -325,7 +386,9 @@ pub async fn run() {
     // as after a crash the port the agents it left running call. Otherwise a fixed port, since
     // the window's localStorage is keyed by origin, falling back to an ephemeral one when a
     // terminal `orx up` or another app holds it.
-    let port_is_free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    let port_is_free = |port: &u16| {
+        remote_host_port != Some(*port) && std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok()
+    };
     let port = std::env::var(crate::updates::APP_RELAUNCH_PORT_ENV)
         .ok()
         .and_then(|port| port.parse::<u16>().ok())
@@ -338,13 +401,16 @@ pub async fn run() {
                 .map(|a| a.port())
                 .unwrap_or(4791)
         });
-    let server = start_server(port);
+    let launch = match initial_stop {
+        Some(stop) => imp::ServerLaunch::Stopped(stop),
+        None => imp::ServerLaunch::Managed(start_server(port)),
+    };
     #[cfg(target_os = "macos")]
-    imp::run_event_loop(port, Some(server));
+    imp::run_event_loop(port, launch);
     #[cfg(not(target_os = "macos"))]
     imp::run_event_loop(
         port,
-        Some(server),
+        launch,
         #[cfg(target_os = "linux")]
         media_available,
         focus_requests,
@@ -352,9 +418,26 @@ pub async fn run() {
     );
 }
 
+#[cfg(target_os = "macos")]
+async fn load_keychain_ssh_keys() {
+    let loaded = system::process::tokio_command("/usr/bin/ssh-add")
+        .arg("--apple-load-keychain")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    match loaded {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => eprintln!(
+            "openresearch app: could not load the SSH keys saved in Keychain: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) => eprintln!("openresearch app: could not run ssh-add: {error}"),
+    }
+}
+
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub fn run_dev(port: u16) {
-    imp::run_event_loop(port, None);
+    imp::run_event_loop(port, imp::ServerLaunch::External);
 }
 
 #[cfg(desktop_app)]
@@ -834,7 +917,27 @@ mod imp {
     #[cfg(target_os = "macos")]
     use wry::{WebViewBuilderExtMacos, WebViewExtMacOS};
 
+    pub(super) enum ServerLaunch {
+        External,
+        Managed(std::io::Result<std::process::Child>),
+        Stopped(ServerStop),
+    }
+
+    #[derive(Clone, Copy)]
+    enum StopAction {
+        Restart,
+        Update,
+        Quit,
+    }
+
+    #[derive(Clone, Copy)]
+    enum StartCard {
+        Slow,
+        Migrating,
+    }
+
     enum UserEvent {
+        SlowStart(Option<f64>),
         ServerReady,
         EngineBusy(bool),
         LoadTimedOut,
@@ -853,8 +956,10 @@ mod imp {
         CloseAnswer(super::CloseAnswer),
         ServerExited(ServerStop),
         AskAfterStop(ServerStop),
-        StopAnswer(bool),
+        StopAnswer(StopAction),
         StartServer,
+        StartUpdate,
+        UpdateFinished(Result<crate::commands::update::AppUpdateOutcome, String>),
         StoppedAsked,
         #[cfg(any(windows, target_os = "macos"))]
         SyncWindowState,
@@ -902,12 +1007,13 @@ mod imp {
 
     pub(super) fn run_event_loop(
         port: u16,
-        server: Option<std::io::Result<std::process::Child>>,
+        launch: ServerLaunch,
         #[cfg(target_os = "linux")] media_available: bool,
         #[cfg(not(target_os = "macos"))] focus_requests: super::instance::FocusRequests,
         #[cfg(not(target_os = "macos"))] launch_path: Option<String>,
     ) {
-        let external_server = server.is_none();
+        let external_server = matches!(launch, ServerLaunch::External);
+        let starting_server = !matches!(launch, ServerLaunch::Stopped(_));
         let origin = format!(
             "http://{}:{port}",
             if external_server {
@@ -927,15 +1033,21 @@ mod imp {
             intercept_native_quit();
         }
 
-        if let Some(server) = server {
+        if !external_server {
             let _ = SERVER_PORT.set(port);
-            match server {
-                Ok(server) => watch_server(server, event_loop.create_proxy()),
-                Err(error) => {
-                    let _ = event_loop
-                        .create_proxy()
-                        .send_event(UserEvent::ServerExited(ServerStop::not_started(&error)));
-                }
+        }
+        match launch {
+            ServerLaunch::External => {}
+            ServerLaunch::Managed(Ok(server)) => watch_server(server, event_loop.create_proxy()),
+            ServerLaunch::Managed(Err(error)) => {
+                let _ = event_loop
+                    .create_proxy()
+                    .send_event(UserEvent::ServerExited(ServerStop::not_started(&error)));
+            }
+            ServerLaunch::Stopped(stop) => {
+                let _ = event_loop
+                    .create_proxy()
+                    .send_event(UserEvent::ServerExited(stop));
             }
         }
 
@@ -965,13 +1077,8 @@ mod imp {
             });
         }
 
-        let ready = event_loop.create_proxy();
-        tokio::spawn(async move {
-            serving(external_server, port).await;
-            let _ = ready.send_event(UserEvent::ServerReady);
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            let _ = ready.send_event(UserEvent::LoadTimedOut);
-        });
+        let mut start =
+            starting_server.then(|| await_start(external_server, port, event_loop.create_proxy()));
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -996,7 +1103,9 @@ mod imp {
                     _ => None,
                 };
                 let event = match action {
-                    _ if event.id.as_ref() == "app.quit" => UserEvent::Close,
+                    _ if matches!(event.id.as_ref(), "app.quit" | "window.close") => {
+                        UserEvent::Close
+                    }
                     Some(action) => UserEvent::Zoom(action),
                     None => UserEvent::Menu(event.id),
                 };
@@ -1049,10 +1158,30 @@ mod imp {
         let shown = Rc::new(Cell::new(false));
         let page_ready = Rc::new(Cell::new(false));
         let replaced = Rc::new(RefCell::new(HashMap::new()));
+        let update_ipc_message = format!("server:update:{}", uuid::Uuid::new_v4());
+        let update_ipc_script = format!(
+            "(() => {{\
+             const expectedOrigin = {};\
+             const signed = {};\
+             if (window.self !== window.top) return;\
+             Object.defineProperty(window, '__orxRequestServerUpdate', {{\
+               value: () => {{\
+                 if (window.self === window.top && window.location.origin === expectedOrigin) {{\
+                   window.ipc?.postMessage(signed);\
+                 }}\
+               }},\
+               configurable: false,\
+               writable: false,\
+             }});\
+             }})();",
+            serde_json::to_string(&origin).unwrap_or_else(|_| "\"\"".into()),
+            serde_json::to_string(&update_ipc_message).unwrap_or_else(|_| "\"\"".into()),
+        );
         let builder = WebViewBuilder::new()
             .with_accept_first_mouse(true)
             .with_transparent(material)
             .with_initialization_script("window.__ORX_DESKTOP__ = true;")
+            .with_initialization_script_for_main_only(update_ipc_script, true)
             .with_initialization_script_for_main_only(
                 include_str!("desktop_zoom.js")
                     .replace("__ORX_ZOOM_PLATFORM__", std::env::consts::OS),
@@ -1114,12 +1243,10 @@ mod imp {
         let builder = builder.with_ipc_handler({
             #[cfg(not(target_os = "linux"))]
             let window = window.clone();
-            #[cfg(target_os = "macos")]
             let origin = origin.clone();
             let proxy = event_loop.create_proxy();
             move |request| {
                 let message = request.body().as_str();
-                #[cfg(target_os = "macos")]
                 let from_dashboard = super::is_dashboard_url(&request.uri().to_string(), &origin);
                 match message {
                     "page-zoom:sync" => {
@@ -1140,10 +1267,13 @@ mod imp {
                     "close:asking" => {
                         let _ = proxy.send_event(UserEvent::CloseAsked);
                     }
-                    "server:start" => {
+                    "server:start" if from_dashboard => {
                         let _ = proxy.send_event(UserEvent::StartServer);
                     }
-                    "server:asking" => {
+                    message if from_dashboard && message == update_ipc_message => {
+                        let _ = proxy.send_event(UserEvent::StartUpdate);
+                    }
+                    "server:asking" if from_dashboard => {
                         let _ = proxy.send_event(UserEvent::StoppedAsked);
                     }
                     "app:quit" => {
@@ -1306,10 +1436,13 @@ mod imp {
         #[cfg(target_os = "macos")]
         align_traffic_lights(&window, zoom_percent);
         let mut quit = Quit::No;
+        let mut starting = None;
         let mut ask = Ask::No;
         let mut idle = crate::commands::up::api_v2::Idle::default();
         let started = Instant::now();
-        let mut server_running = !external_server;
+        let mut server_running = !external_server && starting_server;
+        let mut updating = false;
+        let mut last_stop: Option<ServerStop> = None;
         let mut stopped_asked: Option<(Instant, ServerStop)> = None;
         let proxy = event_loop.create_proxy();
         let mut links = DeepLinks {
@@ -1369,6 +1502,38 @@ mod imp {
                     begin_quit(&mut quit, &window, &webview, control_flow);
                 }
             }
+            Event::UserEvent(UserEvent::SlowStart(migrated))
+                if matches!(quit, Quit::No) && server_running && !links.server_ready && !super::windowless() =>
+            {
+                match (starting, migrated) {
+                    (Some(StartCard::Migrating), Some(migrated)) => {
+                        let _ = webview.evaluate_script(&format!(
+                            "for (const bar of document.querySelectorAll('progress')) bar.value = Math.max(bar.value, {migrated})"
+                        ));
+                    }
+                    (_, Some(migrated)) => {
+                        starting = Some(StartCard::Migrating);
+                        let _ = webview.load_html(&progress_html(
+                            "Updating your chats",
+                            "OpenResearch is changing how it stores your chats, so they load faster. This is a one-time migration.",
+                            &BAR_HTML.replace("{value}", &migrated.to_string()),
+                        ));
+                    }
+                    (None, None) => {
+                        starting = Some(StartCard::Slow);
+                        let _ = webview.load_html(&progress_html(
+                            "Starting OpenResearch",
+                            "This is taking longer than usual.",
+                            SPINNER_HTML,
+                        ));
+                    }
+                    (Some(_), None) => {}
+                }
+                if !shown.replace(true) {
+                    window.set_visible(true);
+                    window.set_focus();
+                }
+            }
             Event::UserEvent(UserEvent::ServerReady) if matches!(quit, Quit::No) && !links.server_ready => {
                 if super::windowless() {
                     links.server_ready = true;
@@ -1383,7 +1548,15 @@ mod imp {
                 window.set_visible(true);
                 window.set_focus();
             }
-            Event::UserEvent(UserEvent::Close) => {
+            Event::UserEvent(UserEvent::Close)
+            | Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if matches!(quit, Quit::No) && server_running && !links.server_ready {
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
                 let page_ready = links.page_ready.get();
                 close_window(external_server, page_ready, &mut quit, &mut ask, &window, &webview, control_flow);
             }
@@ -1402,6 +1575,10 @@ mod imp {
             }
             Event::UserEvent(UserEvent::ServerExited(stop)) => {
                 server_running = false;
+                if let Some(start) = start.take() {
+                    start.abort();
+                }
+                last_stop = Some(stop.clone());
                 if !matches!(quit, Quit::No) {
                     *control_flow = ControlFlow::Exit;
                 } else if links.page_ready.get() && !super::windowless() {
@@ -1413,6 +1590,7 @@ mod imp {
                     stopped_asked = Some((deadline, stop));
                     *control_flow = ControlFlow::WaitUntil(deadline);
                 } else {
+                    let _ = webview.load_url("about:blank");
                     let _ = proxy.send_event(UserEvent::AskAfterStop(stop));
                 }
             }
@@ -1429,7 +1607,7 @@ mod imp {
                     "window.dispatchEvent(new CustomEvent('orx:screenshot', {{ detail: {detail} }}));"
                 ));
             }
-            Event::UserEvent(UserEvent::AskAfterStop(stop)) if !server_running && matches!(quit, Quit::No) => {
+            Event::UserEvent(UserEvent::AskAfterStop(stop)) if !server_running && !updating && matches!(quit, Quit::No) => {
                 #[cfg(target_os = "macos")]
                 {
                     super::WINDOWLESS.send_replace(false);
@@ -1438,31 +1616,83 @@ mod imp {
                 }
                 ask_after_stop(&window, &stop);
             }
-            Event::UserEvent(UserEvent::StopAnswer(restart)) if !server_running && matches!(quit, Quit::No) => {
-                if !restart {
+            Event::UserEvent(UserEvent::StopAnswer(action)) if !server_running && !updating && matches!(quit, Quit::No) => {
+                match action {
+                    StopAction::Quit => {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    StopAction::Restart => {
+                        let current = links.page_ready.get().then(|| webview.url().ok()).flatten();
+                        links.pending = current
+                            .as_deref()
+                            .and_then(|url| url.strip_prefix(origin.as_str()))
+                            .filter(|path| path.starts_with('/'))
+                            .map(str::to_owned)
+                            .or(links.pending.take());
+                        links.server_ready = false;
+                        let _ = proxy.send_event(UserEvent::StartServer);
+                    }
+                    StopAction::Update => {
+                        let _ = proxy.send_event(UserEvent::StartUpdate);
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::StartUpdate)
+                if !server_running
+                    && !updating
+                    && matches!(quit, Quit::No)
+                    && last_stop.as_ref().is_some_and(|stop| stop.can_update) =>
+            {
+                updating = true;
+                if !links.page_ready.get() && !super::windowless() {
+                    let _ = webview.load_html(&progress_html(
+                        "Updating OpenResearch",
+                        "Downloading and installing…",
+                        SPINNER_HTML,
+                    ));
+                }
+                let done = proxy.clone();
+                tokio::spawn(async move {
+                    let result = crate::commands::update::run_for_app()
+                        .await
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = done.send_event(UserEvent::UpdateFinished(result));
+                });
+            }
+            Event::UserEvent(UserEvent::UpdateFinished(result)) if updating => {
+                updating = false;
+                if !matches!(quit, Quit::No) {
                     *control_flow = ControlFlow::Exit;
                     return;
                 }
-                let current = links.page_ready.get().then(|| webview.url().ok()).flatten();
-                links.pending = current
-                    .as_deref()
-                    .and_then(|url| url.strip_prefix(origin.as_str()))
-                    .filter(|path| path.starts_with('/'))
-                    .map(str::to_owned)
-                    .or(links.pending.take());
-                links.server_ready = false;
-                let _ = proxy.send_event(UserEvent::StartServer);
+                match result {
+                    Ok(crate::commands::update::AppUpdateOutcome::Updated) => {
+                        links.server_ready = false;
+                        let _ = proxy.send_event(UserEvent::StartServer);
+                    }
+                    Ok(crate::commands::update::AppUpdateOutcome::UpToDate(message))
+                    | Err(message) => {
+                        if links.page_ready.get() && !super::windowless() {
+                            let detail = serde_json::json!({ "error": message });
+                            let _ = webview.evaluate_script(&format!(
+                                "window.dispatchEvent(new CustomEvent('orx:server-update-failed', {{ detail: {detail} }}));"
+                            ));
+                        } else {
+                            let _ = webview.load_url("about:blank");
+                            let stop = ServerStop::update_notice(message, last_stop.as_ref());
+                            let _ = proxy.send_event(UserEvent::AskAfterStop(stop));
+                        }
+                    }
+                }
             }
-            Event::UserEvent(UserEvent::StartServer) if !server_running && matches!(quit, Quit::No) => {
+            Event::UserEvent(UserEvent::StartServer) if !server_running && !updating && matches!(quit, Quit::No) => {
                 match super::start_server(port) {
                     Ok(server) => {
                         server_running = true;
+                        last_stop = None;
+                        starting = None;
                         watch_server(server, proxy.clone());
-                        let ready = proxy.clone();
-                        tokio::spawn(async move {
-                            serving(false, port).await;
-                            let _ = ready.send_event(UserEvent::ServerReady);
-                        });
+                        start = Some(await_start(false, port, proxy.clone()));
                     }
                     Err(error) => {
                         let _ = proxy.send_event(UserEvent::ServerExited(ServerStop::not_started(&error)));
@@ -1500,11 +1730,6 @@ mod imp {
                     page_fullscreen = !page_fullscreen;
                     sync_root_flag(&webview, "data-fullscreen", page_fullscreen);
                 }
-            }
-            #[cfg(target_os = "macos")]
-            Event::UserEvent(UserEvent::Menu(id)) if id.as_ref() == "window.close" => {
-                let page_ready = links.page_ready.get();
-                close_window(external_server, page_ready, &mut quit, &mut ask, &window, &webview, control_flow);
             }
             #[cfg(target_os = "macos")]
             Event::UserEvent(UserEvent::MenuSpec(spec)) => match build_menu(&spec) {
@@ -1575,13 +1800,6 @@ mod imp {
                 window.set_minimized(false);
                 window.set_visible(true);
                 window.set_focus();
-            }
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                let page_ready = links.page_ready.get();
-                close_window(external_server, page_ready, &mut quit, &mut ask, &window, &webview, control_flow);
             }
             #[cfg(target_os = "macos")]
             Event::Reopen { .. } if matches!(quit, Quit::No) => {
@@ -1684,13 +1902,47 @@ mod imp {
             .is_some_and(|proxy| proxy.send_event(event).is_ok())
     }
 
-    #[derive(Debug, serde::Serialize)]
-    struct ServerStop {
+    #[derive(Debug, Clone, serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct ServerStop {
         reason: Option<String>,
         log: String,
+        can_update: bool,
+        prefer_update: bool,
     }
 
     impl ServerStop {
+        fn build(reason: Option<String>, log: String) -> Self {
+            let can_update = super::can_self_update_app();
+            let prefer_update = can_update && reason.as_deref().is_some_and(super::needs_newer_orx);
+            Self {
+                reason,
+                log,
+                can_update,
+                prefer_update,
+            }
+        }
+
+        pub(super) fn message(reason: String) -> Self {
+            Self::build(Some(reason), String::new())
+        }
+
+        fn update_notice(message: String, previous: Option<&Self>) -> Self {
+            let mut log = String::new();
+            if let Some(prev) = previous {
+                if let Some(reason) = &prev.reason {
+                    log.push_str(reason);
+                }
+                if !prev.log.is_empty() {
+                    if !log.is_empty() {
+                        log.push('\n');
+                    }
+                    log.push_str(&prev.log);
+                }
+            }
+            Self::build(Some(message), log)
+        }
+
         fn read(mut lines: Vec<String>, exit: Option<(Option<i32>, String)>) -> Self {
             let mut reason = None;
             if exit.as_ref().is_some_and(|(code, _)| *code == Some(1)) {
@@ -1699,20 +1951,105 @@ mod imp {
                 }
             }
             lines.extend(exit.map(|(_, exit)| exit));
-            Self {
-                reason,
-                log: lines.join("\n"),
-            }
+            Self::build(reason, lines.join("\n"))
         }
 
         fn not_started(error: &std::io::Error) -> Self {
             let reason = format!("Could not start OpenResearch's server: {error}");
             eprintln!("openresearch app: {reason}");
-            Self {
-                reason: Some(reason),
-                log: String::new(),
-            }
+            Self::build(Some(reason), String::new())
         }
+    }
+
+    const PROGRESS_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  html, body {
+    margin: 0; height: 100%; display: flex; align-items: center; justify-content: center;
+    background: Canvas; color: CanvasText;
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  .card {
+    width: 420px; max-width: calc(100vw - 40px); padding: 24px;
+    border-radius: 12px; border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  }
+  h2 { margin: 0; font-size: 18px; font-weight: 500; }
+  p { margin: 8px 0 0; display: flex; align-items: center; gap: 8px; opacity: 0.6; }
+  progress {
+    appearance: none; display: block; width: 100%; height: 4px; margin-top: 20px;
+    border: 0; border-radius: 2px; overflow: hidden;
+  }
+  progress::-webkit-progress-bar { background: color-mix(in srgb, CanvasText 15%, transparent); }
+  progress::-webkit-progress-value { background: CanvasText; transition: width 0.5s linear; }
+  .spin {
+    width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0;
+    border: 2px solid color-mix(in srgb, currentColor 30%, transparent); border-top-color: currentColor;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+  .caption { position: fixed; inset: 0 0 auto; height: 32px; display: flex; justify-content: flex-end; }
+  .caption button {
+    width: 46px; border: 0; background: none; color: inherit;
+    font: 12px "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  }
+  .caption button:hover { background: ButtonFace; }
+</style>
+</head>
+<body>
+  {caption}
+  <div class="card" role="alertdialog" aria-busy="true">
+    <h2>{title}</h2>
+    {body}
+  </div>
+</body>
+</html>"#;
+
+    const WINDOWS_CAPTION_HTML: &str = r#"<div class="caption" onmousedown="if (event.target === this) ipc.postMessage('titlebar:drag')">
+    <button title="Minimize" aria-label="Minimize" onclick="ipc.postMessage('titlebar:minimize')">&#xE921;</button>
+    <button title="Close" aria-label="Close" onclick="ipc.postMessage('titlebar:close')">&#xE8BB;</button>
+  </div>"#;
+
+    const SPINNER_HTML: &str =
+        r#"<p><span class="spin" aria-hidden="true"></span><span>{body}</span></p>"#;
+
+    const BAR_HTML: &str = r#"<p>{body}</p>
+    <progress value="{value}" aria-label="{title}"></progress>"#;
+
+    fn progress_html(title: &str, body: &str, progress: &str) -> String {
+        let caption = if cfg!(windows) {
+            WINDOWS_CAPTION_HTML
+        } else {
+            ""
+        };
+        PROGRESS_HTML
+            .replace("{caption}", caption)
+            .replace("{body}", &progress.replace("{body}", body))
+            .replace("{title}", title)
+    }
+
+    fn await_start(
+        external_server: bool,
+        port: u16,
+        proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let ready = serving(external_server, port);
+            tokio::pin!(ready);
+            let data = system::paths::data_dir();
+            let mut wait = Duration::from_secs(2);
+            while tokio::time::timeout(wait, &mut ready).await.is_err() {
+                let _ =
+                    proxy.send_event(UserEvent::SlowStart(crate::store_import::progress(&data)));
+                wait = Duration::from_millis(500);
+            }
+            let _ = proxy.send_event(UserEvent::ServerReady);
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let _ = proxy.send_event(UserEvent::LoadTimedOut);
+        })
     }
 
     async fn serving(external_server: bool, port: u16) {
@@ -1721,7 +2058,17 @@ mod imp {
         } else {
             "127.0.0.1"
         };
-        while tokio::net::TcpStream::connect((host, port)).await.is_err() {
+        let Ok(client) = system::net::loopback_client().build() else {
+            return;
+        };
+        let url = format!("http://{host}:{port}/api/health");
+        while client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .is_err()
+        {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -2277,35 +2624,68 @@ mod imp {
         let description = description.trim_end();
 
         #[cfg(target_os = "macos")]
-        ask_in_sheet(
-            window,
-            title,
-            description,
-            &["Restart", "Quit"],
-            true,
-            |chosen| {
-                send_later(UserEvent::StopAnswer(chosen == 0));
-            },
-        );
+        {
+            let buttons: Vec<(&str, StopAction)> = if stop.can_update && stop.prefer_update {
+                vec![
+                    ("Update", StopAction::Update),
+                    ("Restart", StopAction::Restart),
+                    ("Quit", StopAction::Quit),
+                ]
+            } else if stop.can_update {
+                vec![
+                    ("Restart", StopAction::Restart),
+                    ("Update", StopAction::Update),
+                    ("Quit", StopAction::Quit),
+                ]
+            } else {
+                vec![("Restart", StopAction::Restart), ("Quit", StopAction::Quit)]
+            };
+            let labels: Vec<&str> = buttons.iter().map(|(label, _)| *label).collect();
+            ask_in_sheet(window, title, description, &labels, true, move |chosen| {
+                let action = buttons
+                    .get(chosen)
+                    .map(|(_, action)| *action)
+                    .unwrap_or(StopAction::Quit);
+                send_later(UserEvent::StopAnswer(action));
+            });
+        }
         #[cfg(windows)]
-        let restart = {
+        let action = {
+            let buttons = if stop.can_update && stop.prefer_update {
+                rfd::MessageButtons::YesNoCancelCustom(
+                    "Update".into(),
+                    "Restart".into(),
+                    "Quit".into(),
+                )
+            } else if stop.can_update {
+                rfd::MessageButtons::YesNoCancelCustom(
+                    "Restart".into(),
+                    "Update".into(),
+                    "Quit".into(),
+                )
+            } else {
+                rfd::MessageButtons::OkCancelCustom("Restart".into(), "Quit".into())
+            };
             let dialog = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title(title)
                 .set_description(description)
-                .set_buttons(rfd::MessageButtons::OkCancelCustom(
-                    "Restart".into(),
-                    "Quit".into(),
-                ));
+                .set_buttons(buttons);
             let dialog = if window.is_visible() {
                 dialog.set_parent(window)
             } else {
                 dialog
             };
-            matches!(dialog.show(), rfd::MessageDialogResult::Custom(label) if label == "Restart")
+            match dialog.show() {
+                rfd::MessageDialogResult::Custom(label) if label == "Update" => StopAction::Update,
+                rfd::MessageDialogResult::Custom(label) if label == "Restart" => {
+                    StopAction::Restart
+                }
+                _ => StopAction::Quit,
+            }
         };
         #[cfg(target_os = "linux")]
-        let restart = {
+        let action = {
             use gtk::prelude::*;
             use tao::platform::unix::WindowExtUnix;
 
@@ -2317,14 +2697,25 @@ mod imp {
                 .secondary_text(description)
                 .build();
             dialog.add_button("Quit", gtk::ResponseType::Reject);
+            if stop.can_update {
+                dialog.add_button("Update", gtk::ResponseType::Other(0));
+            }
             dialog.add_button("Restart", gtk::ResponseType::Accept);
-            dialog.set_default_response(gtk::ResponseType::Accept);
+            dialog.set_default_response(if stop.can_update && stop.prefer_update {
+                gtk::ResponseType::Other(0)
+            } else {
+                gtk::ResponseType::Accept
+            });
             let response = dialog.run();
             dialog.close();
-            response == gtk::ResponseType::Accept
+            match response {
+                gtk::ResponseType::Other(0) if stop.can_update => StopAction::Update,
+                gtk::ResponseType::Accept => StopAction::Restart,
+                _ => StopAction::Quit,
+            }
         };
         #[cfg(not(target_os = "macos"))]
-        send_later(UserEvent::StopAnswer(restart));
+        send_later(UserEvent::StopAnswer(action));
     }
 
     /// An alert drawn in this process as a sheet on the window, calling `answered` with the index

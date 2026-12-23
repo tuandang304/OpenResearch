@@ -1,4 +1,4 @@
-import { memo, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useState, useSyncExternalStore } from "react";
 import { useWorkspace } from "../../workspace";
 import { AgentMessageCards } from "../AgentMessageCard";
 import { LOCAL_PREFIX, SHELL_TOOL } from "../../queries/chatState";
@@ -47,11 +47,19 @@ export function messageHasVisibleContent(m: ChatMessage, activePermissionId?: st
   return m.parts.some((part) => partIsVisible(part, activePermissionId));
 }
 
-function PendingUploadBar({ uploadIds }: { uploadIds: number[] }) {
+function PendingSendStatus({ message }: { message: ChatMessage }) {
   const { uploads } = useWorkspace().composers;
   useSyncExternalStore(uploads.subscribe, uploads.version, uploads.version);
-  const status = uploads.summary(uploadIds);
-  if (!status.uploading) return <div aria-hidden="true" className="h-7" />;
+  const [showSending, setShowSending] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setShowSending(true), message.createdAt + 1_000 - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [message.createdAt]);
+
+  const status = uploads.summary(message.uploadIds ?? []);
+  if (!status.uploading) {
+    return <div role="status" className="h-7 pe-1 pt-1 text-xs text-subtext">{showSending && m.chat_sending()}</div>;
+  }
   const progressText = status.finishing
     ? m.chat_upload_finishing()
     : status.count > 1
@@ -210,6 +218,8 @@ export const Message = memo(({
   onOpenPlan,
   onOpenSubagent,
   delegatesAt,
+  reviewer,
+  reviewing,
   onOpenDelegate,
   busy = false,
   recoveringTurnId,
@@ -247,6 +257,8 @@ export const Message = memo(({
   onOpenPlan?: (plan: string, promptId: string, intent: TabOpenIntent) => void;
   onOpenSubagent?: OpenSubagent;
   delegatesAt?: ReadonlyMap<string, DelegateRow[]>;
+  reviewer?: DelegateRow;
+  reviewing?: boolean;
   onOpenDelegate?: (sessionId: string) => void;
   busy?: boolean;
   recoveringTurnId?: string | null;
@@ -288,6 +300,9 @@ export const Message = memo(({
             runExperimentName={runExperimentName}
             onOpenFile={onOpenFile}
             onOpenRun={onOpenRun}
+            reviewer={reviewer}
+            reviewing={reviewing}
+            onOpenDelegate={onOpenDelegate}
           />
         </div>
       );
@@ -368,9 +383,7 @@ export const Message = memo(({
           <AttachmentGallery attachments={attachments} />
         </div>
         {forkCount === undefined ? message.id.startsWith(LOCAL_PREFIX) && (
-          message.uploadIds?.length
-            ? <PendingUploadBar uploadIds={message.uploadIds} />
-            : <div aria-hidden="true" className="h-7" />
+          message.completedAt ? <div aria-hidden="true" className="h-7" /> : <PendingSendStatus message={message} />
         ) : (
           <ForkControls
             text={text}
@@ -393,7 +406,6 @@ export const Message = memo(({
   const localErrors = responses.filter((turn) => turn.id.startsWith(`${LOCAL_PREFIX}senderr-`));
   const sent = responses.filter((turn) => !turn.id.startsWith(`${LOCAL_PREFIX}senderr-`));
   const responseTurns = sent.map(splitResponseTurn);
-  const latestResponse = latestTurnIndex(sent);
   const turns = responseTurns.map((turn) => turn.message);
   const response = splitResponseParts(turns, predictTextTail, replies);
   const asking = response.answer.some((part) => part.type === "prompt" && !part.prompt?.resolved);
@@ -449,7 +461,7 @@ export const Message = memo(({
         onOpenDelegate,
         predictTextTail,
       }} />}
-      {responseTurns.map(({ message: turn, turnStatus, usageLimit, temporaryApiError }, index) => turnStatus && (
+      {responseTurns.map(({ message: turn, turnStatus, usageLimit, temporaryApiError }) => turnStatus && (
         <TurnStatusRow
           key={turn.id}
           part={turnStatus}
@@ -457,8 +469,8 @@ export const Message = memo(({
           temporaryApiError={temporaryApiError}
           busy={busy}
           recovering={recoveringTurnId === turnStatus.state?.input?.turnId}
-          onRecover={index === latestResponse ? onRecover : undefined}
-          failure={index === latestResponse ? failure : undefined}
+          onRecover={onRecover}
+          failure={failure}
           superseded={statusSuperseded}
         />
       ))}

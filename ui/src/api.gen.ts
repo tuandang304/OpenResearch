@@ -146,6 +146,8 @@ export type CleanupAck = "accepted" | "nothing_lingering";
 
 export type ClearLimitRequest = { model?: string | null; harness: string; profile?: string | null };
 
+export type ClientFrame = { type: "hello" } | { id: number; machine: string; type: "subscribe" } | { id: number; type: "unsubscribe" };
+
 export type CodeTree = { root: string; path?: string | null; branch?: string | null; entries: string[]; truncated: boolean };
 
 export type CodeTreeQuery = { ref?: string | null; sessionId?: string | null };
@@ -834,6 +836,8 @@ export type SendMessageResult = { turnId: string; queued: boolean; existing: boo
 
 export type SendMode = "steer" | "queue";
 
+export type ServerFrame = { type: "hello" } | { id: number; type: "ready" } | { id: number; type: "down" } | { id: number; event: string; data: unknown; type: "event" };
+
 export type SessionCurrentRun = { id: string; experimentId: string; status: RunStatus; commitSha?: string | null; resultMarkdown?: string | null; updatedAt: number; startedAt?: number | null; exitCode?: number | null; contact?: Contact | null; cancelling: boolean; cancelError?: string | null; cancelUnconfirmed?: number[] | null; waitingReason?: string | null; host?: string | null; cancelReason?: string | null; createdAt: number; endedAt?: number | null; logError?: string | null; projectId: string; backend?: Record<string, unknown> | null; command?: string | null; lostReason?: string | null; noticeError?: string | null; chatSessionId?: string | null; logCollection?: string | null; logCollectionError?: string | null; monitor?: unknown; outcome?: RunOutcome | null; cancelRequested: boolean };
 
 export type SessionExperimentRow = { experiment: LocalExperiment; projectName: string; currentRun: SessionCurrentRun | null };
@@ -966,6 +970,8 @@ export type SshPreflightReq = { host: string; container?: string | null };
 
 export type SshSettings = { hosts: SshHost[]; defaultHost?: string | null };
 
+export type StartResearchRequest = { goal: string };
+
 export type StarterAgent = { profile?: string | null; harness: string; model?: string | null };
 
 export type StarterPrompt = { title: string; prompt: string };
@@ -1028,7 +1034,7 @@ export type SwarmQuestionStatus = "open" | "answered" | "dismissed";
 
 export type SwarmShownRun = { sessionId: string; run: ApiRun; experimentName: string | null; experimentSlug: string; runNo: number; runCount: number };
 
-export type SwarmSpendView = { agentsUsd: number | null; computeUsd: number; agentsBilled: boolean; computeBilled: boolean };
+export type SwarmSpendView = { agentsUsd: number | null; computeUsd: number; agentsBilled: boolean; computeBilled: boolean; computeUnpriced: number; computeRunning: boolean };
 
 export type SwarmStatus = "running" | "paused" | "stopped" | "completed";
 
@@ -1493,6 +1499,12 @@ export interface Commands {
     params: null;
     input: ChatShownRunsQuery;
     output: ShownRuns;
+    error: ApiError;
+  };
+  "chats.startResearch": {
+    params: SessionPath;
+    input: StartResearchRequest;
+    output: OkReply;
     error: ApiError;
   };
   "chats.stopAndArchive": {
@@ -3011,6 +3023,7 @@ export const commands = {
   "chats.setLimitTimer": { method: "POST", path: "/api/chat/sessions/{id}/limit-timer" },
   "chats.shell": { method: "POST", path: "/api/chat/sessions/{id}/shell" },
   "chats.shownRuns": { method: "GET", path: "/api/chat/shown-runs" },
+  "chats.startResearch": { method: "POST", path: "/api/chat/sessions/{id}/start-research" },
   "chats.stopAndArchive": { method: "POST", path: "/api/chat/sessions/{id}/stop-and-archive" },
   "chats.stopBackground": { method: "POST", path: "/api/chat/sessions/{id}/background/{task}/stop" },
   "chats.stopResearch": { method: "POST", path: "/api/chat/sessions/{id}/stop-research" },
