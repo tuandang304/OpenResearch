@@ -226,8 +226,6 @@ pub struct SpawnConfig {
     pub effort: Option<String>,
     pub model: Option<String>,
     pub native_store: NativeStore,
-    /// The extra account the child runs on; `None` for the default sign-in.
-    pub account: Option<String>,
     pub profile: Option<String>,
     #[serde(default)]
     pub alphaxiv_signed_in: bool,
@@ -1041,30 +1039,15 @@ async fn spawn_client(
         cmd.envs(super::home::profile_login_env(profile)?);
     } else {
         let native_store = spec.config.native_store;
-        let account = spec.config.account.clone();
-        let account_env =
-            tokio::task::spawn_blocking(
-                move || match agents_shared::harness_accounts::launch_home(
-                    "claude-code",
-                    account.as_deref().unwrap_or_default(),
-                )? {
-                    Some(home) => super::home::account_env(&home),
-                    None => super::home::prepare_claude(native_store).map(|home| {
-                        vec![
-                            ("CLAUDE_CONFIG_DIR", home.into_os_string()),
-                            (
-                                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                                crate::process::native::claude_secure_storage_config_dir(),
-                            ),
-                        ]
-                    }),
-                },
-            )
-            .await
-            .map_err(|error| anyhow!("Claude config preparation failed: {error}"))??;
-        for (key, value) in account_env {
-            cmd.env(key, value);
-        }
+        let config_home =
+            tokio::task::spawn_blocking(move || super::home::prepare_claude(native_store))
+                .await
+                .map_err(|error| anyhow!("Claude config preparation failed: {error}"))??;
+        cmd.env("CLAUDE_CONFIG_DIR", config_home);
+        cmd.env(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            crate::process::native::claude_secure_storage_config_dir(),
+        );
     }
     // Sub-agent limits: the model Claude Code's own Task subagents run on.
     // Read at spawn, so a change reaches a live chat when its CLI restarts.

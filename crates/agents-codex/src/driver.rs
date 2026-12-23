@@ -233,12 +233,9 @@ async fn ensure_codex_pre_accept(
 ) -> Result<Arc<CodexClient>> {
     loop {
         let remaining = ctx.sink.view().retry_remaining;
-        let account =
-            agents_shared::harness_accounts::extra_account(ctx.account.as_deref(), native_store);
         let ensure = host().ensure(
             &ctx.session_id,
             native_store,
-            account,
             ctx.profile.as_deref(),
             ctx.events.clone(),
             ctx.skills_fingerprint,

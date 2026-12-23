@@ -497,9 +497,6 @@ impl Turns {
             plan_mode: session.plan_mode,
             service_tier: session.service_tier.clone(),
             reasoning_level: session.reasoning_level.clone(),
-            account: Store::open()?
-                .chat_session_account(session_id, &session.harness.to_string())?
-                .filter(|id| agents::accounts::find(&session.harness.to_string(), id).is_some()),
         };
         match sink::compact(harness.as_ref(), &ctx, &session.harness).await? {
             agents::CompactOutcome::Native => Ok(None),
@@ -811,5 +808,4 @@ pub(crate) struct CompactCtx {
     pub plan_mode: bool,
     pub service_tier: Option<String>,
     pub reasoning_level: Option<String>,
-    pub account: Option<String>,
 }

@@ -112,17 +112,6 @@ impl Store {
             .load(&mut *self.conn())?)
     }
 
-    pub fn set_fork_session_model(&self, id: &str, model: Option<&str>) -> Result<()> {
-        use schema::chat_sessions;
-        diesel::update(chat_sessions::table.find(id))
-            .set((
-                chat_sessions::model.eq(model),
-                chat_sessions::updated_at.eq(now_ms()),
-            ))
-            .execute(&mut *self.conn())?;
-        Ok(())
-    }
-
     pub fn switch_chat_session_harness(
         &self,
         id: &str,

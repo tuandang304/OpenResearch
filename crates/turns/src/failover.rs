@@ -10,24 +10,10 @@ use crate::db::TurnsDb;
 use crate::slot::TurnState;
 use crate::steer::SteerReceiver;
 use crate::{sink, Turns};
-use agents::accounts;
 use agents::contract::DeliveryState;
 use agents::transcript::WirePart;
 use agents::{CarriedPermission, Harness, TurnFailure, TurnResult};
 use store::Store;
-
-/// Where a turn that stopped on a usage limit continues.
-pub enum FailoverStep {
-    /// Another harness, with the permission settings carried over.
-    Harness(String, String, CarriedPermission),
-    /// Another account of the same harness, on `model` when the switch moves
-    /// to another quota pool.
-    Account {
-        account: String,
-        model: Option<String>,
-        reason: String,
-    },
-}
 
 /// How long a failover waits to learn whether the next harness is ready.
 const FAILOVER_DETECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,37 +56,22 @@ pub async fn run_harness_turn(ctx: &mut TurnCtx) -> TurnResult {
     }
 }
 
-/// Run `ctx` on its harness, then keep it going on another account or
-/// harness each time it stops on a usage limit and the user's failover
-/// settings offer one.
+/// Run `ctx` on its harness, then keep it going on another harness each time
+/// it stops on a usage limit and the user's failover settings offer one.
 pub async fn run_with_failover(ctx: &mut TurnCtx) -> TurnResult {
     // Captured before the harness runs: it may rewrite both.
     let base_text = ctx.text.clone();
-    ctx.select_account();
     let mut result = run_harness_turn(ctx).await;
-    ctx.record_account_attempt(&result);
     let mut tried = vec![ctx.harness.to_string()];
-    let mut tried_accounts = Vec::new();
-    while let Some(step) = ctx
+    while let Some((next, reason, permission)) = ctx
         .host
         .clone()
-        .failover_target(ctx, &result, &mut tried, &mut tried_accounts)
+        .failover_target(ctx, &result, &mut tried)
         .await
     {
-        match step {
-            FailoverStep::Harness(next, reason, permission) => {
-                ctx.fail_over(&next, &reason, permission, &base_text);
-                ctx.select_account();
-                ctx.host.clone().refresh_steering(ctx);
-            }
-            FailoverStep::Account {
-                account,
-                model,
-                reason,
-            } => ctx.switch_account(&account, model, &reason, &base_text),
-        }
+        ctx.fail_over(&next, &reason, permission, &base_text);
+        ctx.host.clone().refresh_steering(ctx);
         result = run_harness_turn(ctx).await;
-        ctx.record_account_attempt(&result);
     }
     result
 }
@@ -115,8 +86,7 @@ impl Turns {
         ctx: &TurnCtx,
         result: &TurnResult,
         tried: &mut Vec<String>,
-        tried_accounts: &mut Vec<(String, String)>,
-    ) -> Option<FailoverStep> {
+    ) -> Option<(String, String, CarriedPermission)> {
         let (kind, message) = match (&ctx.terminal_error, result) {
             (Some((kind, message)), _) => (kind.as_str(), message.as_str()),
             (None, Err(failure)) => (failure.kind, failure.message.as_str()),
@@ -126,28 +96,6 @@ impl Turns {
             return None;
         }
         let harness = ctx.harness.to_string();
-        // Another account of the same harness keeps the chat where it is.
-        if let Some(account) = ctx.account.clone() {
-            accounts::record_limit(&harness, &account, ctx.model.as_deref(), message);
-            let pool = accounts::pool_for(&harness, ctx.model.as_deref()).to_string();
-            tried_accounts.push((pool.clone(), account.clone()));
-            if !self.owns_turn(&ctx.session_id, &ctx.turn_id).await {
-                return None;
-            }
-            let tried_here: Vec<String> = tried_accounts
-                .iter()
-                .filter(|(tried_pool, _)| *tried_pool == pool)
-                .map(|(_, id)| id.clone())
-                .collect();
-            if let Some(next) = accounts::next_account(&harness, ctx.model.as_deref(), &tried_here)
-            {
-                return Some(FailoverStep::Account {
-                    account: next,
-                    model: None,
-                    reason: message.to_string(),
-                });
-            }
-        }
         let stored = match Store::open().and_then(|store| account::ui_state(&store)) {
             Ok(state) => state.harness_failover,
             Err(error) => {
@@ -159,36 +107,6 @@ impl Turns {
             }
         };
         let policy = agents::HarnessFailover::from_value(&stored.0);
-        // Then a model in another of the harness's quota pools (Antigravity's
-        // Gemini models and its Claude/GPT models are metered apart).
-        if policy.enabled && accounts::pools(&harness).len() > 1 {
-            let info = tokio::time::timeout(
-                FAILOVER_DETECT_TIMEOUT,
-                agents::detect(&ctx.harness, agents::Depth::Full),
-            )
-            .await
-            .ok()
-            .flatten();
-            if let Some(info) = info.filter(|info| info.agent_ready) {
-                let current = ctx
-                    .account
-                    .clone()
-                    .unwrap_or_else(|| accounts::DEFAULT.to_string());
-                if let Some((model, account)) = accounts::other_pool_model(
-                    &harness,
-                    ctx.model.as_deref(),
-                    &current,
-                    &info.models,
-                    info.recommended_model.as_deref(),
-                ) {
-                    return Some(FailoverStep::Account {
-                        account,
-                        model: Some(model),
-                        reason: message.to_string(),
-                    });
-                }
-            }
-        }
         for id in policy.candidates(&harness, tried) {
             if !self.owns_turn(&ctx.session_id, &ctx.turn_id).await {
                 return None;
@@ -209,7 +127,7 @@ impl Turns {
             .flatten()
             .is_some_and(|info| info.agent_ready);
             if ready {
-                return Some(FailoverStep::Harness(id, message.to_string(), permission));
+                return Some((id, message.to_string(), permission));
             }
         }
         None
@@ -324,72 +242,6 @@ impl TurnCtx {
         self.usage_execution_id = uuid::Uuid::new_v4().to_string();
     }
 
-    /// Run this turn on the account with the most quota left for its model,
-    /// staying on the chat's last account while that one has room.
-    pub fn select_account(&mut self) {
-        let harness = self.harness.to_string();
-        if !accounts::supports_accounts(&harness) {
-            self.account = None;
-            return;
-        }
-        let sticky = Store::open()
-            .and_then(|store| store.chat_session_account(&self.session_id, &harness))
-            .unwrap_or_else(|error| {
-                eprintln!(
-                    "orx up: could not read chat {}'s account: {error:#}",
-                    self.session_id
-                );
-                None
-            })
-            .filter(|id| accounts::find(&harness, id).is_some());
-        let chosen = accounts::choose(&harness, self.model.as_deref(), sticky.as_deref())
-            .or_else(|| sticky.clone())
-            .unwrap_or_else(|| accounts::DEFAULT.to_string());
-        let previous = sticky.unwrap_or_else(|| accounts::DEFAULT.to_string());
-        self.adopt_account(&chosen, &previous);
-    }
-
-    fn adopt_account(&mut self, account: &str, previous: &str) {
-        if self.harness == Harness::Antigravity
-            && account != previous
-            && self.native_session_id.take().is_some()
-        {
-            // Each Antigravity account keeps its own conversations.
-            match crate::native_recovery_context(self, "Google Antigravity") {
-                Ok(Some(recovery)) => self.text = format!("{recovery}\n\n{}", self.text),
-                Ok(None) => {}
-                Err(error) => eprintln!(
-                    "orx up: could not rebuild chat {}'s context for another account: {error:#}",
-                    self.session_id
-                ),
-            }
-        }
-        self.account = Some(account.to_string());
-        if let Err(error) = Store::open().and_then(|store| {
-            store.set_chat_session_account(&self.session_id, &self.harness.to_string(), account)
-        }) {
-            eprintln!(
-                "orx up: could not save chat {}'s account: {error:#}",
-                self.session_id
-            );
-        }
-    }
-
-    /// Record the attempt that just ended against the account it ran on.
-    pub fn record_account_attempt(&self, result: &TurnResult) {
-        let Some(account) = &self.account else {
-            return;
-        };
-        let failed = self.terminal_error.is_some() || result.is_err();
-        accounts::record_turn(
-            &self.harness.to_string(),
-            account,
-            self.model.as_deref(),
-            &self.usage_execution_id,
-            if failed { "failed" } else { "done" },
-        );
-    }
-
     fn emit_session(&self, store: &Store) {
         if let Ok(Some(session)) = self
             .host
@@ -398,77 +250,6 @@ impl TurnCtx {
             .get_chat_session(store, &self.session_id)
         {
             self.host.observer().session_view(Some(store), &session)(true);
-        }
-    }
-
-    /// Continue this turn on another account of the same harness after the
-    /// current one stopped on a usage limit, and on `model` when the account
-    /// only has room in another of the harness's quota pools.
-    fn switch_account(
-        &mut self,
-        account: &str,
-        model: Option<String>,
-        reason: &str,
-        base_text: &str,
-    ) {
-        let harness_name = harness_name(&self.harness);
-        let from = self
-            .account
-            .clone()
-            .unwrap_or_else(|| accounts::DEFAULT.to_string());
-        let label = |id: &str, model: Option<&str>| match model {
-            Some(model) => format!("{harness_name} ({id}, {model})"),
-            None => format!("{harness_name} ({id})"),
-        };
-        let switching_model = model.is_some();
-        let from_name = label(
-            &from,
-            switching_model.then_some(self.model.as_deref()).flatten(),
-        );
-        let to_name = label(account, model.as_deref());
-        let input = json!({
-            "from": self.harness,
-            "to": self.harness,
-            "fromName": from_name,
-            "toName": to_name,
-            "fromAccount": from,
-            "toAccount": account,
-            "toModel": model,
-            "reason": reason,
-        });
-        self.begin_failover_attempt(
-            format!("Switched from {from_name} to {to_name} after a usage limit"),
-            input,
-        );
-        let store = Store::open();
-        if let Some(model) = model {
-            self.model = Some(model.clone());
-            self.reasoning_level = None;
-            if let Err(error) = store
-                .as_ref()
-                .map_err(|error| system::error::anyhow!("{error:#}"))
-                .and_then(|store| store.set_fork_session_model(&self.session_id, Some(&model)))
-            {
-                eprintln!(
-                    "orx up: could not save chat {}'s model: {error:#}",
-                    self.session_id
-                );
-            }
-        }
-        self.text = base_text.to_string();
-        self.adopt_account(account, &from);
-        if let Ok(store) = store.as_ref() {
-            if let Err(error) = TurnsDb(store).begin_usage_execution(
-                &self.usage_execution_id,
-                &self.turn_id,
-                &self.harness,
-            ) {
-                eprintln!(
-                    "orx up: could not record usage for chat {}: {error:#}",
-                    self.session_id
-                );
-            }
-            self.emit_session(store);
         }
     }
 

@@ -36,7 +36,6 @@ pub(crate) async fn run_turn(agent: &dyn Driver, ctx: &mut TurnCtx) -> TurnResul
         project_id: ctx.project.id.clone(),
         turn_id: ctx.turn_id.clone(),
         profile: ctx.profile.clone(),
-        account: ctx.account.clone(),
         text: ctx.text.clone(),
         native_session_id: ctx.native_session_id.clone(),
         native_fork_at: ctx.native_fork_at.clone(),
@@ -85,7 +84,6 @@ pub(crate) async fn compact(
         permission_mode: ctx.permission_mode,
         plan_mode: ctx.plan_mode,
         service_tier: ctx.service_tier.clone(),
-        account: ctx.account.clone(),
         tools: orx_tools(&ctx.host, &ctx.session_id),
         skills_fingerprint: ctx.host.skills_fingerprint,
     };

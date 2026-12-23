@@ -444,12 +444,6 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, events:
     staleTime: 300_000,
   });
 
-  const getHarnessAccountsQuery = () => queryOptions({
-    queryKey: workspaceKey("getHarnessAccounts"),
-    queryFn: ({ signal }) => api.getHarnessAccounts(signal),
-    staleTime: 30_000,
-  });
-
   return {
     getFileManagerQuery,
     getHfSettingsQuery,
@@ -518,7 +512,6 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, events:
     getComputePricesQuery,
     getCrossHarnessSettingsQuery,
     getDelegationPolicyQuery,
-    getHarnessAccountsQuery,
   };
 }
 

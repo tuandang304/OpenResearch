@@ -3,7 +3,6 @@
 mod artifacts;
 pub mod fork;
 mod fork_schema;
-pub mod harness_accounts;
 mod hosts;
 mod model;
 mod open;

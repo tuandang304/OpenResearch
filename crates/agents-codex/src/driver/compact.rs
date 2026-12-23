@@ -46,16 +46,11 @@ pub(crate) async fn run(
                     "Codex's saved thread is missing — cannot compact this chat"
                 ));
             };
-            let account = agents_shared::harness_accounts::extra_account(
-                input.account.as_deref(),
-                session.store,
-            );
             let (repo, playbook_md) = codex_playbook(events.as_ref()).await?;
             let client = host()
                 .ensure(
                     &input.session_id,
                     session.store,
-                    account,
                     input.profile.as_deref(),
                     events.clone(),
                     input.skills_fingerprint,

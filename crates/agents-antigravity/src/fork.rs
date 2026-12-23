@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agents_acp::Definition;
 use serde_json::Value;
 use system::error::{anyhow, Result};
 
@@ -51,13 +50,9 @@ pub(crate) fn snap_confinement_problem(bin: &Path) -> Option<String> {
 /// Files where `agy` (and the Gemini tooling it shares `~/.gemini` with) keeps
 /// the signed-in Google account, most specific first.
 fn agy_account_files() -> Vec<PathBuf> {
-    system::paths::home_dir()
-        .map(|home| agy_account_files_in(&home))
-        .unwrap_or_default()
-}
-
-/// [`agy_account_files`] for an account whose `agy` runs with `home` as `$HOME`.
-pub fn agy_account_files_in(home: &Path) -> Vec<PathBuf> {
+    let Some(home) = system::paths::home_dir() else {
+        return Vec::new();
+    };
     let gemini = home.join(".gemini");
     let cli = gemini.join("antigravity-cli");
     vec![
@@ -109,7 +104,7 @@ pub(crate) async fn agy_account() -> Option<String> {
 
 /// An email address anywhere in a credential file: an `email`/`active`/
 /// `account` field, or the `email` claim of an embedded ID token.
-pub fn find_email(value: &Value) -> Option<String> {
+fn find_email(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
             for key in ["email", "active", "account", "user", "userEmail"] {
@@ -138,7 +133,7 @@ pub fn find_email(value: &Value) -> Option<String> {
     }
 }
 
-pub fn find_string(value: &Value, keys: &[&str]) -> Option<String> {
+fn find_string(value: &Value, keys: &[&str]) -> Option<String> {
     match value {
         Value::Object(map) => keys
             .iter()
@@ -171,63 +166,4 @@ pub(crate) fn find_agy_or_error() -> Result<PathBuf> {
         Some(problem) => Err(anyhow!("{problem}")),
         None => Ok(bin),
     }
-}
-
-/// `definition` run on the chat's extra account, if it has one. An ACP launch
-/// carries no environment of its own, so `env` sets the account's home.
-pub(crate) async fn on_account(
-    definition: Definition,
-    account: Option<&str>,
-) -> Result<Definition> {
-    let Some(account) = account
-        .filter(|account| *account != agents_shared::harness_accounts::DEFAULT)
-        .map(str::to_owned)
-    else {
-        return Ok(definition);
-    };
-    let env = tokio::task::spawn_blocking(move || account_env(&account))
-        .await
-        .map_err(|e| anyhow!("account preparation failed: {e}"))??;
-    Ok(with_env(definition, env))
-}
-
-fn with_env(definition: Definition, env: Vec<(&'static str, std::ffi::OsString)>) -> Definition {
-    if env.is_empty() {
-        return definition;
-    }
-    let mut arguments = env
-        .into_iter()
-        .map(|(key, value)| format!("{key}={}", value.to_string_lossy()))
-        .collect::<Vec<_>>();
-    arguments.push(definition.executable);
-    arguments.extend(definition.arguments);
-    Definition {
-        executable: "/usr/bin/env".into(),
-        arguments,
-        ..definition
-    }
-}
-
-/// The environment that runs `agy` as one extra account: that account's home
-/// as `$HOME`. Empty for the default account.
-pub fn account_env(id: &str) -> Result<Vec<(&'static str, std::ffi::OsString)>> {
-    let Some(home) = agents_shared::harness_accounts::launch_home("antigravity", id)? else {
-        return Ok(Vec::new());
-    };
-    let home = agents_shared::native_store::prepare_agy_account(&home.join("home"))?;
-    let mut env = vec![
-        ("HOME", home.clone().into_os_string()),
-        ("USERPROFILE", home.into_os_string()),
-    ];
-    // On Linux `agy` keeps its sign-in in the Secret Service keyring,
-    // which every account would share whatever HOME says. Without a
-    // session bus it falls back to `.gemini/antigravity-cli/
-    // antigravity-oauth-token` inside the account's own home.
-    if cfg!(all(unix, not(target_os = "macos"))) {
-        env.push((
-            "DBUS_SESSION_BUS_ADDRESS",
-            std::ffi::OsString::from("unix:path=/nonexistent/orx-account-bus"),
-        ));
-    }
-    Ok(env)
 }

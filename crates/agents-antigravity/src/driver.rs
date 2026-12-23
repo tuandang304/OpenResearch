@@ -114,7 +114,6 @@ async fn prepare(
     session_id: &str,
     permission_mode: Option<PermissionMode>,
     plan_mode: bool,
-    account: Option<&str>,
 ) -> Result<(Definition, PathBuf, PathBuf)> {
     let bin = crate::fork::find_agy_or_error()?;
     let skip_permissions =
@@ -134,8 +133,7 @@ async fn prepare(
             approvals.display()
         )
     })?;
-    let definition =
-        crate::fork::on_account(launch(&bin, session_id, skip_permissions), account).await?;
+    let definition = launch(&bin, session_id, skip_permissions);
     let (repo, playbook) = events
         .playbook(Some(crate::process::SPEC.session_skills_dir))
         .await?;
@@ -224,7 +222,6 @@ async fn turn(ctx: &mut Turn<'_>, log: &Path, logged: u64, prompted: &mut bool) 
             &ctx.session_id,
             ctx.permission_mode,
             ctx.plan_mode,
-            ctx.account.as_deref(),
         )
         .await?;
         let append = std::fs::read_to_string(&playbook).with_context(|| {
@@ -402,7 +399,6 @@ async fn compact_native(
         &ctx.session_id,
         ctx.permission_mode,
         ctx.plan_mode,
-        ctx.account.as_deref(),
     )
     .await?;
     let log = log_path(&ctx.session_id);

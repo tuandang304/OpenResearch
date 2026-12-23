@@ -18,7 +18,7 @@ use agents_contract::{
 };
 use agents_contract::{CompactOutcome, OneShot, OneShotReply, ResumeAction, TurnResult};
 use agents_contract::{HarnessAuthState, HarnessInfo};
-pub use process::home::{account_env, isolated_session_files, prepare_claude};
+pub use process::home::{isolated_session_files, prepare_claude};
 pub use process::host::host;
 pub use process::host::ClaudeClient;
 use process::native::check_full_access;

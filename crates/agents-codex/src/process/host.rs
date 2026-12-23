@@ -173,8 +173,6 @@ pub struct CodexClient {
     thread_model: std::sync::Mutex<Option<String>>,
     last_collab_mode: std::sync::Mutex<Option<&'static str>>,
     native_store: NativeStore,
-    /// The extra account this child runs on; `None` for the default sign-in.
-    account: Option<String>,
     pub profile: Option<String>,
     alphaxiv_signed_in: bool,
     skills: Option<u64>,
@@ -194,8 +192,6 @@ struct OutboundRequest {
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct ClientState {
     legacy: bool,
-    #[serde(default)]
-    account: Option<String>,
     profile: Option<String>,
     bin: PathBuf,
     alphaxiv_signed_in: bool,
@@ -533,9 +529,6 @@ impl CodexClient {
         self.native_store
     }
 
-    pub fn account(&self) -> Option<&str> {
-        self.account.as_deref()
-    }
     pub fn turn_models(&self) -> &std::sync::Mutex<HashMap<(String, String), String>> {
         &self.turn_models
     }
@@ -877,28 +870,18 @@ pub fn alphaxiv_config(servers: &Value, write_tools: &[&str]) -> Result<Value> {
     Ok(overrides)
 }
 
-/// The extra account or agent profile a Codex client signs in as; neither is the user's own home.
-#[derive(Clone, Default)]
-struct CodexIdentity {
-    account: Option<String>,
-    profile: Option<String>,
-}
-
 async fn spawn_client(
     session_id: &str,
     events: Arc<dyn SessionHost>,
     native_store: NativeStore,
-    identity: CodexIdentity,
+    profile: Option<String>,
     bin: PathBuf,
     codex_home: PathBuf,
     skills: Option<u64>,
 ) -> Result<Arc<CodexClient>> {
-    let CodexIdentity { account, profile } = identity;
     let mut cmd = system::process::tokio_command(&bin);
     cmd.arg("app-server");
-    if account.is_some() {
-        cmd.args(["-c", &super::home::codex_account_sqlite_override()]);
-    } else if let Some(override_arg) =
+    if let Some(override_arg) =
         super::home::codex_sqlite_override(native_store, &codex_home, profile.is_some())
     {
         cmd.args(["-c", &override_arg]);
@@ -909,10 +892,9 @@ async fn spawn_client(
     events.prepare_command(&mut cmd).await?;
     let state = ClientState {
         legacy: native_store == NativeStore::Legacy,
-        account,
         profile: profile.clone(),
         bin: bin.clone(),
-        alphaxiv_signed_in: ::account::alphaxiv::signed_in(),
+        alphaxiv_signed_in: account::alphaxiv::signed_in(),
         skills,
         next_id: 1,
         ..Default::default()
@@ -974,7 +956,6 @@ fn client_from_kept(
         } else {
             NativeStore::Isolated
         },
-        account: state.account.clone(),
         profile: state.profile.clone(),
         alphaxiv_signed_in: state.alphaxiv_signed_in,
         skills: state.skills,
@@ -1107,25 +1088,17 @@ impl CodexHost {
         self: &Arc<Self>,
         session_id: &str,
         native_store: NativeStore,
-        account: Option<&str>,
         profile: Option<&str>,
         events: Arc<dyn SessionHost>,
         skills_fingerprint: SkillsFingerprint,
     ) -> Result<Arc<CodexClient>> {
-        let account = account.map(str::to_string);
         let profile = profile.map(str::to_string);
-        let preparing = (profile.clone(), account.clone());
+        let preparing_profile = profile.clone();
         let (codex_home, skills) = tokio::task::spawn_blocking(move || {
             let skills = skills_fingerprint(&agents_contract::Harness::Codex);
-            match preparing {
-                (Some(id), _) => super::home::prepare_profile(&id),
-                (None, Some(id)) => {
-                    match agents_shared::harness_accounts::launch_home("codex", &id)? {
-                        Some(home) => super::home::prepare_codex_account(&home),
-                        None => super::home::prepare_codex(native_store),
-                    }
-                }
-                (None, None) => super::home::prepare_codex(native_store),
+            match preparing_profile {
+                Some(id) => super::home::prepare_profile(&id),
+                None => super::home::prepare_codex(native_store),
             }
             .map(|home| (home, skills))
         })
@@ -1133,16 +1106,12 @@ impl CodexHost {
         .map_err(|error| anyhow!("Codex config preparation failed: {error}"))?
         .map_err(|e| SetupFailure::tag("codex_setup_agent_home", e))?;
         let session = session_id.to_string();
-        let identity = CodexIdentity {
-            account: account.clone(),
-            profile: profile.clone(),
-        };
-        let spawn_identity = identity.clone();
+        let spawn_profile = profile.clone();
         let selected = find_codex();
         self.ensure_with_spawn(
             session_id,
             native_store,
-            identity,
+            profile,
             selected,
             skills,
             async move {
@@ -1153,7 +1122,7 @@ impl CodexHost {
                         &session,
                         events,
                         native_store,
-                        spawn_identity,
+                        spawn_profile,
                         bin,
                         codex_home,
                         skills,
@@ -1169,7 +1138,7 @@ impl CodexHost {
         self: &Arc<Self>,
         session_id: &str,
         native_store: NativeStore,
-        identity: CodexIdentity,
+        profile: Option<String>,
         bin: Option<PathBuf>,
         skills: Option<u64>,
         prepare: impl std::future::Future<Output = Result<F>>,
@@ -1184,8 +1153,7 @@ impl CodexHost {
                 .reusable_client(
                     session_id,
                     native_store,
-                    identity.account.as_deref(),
-                    identity.profile.as_deref(),
+                    profile.as_deref(),
                     bin.as_deref(),
                     skills,
                 )
@@ -1208,8 +1176,7 @@ impl CodexHost {
                 .reusable_client(
                     &session,
                     native_store,
-                    identity.account.as_deref(),
-                    identity.profile.as_deref(),
+                    profile.as_deref(),
                     bin.as_deref(),
                     skills,
                 )
@@ -1266,17 +1233,15 @@ impl CodexHost {
         &self,
         session_id: &str,
         native_store: NativeStore,
-        account: Option<&str>,
         profile: Option<&str>,
         bin: Option<&Path>,
         skills: Option<u64>,
     ) -> Option<Arc<CodexClient>> {
         let client = self.inner.lock().await.get(session_id)?.clone();
         if client.native_store() == native_store
-            && client.account() == account
             && client.profile.as_deref() == profile
             && bin.is_none_or(|bin| bin == client.bin)
-            && client.alphaxiv_signed_in == ::account::alphaxiv::signed_in()
+            && client.alphaxiv_signed_in == account::alphaxiv::signed_in()
             && (!agents_contract::playbook::skills_changed(client.skills, skills)
                 || client.running_a_command().await)
             && client.child.try_wait().is_none()
