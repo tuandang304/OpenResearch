@@ -1,7 +1,7 @@
-import { useWorkspace } from "../../workspace";
+import { useWorkspace } from "@/hooks/useWorkspace";
 // Colab and Kaggle compute settings, owned by the tuandang304 fork. Kept out of
 // SettingsPage.tsx so upstream edits there merge cleanly; see docs/fork-maintenance.md.
-import { cn } from "../../components/ui/cn";
+import { cn } from "@/components/ui/cn";
 import { useQuery } from "@tanstack/react-query";
 
 
@@ -15,8 +15,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { useState } from "react";
-import { fmtNumber, type ColabSettings, type ColabAccount, type ColabSavedAccount, type KaggleAccount, type KaggleSettings } from "../../api";
-import { m } from "../../paraglide/messages.js";
+import { fmtNumber, type ColabSettings, type ColabAccount, type ColabSavedAccount, type KaggleAccount, type KaggleSettings } from "@/api/api";
+import { m } from "@/paraglide/messages.js";
 import {
   Badge,
   Button,
@@ -26,8 +26,8 @@ import {
   LoadingRow,
   Spinner,
   StatusIndicator,
-} from "../../components/ui";
-import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, KV_CLASS_NAME } from "../../components/SettingsPage";
+} from "@/components/ui";
+import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, KV_CLASS_NAME } from "@/components/settings/SettingsPage";
 
 // --- compute (colab) --------------------------------------------------------------
 

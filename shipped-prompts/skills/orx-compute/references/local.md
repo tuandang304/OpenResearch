@@ -38,7 +38,7 @@ free memory, and `launchFloorBytes`.
   `launchFloorBytes`, and orx stops a running local job when RAM and swap are
   nearly exhausted. Such a run fails with a reason that says so; treat it like
   an OOM and reduce memory use before relaunching.
-- The committed snapshot is extracted into an isolated run directory before
+- The committed files are written from git into an isolated run directory before
   executing the fixed command. Never train directly from the worktree.
 - Runs live under `<orx data dir>/local-runs/<runId>/`. Cancellation terminates
   the process group.

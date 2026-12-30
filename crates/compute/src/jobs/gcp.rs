@@ -1032,11 +1032,11 @@ pub async fn ensure_ssh_key() -> Result<String> {
 
 /// SSH to a VM by IP with orx's key. External IPs are recycled between VMs, so
 /// nothing is pinned.
-pub fn ssh_target(ip: &str) -> Result<remote::ssh::SshTarget> {
-    let mut target = remote::ssh::SshTarget::host_port(
+pub fn ssh_target(ip: &str) -> Result<ssh::SshTarget> {
+    let mut target = ssh::SshTarget::host_port(
         format!("{SSH_USER}@{ip}"),
         22,
-        remote::ssh::HostKeyPolicy::Ephemeral,
+        ssh::HostKeyPolicy::Ephemeral,
     );
     target.extra_opts.extend([
         "-i".to_string(),

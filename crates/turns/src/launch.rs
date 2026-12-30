@@ -100,6 +100,9 @@ impl Turns {
             }) {
                 ctx.host.observer().turn_accepted(&ctx.turn_id);
             }
+            if !resumed {
+                ctx.warn_unguarded_git().await;
+            }
             let result = tokio::select! {
                 biased;
                 Ok(()) = stopped => {
@@ -281,6 +284,7 @@ impl Turns {
             return;
         }
         self.cancel_pending_permissions(session_id);
+        self.clear_bridge_prompted(session_id);
         let (session, delegator) = if let Ok(store) = Store::open() {
             let _ = TurnsDb(&store).touch_chat_session(self.owners, session_id);
             let session = self

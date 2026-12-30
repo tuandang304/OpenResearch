@@ -26,8 +26,9 @@ impl Account for ModalAccount {
         spec.env.extend(
             crate::jobs::checkpoints::run_env(&intent.run.id).map_err(hosted::rejected)?,
         );
+        let source = (intent.env.source)(&intent.run).map_err(hosted::rejected)?;
         modal::ensure_env().await.map_err(hosted::rejected)?;
-        modal::run_job(&spec, Some(fence))
+        modal::run_job(&spec, &intent.run.command, &source, Some(fence))
             .await
             .map(|sandbox| hosted::handle(intent, vec![sandbox]))
             .map_err(hosted::launch_error)

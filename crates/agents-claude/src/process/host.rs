@@ -23,9 +23,9 @@ use agents_contract::transcript::SteerMessage;
 use agents_contract::HarnessAuthState;
 use agents_contract::SetupFailure;
 use agents_contract::{BackgroundTasks, EndReason, HeldReply, HostEvents, OrxTools, SessionHost};
+use agents_shared::agent_home::AgentHome;
 use agents_shared::lifecycle::{IdlePolicy, REAPER_INTERVAL};
-use agents_shared::native_store::NativeStore;
-use keep::{self, KeptHandle, KeptLines, KeptStdin};
+use keeper_client::{self, KeptHandle, KeptLines, KeptStdin};
 use system::error::{anyhow, Result};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -225,7 +225,8 @@ pub struct SpawnConfig {
     pub permission_mode: Option<PermissionMode>,
     pub effort: Option<String>,
     pub model: Option<String>,
-    pub native_store: NativeStore,
+    #[serde(rename = "nativeStore")]
+    pub agent_home: AgentHome,
     pub profile: Option<String>,
     #[serde(default)]
     pub alphaxiv_signed_in: bool,
@@ -316,7 +317,7 @@ struct Record {
 
 impl Record {
     fn owner(&self, session_id: &str) -> Value {
-        keep::Owner::Agent {
+        keeper_client::Owner::Agent {
             harness: crate::process::native::SPEC.id.to_string(),
             session_id: session_id.to_string(),
             state: serde_json::to_value(self).expect("Claude records serialize"),
@@ -368,7 +369,7 @@ impl ClaudeClient {
     fn new(
         events: Arc<dyn SessionHost>,
         session_id: &str,
-        mut kept: keep::Kept,
+        mut kept: keeper_client::Kept,
         record: Record,
         auth_generation: u64,
         resume_at: Option<u64>,
@@ -439,6 +440,14 @@ impl ClaudeClient {
                 "orx up: could not update Claude worker session={}: {error}",
                 self.session_id
             );
+        }
+    }
+
+    pub fn closed_error(&self, detail: impl std::fmt::Display) -> system::error::Error {
+        if self.keeper.sent_oversized_message() {
+            agents_shared::oversized_message_error("Claude Code")
+        } else {
+            anyhow!("{detail}")
         }
     }
 
@@ -554,7 +563,7 @@ impl ClaudeClient {
         }
         match tokio::time::timeout(CONTROL_TIMEOUT, rx).await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(_)) => Err(anyhow!("claude closed during control request")),
+            Ok(Err(_)) => Err(self.closed_error("claude closed during control request")),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&request_id);
                 Err(anyhow!(
@@ -632,7 +641,9 @@ impl ClaudeClient {
                                 .map_err(|error| anyhow!("claude /compact failed: {error}"))
                         };
                     }
-                    TurnEvent::Closed => return Err(anyhow!("claude closed during /compact")),
+                    TurnEvent::Closed => {
+                        return Err(self.closed_error("claude closed during /compact"))
+                    }
                 }
             }
             Err(anyhow!("claude stopped reporting during /compact"))
@@ -787,6 +798,11 @@ async fn read_loop(client: Arc<ClaudeClient>, mut lines: KeptLines) {
                     "orx up: could not read Claude worker session={}: {error}",
                     client.session_id
                 );
+                agents_shared::report_output_limit_hit(
+                    &client.keeper,
+                    account::telemetry::Harness::new(&crate::process::native::SPEC.id),
+                    |_| None,
+                );
                 break;
             }
         };
@@ -873,7 +889,7 @@ async fn end_client(client: &Arc<ClaudeClient>, interrupt: bool) {
 }
 
 async fn end_detached(client: &ClaudeClient, interrupt: bool) {
-    if client.terminated.swap(true, Ordering::AcqRel) || keep::handing_off() {
+    if client.terminated.swap(true, Ordering::AcqRel) || keeper_client::handing_off() {
         return;
     }
     let abandoned = {
@@ -894,7 +910,7 @@ async fn end_detached(client: &ClaudeClient, interrupt: bool) {
         .end_agent(input_closed && !interrupt, TERMINATION_TIMEOUT)
         .await
         .is_none()
-        && !keep::handing_off()
+        && !keeper_client::handing_off()
     {
         eprintln!(
             "orx up: timed out stopping Claude worker session={}",
@@ -1036,11 +1052,11 @@ async fn spawn_client(
     }
     if let Some(profile) = spec.config.profile.as_deref() {
         super::home::profile_home(profile)?;
-        cmd.envs(super::home::profile_login_env(profile)?);
+        cmd.envs(super::home::added_account_env(profile)?);
     } else {
-        let native_store = spec.config.native_store;
+        let agent_home = spec.config.agent_home;
         let config_home =
-            tokio::task::spawn_blocking(move || super::home::prepare_claude(native_store))
+            tokio::task::spawn_blocking(move || super::home::prepare_claude(agent_home))
                 .await
                 .map_err(|error| anyhow!("Claude config preparation failed: {error}"))??;
         cmd.env("CLAUDE_CONFIG_DIR", config_home);
@@ -1071,12 +1087,12 @@ async fn spawn_client(
         invocation_model,
         skills: spec.skills,
     };
-    let kept = keep::spawn(keep::Keep {
+    let kept = keeper_client::spawn(keeper_client::Keep {
         command: cmd.as_std(),
-        io: keep::Io::Pipes {
+        io: keeper_client::Io::Pipes {
             stderr: Some(system::paths::data_dir().join("agent-claude.log")),
         },
-        retain: keep::LOSSLESS,
+        retain: keeper_client::LOSSLESS,
         owner: record.owner(&spec.session_id),
     })
     .await
@@ -1724,7 +1740,7 @@ impl ClaudeHost {
             )
         })?;
         record.generation += 1;
-        let kept = keep::attach(&adoption.keep_id).await?;
+        let kept = keeper_client::attach(&adoption.keep_id).await?;
         let (client, lines) = ClaudeClient::new(
             events.clone(),
             &session,
@@ -1871,7 +1887,7 @@ impl ClaudeHost {
     }
 
     pub async fn shutdown(&self) {
-        if keep::handing_off() {
+        if keeper_client::handing_off() {
             return;
         }
         let clients = std::mem::take(&mut *self.inner.lock().await);

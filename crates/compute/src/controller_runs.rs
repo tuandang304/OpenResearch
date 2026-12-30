@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::SourceSnapshot;
+use crate::CommitSource;
 use crate::{LaunchSpec, StoredRun};
 use store::Store;
 use system::error::{anyhow, Result};
@@ -44,6 +44,26 @@ fn materialize(files: &[(String, String)], then: &str) -> String {
     script
 }
 
+/// The commit's tar, which `run.sh` writes into the run dir before the controller
+/// starts, so a restarted run archives its commit again instead of needing a stored copy.
+pub(crate) fn source_tar(source: &CommitSource) -> std::path::PathBuf {
+    format!("{}.tar", source.commit_sha).into()
+}
+
+fn write_source_tar(source: &CommitSource) -> String {
+    let command: Vec<String> = source
+        .command("tar")
+        .iter()
+        .map(|arg| sh_quote(arg))
+        .collect();
+    format!(
+        "{} > {} || {{ echo '[orx] Could not archive commit {}.'; exit 1; }}\n",
+        command.join(" "),
+        sh_quote(&source_tar(source).to_string_lossy()),
+        source.commit_sha
+    )
+}
+
 fn spec(kind: &str, target: Option<String>, run_sh: String, extra: Value) -> LaunchSpec {
     let mut options = json!({ "run_sh": run_sh });
     if let (Some(options), Value::Object(extra)) = (options.as_object_mut(), extra) {
@@ -68,7 +88,7 @@ fn timeout(args: &crate::backend::RunSpec, default: u64) -> Result<u64> {
 /// the store, so it reads them for the run the submission is about to insert.
 fn forwarded_env_keys(
     args: &crate::backend::RunSpec,
-    source: &SourceSnapshot,
+    source: &CommitSource,
     run_id: &str,
 ) -> Result<Vec<String>> {
     let experiment = Store::open()?
@@ -85,7 +105,7 @@ fn forwarded_env_keys(
         updated_at: 0,
         ended_at: None,
         exit_code: None,
-        commit_sha: Some(source.revision.clone()),
+        commit_sha: Some(source.commit_sha.clone()),
         result_markdown: None,
         cancel_requested: false,
         cancel_reason: None,
@@ -114,7 +134,7 @@ fn synced_secret_keys() -> Vec<String> {
 
 pub async fn colab_launch_spec(
     args: &crate::backend::RunSpec,
-    source: &SourceSnapshot,
+    source: &CommitSource,
     run_id: &str,
     command: &str,
 ) -> Result<LaunchSpec> {
@@ -135,7 +155,7 @@ pub async fn colab_launch_spec(
         home: &crate::jobs::colab_accounts::account_home(&account),
         session: &session,
         flavor: &flavor,
-        archive: &source.path,
+        archive: &source_tar(source),
         timeout_secs,
         env_keys: forwarded_env_keys(args, source, run_id)?,
     })?;
@@ -149,7 +169,8 @@ pub async fn colab_launch_spec(
     let run_sh = materialize(
         &files,
         &format!(
-            "exec bash {}",
+            "{}exec bash {}",
+            write_source_tar(source),
             sh_quote(crate::jobs::colab::CONTROLLER_FILE)
         ),
     );
@@ -163,7 +184,7 @@ pub async fn colab_launch_spec(
 
 pub async fn kaggle_launch_spec(
     args: &crate::backend::RunSpec,
-    source: &SourceSnapshot,
+    source: &CommitSource,
     run_id: &str,
     command: &str,
 ) -> Result<LaunchSpec> {
@@ -196,12 +217,13 @@ pub async fn kaggle_launch_spec(
         timeout_secs,
         skipped_env: synced_secret_keys(),
     })?;
-    let archive = sh_quote(&system::process::bash_path(&source.path));
+    let archive = sh_quote(&source_tar(source).to_string_lossy());
     let copy = sh_quote(&crate::jobs::kaggle::archive_path());
     let run_sh = materialize(
         &files,
         &format!(
-            "ln -f {archive} {copy} 2>/dev/null || cp {archive} {copy} || {{ echo '[orx] Could not stage the source snapshot.'; exit 1; }}\nexec bash {}",
+            "{}ln -f {archive} {copy} 2>/dev/null || cp {archive} {copy} || {{ echo '[orx] Could not stage the source snapshot.'; exit 1; }}\nexec bash {}",
+            write_source_tar(source),
             sh_quote(crate::jobs::kaggle::CONTROLLER_FILE)
         ),
     );
@@ -220,7 +242,7 @@ pub async fn kaggle_launch_spec(
 
 pub async fn gcp_launch_spec(
     args: &crate::backend::RunSpec,
-    source: &SourceSnapshot,
+    source: &CommitSource,
     run_id: &str,
     command: &str,
 ) -> Result<LaunchSpec> {
@@ -237,7 +259,8 @@ pub async fn gcp_launch_spec(
     let run_sh = materialize(
         &files,
         &format!(
-            "exec {} gcp-run {}",
+            "{}exec {} gcp-run {}",
+            write_source_tar(source),
             sh_quote(&system::process::bash_path(&orx)),
             sh_quote(crate::prepare::gcp::CONTROLLER_FILE)
         ),

@@ -17,7 +17,7 @@ Playwright worker ─┬─ browser ──────────────�
 ```
 
 ```sh
-node e2e/run.ts                       # build orx and the dashboard, then run every spec
+node e2e/run.ts                       # build orx and the dashboard, fetch the pinned release, then run every spec
 node e2e/run.ts chat.spec.ts --headed # arguments pass through to Playwright
 pnpm --dir e2e exec playwright install chromium   # once, and after a Playwright upgrade
 pnpm --dir e2e report                 # the last run's traces and logs
@@ -53,24 +53,49 @@ Import `test`, `expect`, `send` and `composer` from `src/test.ts`.
   `listedEgress` in `src/outside.ts` does not name. A new kind of traffic is a product decision: ask
   before adding it to `listedEgress`.
 
-`event-socket.spec.ts` also meets builds from before the event socket. Those journeys skip unless
-`ORX_E2E_OLD_BINARY` names such an `orx` with its `orx-host` beside it: a debug build of `e47a3f9f`,
-made in its own checkout with its own `ui/dist`, so both builds carry one version and read one
-store. Its journeys about browser connections also run in WebKit, with
-`node e2e/run.ts event-socket.spec.ts --browser=webkit -g "seven machines|first three upgrades"`.
+`event-socket.spec.ts` also meets older builds. Those journeys skip unless `ORX_E2E_OLD_BINARY`
+names an `orx` from before the event socket (a debug build of `6de967b2`), or
+`ORX_E2E_OLD_SOCKET_BINARY` one whose socket takes no requests (`787381b7`), each with its `orx-host`
+beside it and made in its own checkout with its own `ui/dist`, so all builds carry one version and
+read one store. Its journeys about browser connections also run in WebKit, with
+`node e2e/run.ts event-socket.spec.ts --browser=webkit -g "seven machines|first three upgrades|pictures of a machine|files on their way"`.
 
-`lint.ts` rejects the ways a spec hides a race or mocks the app, as alphaXiv's
+`pnpm lint` in the repo root rejects the ways a spec hides a race or mocks the app, as alphaXiv's
 `no-e2e-race-hiding` does: no `waitForTimeout` or sleeps (including `setTimeout` inside inline
 payload strings), no `mkfifo`, no `route.fulfill`, no ad-hoc `.shots` / `ORX_E2E_SHOTS` captures,
 no `toPass` retries, no `networkidle`, no `force: true`, no serial mode, no unconditional skip.
+`run.ts` checks e2e for these before it runs the tests.
 Wait for state; when the product itself waits on a timer, give that one assertion a timeout and
 say which timer.
 
-## Why not the desktop window
+## Older builds
+
+`older_supported_formats.json` maps each compatibility test to the last release that needs it, `current` while this
+build still writes the format. `upgrade.spec.ts` starts on each row's `release`, leaves work
+unfinished and restarts into this build. It also compares the files and keys this build stores for a
+finished run (for a hosted service, its stored handle) with the last row, and when they differ says which row to add. It can't see a change of meaning, or one to
+the files of a cancelled run, saved logs, signals or the SSH registry: add a row for those yourself.
+
+```sh
+node e2e/compat.ts                  # each test, what it protects, the last version that needs it
+node e2e/compat.ts --oldest 0.4.0   # where to delete once 0.4.0 is the oldest supported version
+```
+
+No test has an older build read runs this one stored, so three rules rest on review:
+
+- A new field is optional.
+- A file whose presence decides whether a run may start is never renamed: an older reader would take
+  its absence for a run that never started.
+- Local runs on Windows and process identity on macOS keep their formats too.
+
+## The desktop window
 
 The desktop app is a webview over this same dashboard and server, so the browser covers all but
-the window itself: the native menu, zoom, window controls and link routing. Of the three
-webviews only Windows' can be driven without changing the app: WebView2 reads
-`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<port>`, and Playwright attaches
-with `chromium.connectOverCDP`. WKWebView on macOS has no WebDriver for third-party apps, and
-WebKitGTK on Linux needs the app to opt into automation before `WebKitWebDriver` can attach.
+the window itself: the native menu, zoom, window controls, system dialogs and link routing. Only
+what a user can see nowhere else belongs in `desktop.spec.ts`, which runs in CI's `windows` job
+and skips on other systems. `src/desktop.ts` reads and presses system dialogs through UI Automation.
+Playwright attaches to WebView2 with `chromium.connectOverCDP`, on the port that CI sets in the
+registry (`Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments`), since WebView2
+ignores `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` when the app runs as an administrator.
+WKWebView on macOS has no WebDriver for third-party apps, and WebKitGTK on Linux needs the app to
+opt into automation before `WebKitWebDriver` can attach.

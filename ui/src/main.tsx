@@ -1,10 +1,10 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { AppRoot } from "./AppRoot";
-import { getLocale } from "./paraglide/runtime.js";
+import { AppRoot } from "@/components/layout/AppRoot";
+import { getLocale } from "@/paraglide/runtime.js";
 import { loadLocaleMessages } from "virtual:paraglide-locales";
-import "./chatWidth";
-import "./tailwind.css";
+import "@/utils/chat/chatWidth";
+import "@/css/tailwind.css";
 
 const locale = getLocale();
 document.documentElement.lang = locale;
@@ -37,8 +37,10 @@ window.addEventListener("drop", (event) => {
   if (!event.defaultPrevented && !acceptsNativeDrop(event)) event.preventDefault();
 });
 
+const root = document.getElementById("root");
+if (!root) throw new Error("index.html has no #root element");
 // Builds ship only the base locale up front; load the active one before the first render.
-void loadLocaleMessages(locale).catch(() => {}).then(() => createRoot(document.getElementById("root")!).render(
+void loadLocaleMessages(locale).catch(() => {}).then(() => createRoot(root).render(
   <StrictMode>
     <AppRoot />
   </StrictMode>,

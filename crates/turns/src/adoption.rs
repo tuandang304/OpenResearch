@@ -13,7 +13,7 @@ use crate::slot::{Reservation, TurnState};
 use crate::{stored_to_wire, TurnEvent, Turns};
 use agents::transcript::WireMessage;
 use agents::Adoption;
-use keep::{self, Liveness, Owner, Record};
+use keeper_client::{self, Liveness, Owner, Record};
 use store::Store;
 use system::error::{anyhow, bail, Result};
 
@@ -59,11 +59,11 @@ fn unfinished(turn: &StoredChatTurn) -> bool {
 pub(crate) async fn adopt_kept_work(chat: &Arc<Turns>, reachable: bool) -> Result<()> {
     let mut kept: BTreeMap<(String, String), Kept> = BTreeMap::new();
     let mut strays = Vec::new();
-    for entry in keep::entries()? {
+    for entry in keeper_client::entries()? {
         match (entry.owner, entry.liveness) {
             (Record::Known(Owner::Terminal { .. }), _) => {}
             (_, Liveness::Dead) => {
-                if let Err(error) = keep::remove(&entry.id) {
+                if let Err(error) = keeper_client::remove(&entry.id) {
                     eprintln!("orx up: {error:#}");
                 }
             }
@@ -382,7 +382,7 @@ fn resumed(
 
 async fn stop(id: String, reason: String) {
     eprintln!("orx up: stopping kept child {id}, the {reason}");
-    match keep::attach(&id).await {
+    match keeper_client::attach(&id).await {
         Ok(kept) => {
             if kept.handle().stop(STOP_TIMEOUT).await.is_none() {
                 eprintln!("orx up: kept child {id} did not stop within {STOP_TIMEOUT:?}");
@@ -393,7 +393,7 @@ async fn stop(id: String, reason: String) {
 }
 
 pub(crate) async fn stop_kept(which: impl Fn(Option<&Owner>) -> bool, because: &str) {
-    let entries = match keep::entries() {
+    let entries = match keeper_client::entries() {
         Ok(entries) => entries,
         Err(error) => return eprintln!("orx up: leaving kept children running: {error:#}"),
     };
@@ -420,7 +420,7 @@ pub(crate) struct Survivors {
 impl Survivors {
     pub fn now(chats: &'static dyn store::ChatTables) -> Self {
         let mut keepers: HashMap<String, HashSet<String>> = HashMap::new();
-        let entries = keep::entries().unwrap_or_else(|error| {
+        let entries = keeper_client::entries().unwrap_or_else(|error| {
             eprintln!("orx up: no kept child counts as surviving a restart: {error:#}");
             Vec::new()
         });
@@ -438,7 +438,7 @@ impl Survivors {
         }
     }
 
-    pub fn resume(&self, session_id: &str, turn: Option<&TurnState>) -> bool {
+    pub fn resume(&self, session_id: &str, turn: &TurnState) -> bool {
         let (Some(keepers), Some(store)) = (self.keepers.get(session_id), &self.store) else {
             return false;
         };
@@ -451,13 +451,12 @@ impl Survivors {
             .is_some_and(|harness| harness.spec().caps.resume);
         resumes
             && match turn {
-                None => true,
-                Some(TurnState::Active(active)) => TurnsDb(store)
+                TurnState::Active(active) => TurnsDb(store)
                     .chat_turn_checkpoint(&active.turn_id)
                     .ok()
                     .flatten()
                     .is_some_and(|checkpoint| keepers.contains(&checkpoint.keep_id)),
-                Some(_) => false,
+                _ => false,
             }
     }
 }
