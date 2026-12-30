@@ -198,10 +198,13 @@ impl Local {
             return Ok(self.handle(intent, &dir));
         }
         let prepare = || -> Result<(String, std::collections::BTreeMap<String, String>)> {
-            let payload = crate::checkout_script(
-                &(intent.env.source)(&intent.run)?,
-                &system::process::local_run_command(&intent.run.command),
-            );
+            let payload = match options.run_sh {
+                Some(script) => script,
+                None => crate::checkout_script(
+                    &(intent.env.source)(&intent.run)?,
+                    &system::process::local_run_command(&intent.run.command),
+                ),
+            };
             let mut env = crate::launch_env(intent)?;
             env.insert(
                 crate::TENSORBOARD_LOGDIR.into(),
