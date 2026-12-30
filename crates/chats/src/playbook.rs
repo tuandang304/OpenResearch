@@ -44,11 +44,10 @@ fn plural(count: usize, singular: &str, plural: &str) -> String {
 
 fn project_state_md(project: &LocalProject, state: &ProjectState) -> String {
     if project.is_scratch() {
-        return "This chat has **no project** yet: OpenResearch keeps its repository in a \
-                temporary folder of its own, and deleting the chat deletes it. The user \
-                decides when the work is worth keeping and saves it as a project from the \
-                chat; the repository then moves to the folder they choose with your commits, \
-                and this chat continues in that project with its worktree as it was."
+        return "The repository and its artifacts are temporary. Deleting the last chat \
+                before saving can delete both. The researcher can save the project from \
+                this chat. Your commits move to the folder they choose, and this chat \
+                keeps its worktree."
             .to_string();
     }
     let has_run_command = project
@@ -58,20 +57,8 @@ fn project_state_md(project: &LocalProject, state: &ProjectState) -> String {
     let run_command = if has_run_command {
         "The fixed run command is configured."
     } else {
-        "No fixed run command is configured."
+        "No project run command yet. Set one with `orx project edit --run-command <command>`."
     };
-
-    if state.experiments == 0 && state.runs == 0 {
-        let fresh_run_command = if has_run_command {
-            "the fixed run command is configured."
-        } else {
-            "no fixed run command is configured."
-        };
-        return format!(
-            "This is a fresh project: **0 experiments and 0 runs**. The experiment tree is empty \
-             and {fresh_run_command}"
-        );
-    }
 
     let active = if state.active_runs == 0 {
         "no active runs".to_string()
@@ -79,8 +66,7 @@ fn project_state_md(project: &LocalProject, state: &ProjectState) -> String {
         format!("{} active", plural(state.active_runs, "run", "runs"))
     };
     format!(
-        "This project currently has **{}** and **{}** ({active}). {run_command} This is an \
-         orientation snapshot; use `orx` when you need live details.",
+        "This project has **{}** and **{}** ({active}). {run_command}",
         plural(state.experiments, "experiment", "experiments"),
         plural(state.runs, "run", "runs"),
     )
@@ -174,11 +160,15 @@ fn playbook_md_for_session(
     session_harness: Option<&agents::Harness>,
 ) -> String {
     let id = &project.id;
-    let name = &project.name;
-    let publication_line = if project.github_enabled() {
-        "- GitHub publication: enabled for experiment visibility; never used for compute transport"
+    let name = if project.is_unnamed_scratch() {
+        "unsaved"
     } else {
-        "- GitHub publication: disabled"
+        &project.name
+    };
+    let publication = if project.github_enabled() {
+        "enabled for sharing experiments"
+    } else {
+        "disabled"
     };
     let artifacts = projects::artifacts::dir(project)
         .to_string_lossy()
@@ -189,10 +179,7 @@ fn playbook_md_for_session(
         } else {
             format!("{p} ({})", account::papers::alphaxiv_paper_url(p))
         };
-        format!(
-            "- Paper: {source} — the paper this project starts from; `orx paper {p}` fetches \
-             its report\n"
-        )
+        format!("\n- **Paper** {source}")
     });
     let compute_default = state
         .compute
@@ -201,15 +188,14 @@ fn playbook_md_for_session(
     let compute_default_source = match &state.compute {
         Some(target) if target.project => "this project's default",
         Some(_) => "the machine's default, which this project follows",
-        None => "the default `local` backend",
+        None => "the fallback when no default is set",
     };
     let (compute_backend, compute_flavor) = &compute_default;
     let flavor_part = compute_flavor
         .as_ref()
         .map_or(String::new(), |flavor| format!(" (`--flavor {flavor}`)"));
-    let compute_bullet = format!(
-        "- Compute: default target **{compute_backend}**{flavor_part} — \
-         {compute_default_source}; load **`orx-compute`** and read `orx compute instructions show` before configuring or launching{}{}{}",
+    let compute = format!(
+        "{compute_backend}{flavor_part} — {compute_default_source}{}{}{}",
         compute_routing_bullet(),
         cross_harness_bullet(session_harness),
         delegation_bullet()
@@ -218,7 +204,7 @@ fn playbook_md_for_session(
         String::new()
     } else {
         format!(
-            "- Project folder: `{}`, the user's own checkout; you work in your worktree\n",
+            " The researcher's separate checkout is at `{}`.",
             project.repo_path
         )
     };
@@ -230,12 +216,12 @@ fn playbook_md_for_session(
     let playbook = template
         .replace("{name}", name)
         .replace("{id}", id)
-        .replace("{folder_line}", &folder_line)
-        .replace("{publication_line}", publication_line)
         .replace("{paper_line}", &paper_line)
-        .replace("{compute_bullet}", &compute_bullet)
+        .replace("{compute}", &compute)
         .replace("{artifacts}", &artifacts)
-        .replace("{project_state}", &project_state);
+        .replace("{project_state}", &project_state)
+        .replace("{folder_line}", &folder_line)
+        .replace("{publication}", publication);
     let instructions = state.instructions.trim();
     if instructions.is_empty() {
         return playbook;

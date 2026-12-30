@@ -1,9 +1,10 @@
-import { useWorkspace } from "../../workspace";
+import { showAlert } from "@/utils/showAlert";
+import { useWorkspace } from "@/hooks/useWorkspace";
 // Routing, provider prices and GCP settings
 // cards, owned by the tuandang304 fork. Kept out of SettingsPage.tsx so upstream
 // edits there merge cleanly; see docs/fork-maintenance.md.
-import { cn } from "../../components/ui/cn";
-import { TARGET_LABELS } from "../../computeTargets";
+import { cn } from "@/components/ui/cn";
+import { TARGET_LABELS } from "@/utils/computeTargets";
 import { useMutation, useQuery } from "@tanstack/react-query";
 
 
@@ -15,25 +16,24 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { fmtNumber, type ComputeTargetId, type ComputeTargetSummary, type Harness, type HarnessFailover, type HarnessId, type CheckpointSettings, type DriveStorageSettings, type DriveStorageUpdate, type GcpSettings, type GcpSettingsUpdate, type DelegationPolicy, type DelegationRule, type OptionChoice, harnessModelLabel, modelLabel, reasoningFor } from "../../api";
-import { isRecord } from "../../workspaceState";
-import { m } from "../../paraglide/messages.js";
-import { fmtUnits } from "../../features/fork/ComputeSections";
-import { ltr } from "../../i18n";
-import { BackendLogo } from "../../components/BackendLogos";
-import { OptionPicker } from "../../components/ModelPicker";
-import { HarnessLogo } from "../../components/HarnessLogo";
+import { fmtNumber, type ComputeTargetId, type ComputeTargetSummary, type Harness, type HarnessFailover, type HarnessId, type CheckpointSettings, type DriveStorageSettings, type DriveStorageUpdate, type GcpSettings, type GcpSettingsUpdate, type DelegationPolicy, type DelegationRule, type OptionChoice, harnessModelLabel, modelLabel, reasoningFor } from "@/api/api";
+import { isRecord } from "@/utils/workspaceState";
+import { m } from "@/paraglide/messages.js";
+import { fmtUnits } from "@/features/fork/ComputeSections";
+import { ltr } from "@/utils/i18n";
+import { BackendLogo } from "@/components/settings/BackendLogos";
+import { OptionPicker } from "@/components/chat/ModelPicker";
+import { HarnessLogo } from "@/components/settings/HarnessLogo";
 import {
   Badge,
   Button,
   IconButton,
   Input,
   LoadingRow,
-  showAlert,
   Spinner,
   Switch,
-} from "../../components/ui";
-import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, PROJECT_DEFAULT_ROW_CLASS_NAME, SETTINGS_CARD_CLASS_NAME, TARGET_KIND, harnessStatus } from "../../components/SettingsPage";
+} from "@/components/ui";
+import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, PROJECT_DEFAULT_ROW_CLASS_NAME, SETTINGS_CARD_CLASS_NAME, TARGET_KIND, harnessStatus } from "@/components/settings/SettingsPage";
 
 /** The model vendor behind a harness; `null` when it follows the chosen model. */
 function harnessVendor(id: HarnessId): string | null {

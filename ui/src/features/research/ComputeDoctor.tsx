@@ -1,14 +1,14 @@
-import { useWorkspace } from "../../workspace";
+import { useWorkspace } from "@/hooks/useWorkspace";
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { CheckCircle2, CircleX, Stethoscope } from "lucide-react";
-import { m } from "../../paraglide/messages.js";
-import { TARGET_LABELS } from "../../computeTargets";
-import { BackendLogo } from "../../components/BackendLogos";
-import { SETTINGS_CARD_CLASS_NAME, TARGET_KIND } from "../../components/SettingsPage";
-import { Badge, Button, Spinner } from "../../components/ui";
-import { cn } from "../../components/ui/cn";
-import type { ComputeTargetId } from "../../api";
+import { m } from "@/paraglide/messages.js";
+import { TARGET_LABELS } from "@/utils/computeTargets";
+import { BackendLogo } from "@/components/settings/BackendLogos";
+import { SETTINGS_CARD_CLASS_NAME, TARGET_KIND } from "@/components/settings/SettingsPage";
+import { Badge, Button, Spinner } from "@/components/ui";
+import { cn } from "@/components/ui/cn";
+import type { ComputeTargetId } from "@/api/api";
 
 export function ComputeDoctor() {
   const { getComputeSettingsQuery } = useWorkspace().queries;

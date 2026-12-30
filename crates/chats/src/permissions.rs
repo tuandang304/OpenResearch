@@ -8,8 +8,8 @@ use serde_json::{json, Map, Value};
 use crate::db::ChatStore as _;
 use crate::Chats;
 use crate::QueueMessageRequest;
+use agents::agent_home::AgentHome;
 use agents::contract::Denial;
-use agents::native_store::NativeStore;
 use agents::transcript::{
     OrxDisplay, OrxKind, OrxSource, PromptAnswer, WirePrompt, ORX_MESSAGE_PREFIX,
 };
@@ -136,10 +136,10 @@ fn files(
                     agents::profiles::home(profile, &agents::Harness::stored("claude-code"))?,
                     Relink::Profile(profile.to_string()),
                 ),
-                None => (agents::claude_home(NativeStore::Isolated), Relink::Isolated),
+                None => (agents::claude_home(AgentHome::Isolated), Relink::Isolated),
             };
             let shown = home.join("settings.json");
-            let legacy = agents::claude_home(NativeStore::Legacy).join("settings.json");
+            let legacy = agents::claude_home(AgentHome::Personal).join("settings.json");
             let mut marker = shown.clone().into_os_string();
             marker.push(".orx-managed-link");
             let linked = std::fs::symlink_metadata(&shown)
@@ -838,7 +838,7 @@ fn save_rule(
     let changed = edit_settings_file(&files.write, list, rule, add)?;
     match files.relink {
         Some(Relink::Isolated) => {
-            agents::prepare_claude(NativeStore::Isolated).map_err(|error| {
+            agents::prepare_claude(AgentHome::Isolated).map_err(|error| {
                 anyhow!(
                     "Saved {}, but couldn't link it into the agent's settings at {}: {error:#}",
                     files.write.display(),
@@ -847,13 +847,17 @@ fn save_rule(
             })?;
         }
         Some(Relink::Profile(profile)) => {
-            agents::profiles::login_env(&profile).map_err(|error| {
-                anyhow!(
-                    "Saved {}, but couldn't link it into the agent's settings at {}: {error:#}",
-                    files.write.display(),
-                    files.shown.display()
-                )
-            })?;
+            agents::profiles::harness_of(&profile)
+                .and_then(|harness| agents::agent(&harness))
+                .ok_or_else(|| anyhow!("Choose an existing agent account"))
+                .and_then(|agent| agent.prepare_login_env(Some(&profile)))
+                .map_err(|error| {
+                    anyhow!(
+                        "Saved {}, but couldn't link it into the agent's settings at {}: {error:#}",
+                        files.write.display(),
+                        files.shown.display()
+                    )
+                })?;
         }
         None => {}
     }

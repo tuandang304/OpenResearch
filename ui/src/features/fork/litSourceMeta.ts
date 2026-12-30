@@ -1,8 +1,8 @@
 // arXiv and Semantic Scholar discovery sources, owned by the tuandang304 fork.
 // orxCommand.ts and LitSourceLogo.tsx spread these into the upstream source
 // maps; see docs/fork-maintenance.md.
-import arxivSvg from "../../assets/lit-sources/arxiv.svg?raw";
-import semanticScholarSvg from "../../assets/lit-sources/semanticscholar.svg?raw";
+import arxivSvg from "@/assets/lit-sources/arxiv.svg?raw";
+import semanticScholarSvg from "@/assets/lit-sources/semanticscholar.svg?raw";
 
 export type ForkLitSource = "arxiv" | "semanticscholar";
 

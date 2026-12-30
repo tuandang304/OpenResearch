@@ -24,7 +24,7 @@ impl Turns {
 
     pub async fn stop_kept_for_data_dir_move(&self) {
         adoption::stop_kept(
-            |owner| !matches!(owner, Some(keep::Owner::Terminal { .. })),
+            |owner| !matches!(owner, Some(keeper_client::Owner::Terminal { .. })),
             "the data directory moved",
         )
         .await;
@@ -55,18 +55,12 @@ impl Turns {
     }
 
     fn restart_stops(&self, turns: &HashMap<String, TurnState>) -> HashSet<String> {
-        let mut sessions: HashSet<String> = turns.keys().cloned().collect();
-        sessions.extend(self.observer().queued_sessions());
-        sessions.extend(
-            self.pending_permissions
-                .lock()
-                .unwrap()
-                .values()
-                .map(|pending| pending.session_id.clone()),
-        );
         let survivors = Survivors::now(self.owners.chats);
-        sessions.retain(|session_id| !survivors.resume(session_id, turns.get(session_id)));
-        sessions
+        turns
+            .iter()
+            .filter(|(session_id, turn)| !survivors.resume(session_id, turn))
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
     }
 
     pub async fn hand_off(self: &Arc<Self>) {
@@ -83,8 +77,8 @@ impl Turns {
         adoption::stop_kept(
             |owner| match owner {
                 Some(
-                    keep::Owner::Agent { session_id, .. }
-                    | keep::Owner::AgentCommand { session_id, .. },
+                    keeper_client::Owner::Agent { session_id, .. }
+                    | keeper_client::Owner::AgentCommand { session_id, .. },
                 ) => stopped.contains(session_id),
                 _ => false,
             },
@@ -92,7 +86,7 @@ impl Turns {
         )
         .await;
 
-        keep::hand_off();
+        keeper_client::hand_off();
         for state in self.slots.lock().await.drain().map(|(_, state)| state) {
             if let TurnState::Active(active) = state {
                 active.handle.abort();

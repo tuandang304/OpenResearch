@@ -141,7 +141,7 @@ const LINGERING_GROUP_WINDOW: std::time::Duration = std::time::Duration::from_se
 pub fn orphaned_job_is_running(dir: &Path) -> Result<bool> {
     #[cfg(unix)]
     if dir.join("launch.json").try_exists()? || dir.join("wrapper.json").try_exists()? {
-        return Ok(orx_host::RunDir::open(dir).has_live_processes()?);
+        return Ok(supervisor_shared::folder::has_live_processes(dir)?);
     }
     #[cfg(windows)]
     if dir.join("windows_job").try_exists()? {
@@ -312,15 +312,21 @@ pub fn hardware_info() -> LocalHardware {
         model,
         cpu_count: std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
         mem_bytes: mem_bytes.or(memory.map(|m| m.total_bytes)),
-        gpus: cmd(
-            "nvidia-smi",
-            &[
-                "--query-gpu=name,memory.total,memory.free",
-                "--format=csv,noheader,nounits",
-            ],
-        )
-        .map(|out| parse_nvidia_smi_csv(&out))
-        .unwrap_or_default(),
+        gpus: supervisor_shared::usage::nvidia_gpus(|program| system::process::command(program))
+            .unwrap_or_else(|error| {
+                eprintln!("orx: couldn't list this computer's NVIDIA GPUs: {error}");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|gpu| Gpu {
+                name: gpu.name,
+                mem_mib: gpu.memory_total_bytes.map(|bytes| bytes >> 20),
+                mem_free_mib: gpu
+                    .memory_total_bytes
+                    .zip(gpu.memory_used_bytes)
+                    .map(|(total, used)| total.saturating_sub(used) >> 20),
+            })
+            .collect(),
     }
 }
 
@@ -457,31 +463,4 @@ fn load_average() -> Option<f64> {
 #[cfg(not(unix))]
 fn load_average() -> Option<f64> {
     None
-}
-
-fn parse_nvidia_smi_csv(out: &str) -> Vec<Gpu> {
-    out.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|line| {
-            let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-            let number = |field: Option<&&str>| field.and_then(|f| f.parse().ok());
-            match fields.as_slice() {
-                [name, total, free] => Gpu {
-                    name: name.to_string(),
-                    mem_mib: number(Some(total)),
-                    mem_free_mib: number(Some(free)),
-                },
-                [name, total] => Gpu {
-                    name: name.to_string(),
-                    mem_mib: number(Some(total)),
-                    mem_free_mib: None,
-                },
-                _ => Gpu {
-                    name: line.trim().to_string(),
-                    mem_mib: None,
-                    mem_free_mib: None,
-                },
-            }
-        })
-        .collect()
 }

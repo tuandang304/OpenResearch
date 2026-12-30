@@ -13,8 +13,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::gcp;
-use crate::SourceSnapshot;
-use remote::ssh::SshTarget;
+use crate::CommitSource;
+use ssh::SshTarget;
 use system::error::{anyhow, Result};
 use system::process::sh_quote;
 
@@ -59,7 +59,7 @@ impl ControllerSpec {
 /// Check the launch and resolve where the VM goes; nothing is created yet.
 pub async fn controller_spec(
     args: &crate::backend::RunSpec,
-    source: &SourceSnapshot,
+    source: &CommitSource,
     run_id: &str,
     command: &str,
 ) -> Result<ControllerSpec> {
@@ -100,7 +100,7 @@ pub async fn controller_spec(
         zone,
         flavor,
         timeout_secs,
-        archive: source.path.clone(),
+        archive: crate::controller_runs::source_tar(source),
         command: command.to_string(),
         env_keys: Vec::new(),
         project_slug: local_project.slug,
@@ -339,7 +339,7 @@ async fn follow(target: &SshTarget, dir: &str, timeout_secs: u64) -> Result<i32>
 async fn ssh(target: &SshTarget, command: &str, stdin: Option<&[u8]>) -> Result<String> {
     tokio::time::timeout(
         SSH_CALL_TIMEOUT,
-        remote::ssh::service::execute(target, command, stdin),
+        ssh::service::execute(target, command, stdin),
     )
     .await
     .map_err(|_| {
