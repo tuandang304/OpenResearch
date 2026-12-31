@@ -183,12 +183,11 @@ impl DelegationPolicy {
             .filter(|model| !model.trim().is_empty())
     }
 
-    /// Clean a policy the UI sent: known harnesses only, one rule each, no
+    /// Clean a policy the UI sent: one rule per harness, no
     /// blank or duplicate models, a default model from the allowed list, and
     /// no rule that limits nothing.
-    pub fn normalized(mut self, known: impl Fn(&str) -> bool) -> Result<Self, String> {
+    pub fn normalized(mut self) -> Result<Self, String> {
         let mut seen: Vec<String> = Vec::new();
-        self.harnesses.retain(|rule| known(&rule.harness));
         for rule in &mut self.harnesses {
             if seen.contains(&rule.harness) {
                 return Err(format!("{} is listed twice.", rule.harness));
@@ -794,7 +793,7 @@ mod tests {
             enabled: true,
             harnesses: vec![rule, HarnessRule::new("claude-code")],
         }
-        .normalized(|id| ORDER.contains(&id))
+        .normalized()
         .unwrap();
         assert_eq!(policy.harnesses.len(), 1);
         assert_eq!(policy.harnesses[0].models, ["gpt-6.1-sol"]);
@@ -802,14 +801,17 @@ mod tests {
 
         let mut gone = HarnessRule::new("nope");
         gone.allowed = false;
-        assert!(DelegationPolicy {
-            enabled: true,
-            harnesses: vec![gone],
-        }
-        .normalized(|id| ORDER.contains(&id))
-        .unwrap()
-        .harnesses
-        .is_empty());
+        assert!(
+            DelegationPolicy {
+                enabled: true,
+                harnesses: vec![gone],
+            }
+            .normalized()
+            .unwrap()
+            .harnesses
+            .len()
+                == 1
+        );
     }
 
     #[test]

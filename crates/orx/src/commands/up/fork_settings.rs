@@ -213,8 +213,7 @@ async fn set_cross_harness_settings(Json(req): Json<SetCrossHarnessReq>) -> ApiR
         let save = |error: system::error::Error| {
             ApiError::from(anyhow!("could not save the cross-harness setting: {error}"))
         };
-        if let Some(mut excluded) = req.excluded {
-            excluded.retain(|id| agents::agent(&agents::Harness::stored(id)).is_some());
+        if let Some(excluded) = req.excluded {
             crate::config::set_cross_harness_excluded(excluded).map_err(save)?;
         }
         if let Some(enabled) = req.enabled {
@@ -239,7 +238,7 @@ async fn set_delegation_policy_settings(
 ) -> ApiResult {
     tokio::task::spawn_blocking(move || {
         let policy = policy
-            .normalized(|id| agents::agent(&agents::Harness::stored(id)).is_some())
+            .normalized()
             .map_err(|error| ApiError::from(anyhow!(error)))?;
         crate::config::set_delegation_policy(policy).map_err(|error| {
             ApiError::from(anyhow!("could not save the sub-agent limits: {error}"))
