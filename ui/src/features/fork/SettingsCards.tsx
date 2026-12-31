@@ -1217,7 +1217,8 @@ export function HarnessFailoverCard({ harnesses }: { harnesses: Harness[] }) {
 /** Settings → Agents: the fork's routing cards under the agent list. */
 export function ForkHarnessCards() {
   const { getHarnessesQuery } = useWorkspace().queries;
-  const { data: harnesses = null } = useQuery(getHarnessesQuery());
+  const { data } = useQuery(getHarnessesQuery());
+  const harnesses = data?.filter((harness) => !harness.profile) ?? null;
   return (
     <>
       {harnesses && <HarnessFailoverCard harnesses={harnesses} />}

@@ -425,6 +425,13 @@ export function chatLiveUpdates(ws: Workspace): LiveEventHandlers {
   const refreshChatLists = () =>
     invalidateFamilies(streamsSidebarRows(queryClient, scope) ? ["listChatSessions"] : ["listSidebarChatSessions", "listChatSessions"], scope);
   const refreshChatListsSoon = coalesce(refreshChatLists, 100);
+  const changedProjects = new Set<string>();
+  const refreshChangedProjectsSoon = coalesce(() => {
+    const projects = new Set(changedProjects);
+    changedProjects.clear();
+    if (!streamsSidebarRows(queryClient, scope)) invalidateFamilies(["listSidebarChatSessions"], scope);
+    invalidateFamilies(["listChatSessions"], scope, (query) => projects.has(String(query.queryKey[3])));
+  }, 100);
 
   let swarmListChanged = false;
   const refreshSwarmsSoon = coalesce(() => {
@@ -488,7 +495,8 @@ export function chatLiveUpdates(ws: Workspace): LiveEventHandlers {
     "chat.sidebar": (event) => applySidebarCards(queryClient, scope, event),
     "chat.background": refreshChatLists,
     "chat.session"({ session }) {
-      refreshChatListsSoon();
+      changedProjects.add(session.projectId);
+      refreshChangedProjectsSoon();
       markLiveUpdate(queryClient, listChatSessionsQuery(session.projectId).queryKey, session.id);
       if (!deletedSessionIds.has(session.id)) showSession(session);
     },
