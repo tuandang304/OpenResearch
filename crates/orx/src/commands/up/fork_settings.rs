@@ -213,13 +213,8 @@ async fn set_cross_harness_settings(Json(req): Json<SetCrossHarnessReq>) -> ApiR
         let save = |error: system::error::Error| {
             ApiError::from(anyhow!("could not save the cross-harness setting: {error}"))
         };
-        if let Some(excluded) = req.excluded {
-            if let Some(unknown) = excluded
-                .iter()
-                .find(|id| agents::agent(&agents::Harness::stored(id)).is_none())
-            {
-                return Err(ApiError::from(anyhow!("Unknown harness {unknown}.")));
-            }
+        if let Some(mut excluded) = req.excluded {
+            excluded.retain(|id| agents::agent(&agents::Harness::stored(id)).is_some());
             crate::config::set_cross_harness_excluded(excluded).map_err(save)?;
         }
         if let Some(enabled) = req.enabled {

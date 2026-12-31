@@ -188,10 +188,8 @@ impl DelegationPolicy {
     /// no rule that limits nothing.
     pub fn normalized(mut self, known: impl Fn(&str) -> bool) -> Result<Self, String> {
         let mut seen: Vec<String> = Vec::new();
+        self.harnesses.retain(|rule| known(&rule.harness));
         for rule in &mut self.harnesses {
-            if !known(&rule.harness) {
-                return Err(format!("Unknown harness {}.", rule.harness));
-            }
             if seen.contains(&rule.harness) {
                 return Err(format!("{} is listed twice.", rule.harness));
             }
@@ -802,12 +800,16 @@ mod tests {
         assert_eq!(policy.harnesses[0].models, ["gpt-6.1-sol"]);
         assert_eq!(policy.harnesses[0].default_model, None);
 
+        let mut gone = HarnessRule::new("nope");
+        gone.allowed = false;
         assert!(DelegationPolicy {
             enabled: true,
-            harnesses: vec![HarnessRule::new("nope")],
+            harnesses: vec![gone],
         }
         .normalized(|id| ORDER.contains(&id))
-        .is_err());
+        .unwrap()
+        .harnesses
+        .is_empty());
     }
 
     #[test]
