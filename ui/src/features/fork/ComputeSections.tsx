@@ -27,7 +27,7 @@ import {
   Spinner,
   StatusIndicator,
 } from "@/components/ui";
-import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, KV_CLASS_NAME } from "@/components/settings/SettingsPage";
+import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, KV_CLASS_NAME } from "./settingsStyles";
 
 // --- compute (colab) --------------------------------------------------------------
 

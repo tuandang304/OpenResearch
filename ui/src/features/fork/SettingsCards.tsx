@@ -22,7 +22,8 @@ import { m } from "@/paraglide/messages.js";
 import { fmtUnits } from "@/features/fork/ComputeSections";
 import { ltr } from "@/utils/i18n";
 import { BackendLogo } from "@/components/settings/BackendLogos";
-import { OptionPicker } from "@/components/chat/ModelPicker";
+import { OptionPicker } from "@/components/ui/OptionPicker";
+import { mutUpdateUiState } from "@/mutations/settings";
 import { HarnessLogo } from "@/components/settings/HarnessLogo";
 import {
   Badge,
@@ -33,7 +34,9 @@ import {
   Spinner,
   Switch,
 } from "@/components/ui";
-import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, PROJECT_DEFAULT_ROW_CLASS_NAME, SETTINGS_CARD_CLASS_NAME, TARGET_KIND, harnessStatus } from "@/components/settings/SettingsPage";
+import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, PROJECT_DEFAULT_ROW_CLASS_NAME, SETTINGS_CARD_CLASS_NAME } from "./settingsStyles";
+import { TARGET_KIND } from "@/components/settings/TargetLogo";
+import { harnessStatus } from "@/components/settings/AgentList";
 
 /** The model vendor behind a harness; `null` when it follows the chosen model. */
 function harnessVendor(id: HarnessId): string | null {
@@ -294,8 +297,6 @@ function DelegationRuleRow({ harness, rule, enabled, disabled, onChange }: {
             {addable.length > 0 && (
               <div className="max-w-xs">
                 <OptionPicker
-                  variant="field"
-                  dropDown
                   floating
                   title={m.settings_delegation_add_model()}
                   searchPlaceholder={m.settings_delegation_search_models()}
@@ -312,8 +313,6 @@ function DelegationRuleRow({ harness, rule, enabled, disabled, onChange }: {
           <div className="flex flex-col gap-1.5">
             <span className="text-xs text-subtext">{m.settings_delegation_default_model()}</span>
             <OptionPicker
-              variant="field"
-              dropDown
               floating
               title={m.settings_delegation_default_model()}
               searchPlaceholder={pool.length > 8 ? m.settings_delegation_search_models() : undefined}
@@ -327,8 +326,6 @@ function DelegationRuleRow({ harness, rule, enabled, disabled, onChange }: {
             <div className="flex flex-col gap-1.5">
               <span className="text-xs text-subtext">{m.settings_delegation_effort()}</span>
               <OptionPicker
-                variant="field"
-                dropDown
                 floating
                 title={m.settings_delegation_effort()}
                 choices={effortChoices}
@@ -343,8 +340,6 @@ function DelegationRuleRow({ harness, rule, enabled, disabled, onChange }: {
               <span className="text-xs text-subtext">{m.settings_delegation_subagent_model()}</span>
               <div className="max-w-xs">
                 <OptionPicker
-                  variant="field"
-                  dropDown
                   floating
                   title={m.settings_delegation_subagent_model()}
                   choices={subagentChoices}
@@ -511,8 +506,6 @@ export function DriveStorageCard() {
               <div className="flex w-44 flex-col gap-1 text-sm">
                 {m.settings_drive_storage_remote_label()}
                 <OptionPicker
-                  variant="field"
-                  dropDown
                   floating
                   title={m.settings_drive_storage_remote_label()}
                   choices={remoteChoices}
@@ -1125,14 +1118,10 @@ function failoverPolicy(value: unknown): HarnessFailover {
 /** The opt-in fallback list: which harnesses a chat moves to, and in what
  * order, when its own harness runs out of usage. */
 export function HarnessFailoverCard({ harnesses }: { harnesses: Harness[] }) {
-  const { setScopedQueryData } = useWorkspace();
-  const { getUiStateQuery } = useWorkspace().queries;
-  const { updateUiState } = useWorkspace().api;
-  const uiStateOptions = getUiStateQuery();
-  const { data: uiState } = useQuery(uiStateOptions);
+  const workspace = useWorkspace();
+  const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
   const save = useMutation({
-    mutationFn: (harnessFailover: HarnessFailover) => updateUiState({ harnessFailover }),
-    onSuccess: (state) => setScopedQueryData(uiStateOptions.queryKey, state),
+    mutationFn: (harnessFailover: HarnessFailover) => mutUpdateUiState.runAsHeadlessPromise(workspace, { harnessFailover }, {}),
     onError: (error) => showAlert(error instanceof Error ? error.message : String(error), "error"),
   });
   const stored = save.isPending ? save.variables : uiState && failoverPolicy(uiState.harnessFailover);

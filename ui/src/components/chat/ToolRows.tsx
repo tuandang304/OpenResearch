@@ -7,7 +7,7 @@ import { autoDir, pluralMessage } from "@/utils/i18n";
 import { ChevronRight, CircleX, Gauge, Hourglass, LogIn, TriangleAlert, WifiOff } from "lucide-react";
 import { fmtNumber, type ChatPart, type ChatToolState, type Harness } from "@/api/api";
 import type { FailureCause } from "@/api/api.gen";
-import { isParentUpdate, parentUpdateText, isUsageLimitPart, isModelAccessLimitPart } from "@/utils/chat/chatRendering";
+import { isParentUpdate, parentUpdateText, isUsageLimitPart, isModelAccessLimitPart, isSignInFailure } from "@/utils/chat/chatRendering";
 import { recoveryAction as parseRecoveryAction, retryStatusLabel } from "@/utils/chat/chatRecovery";
 import { parseOrxLit } from "@/components/projects/LitSourceLogo";
 import {
@@ -186,10 +186,6 @@ export function describeActivityStep(part: ChatPart): StepDescription {
     label: activity.label,
     detail: detail?.slice(0, TOOL_TARGET_LIMIT) ?? null,
   };
-}
-
-export function isSignInFailure(part: ChatPart) {
-  return part.state?.input?.cause === "sign_in";
 }
 
 export function TurnStatusRow({
