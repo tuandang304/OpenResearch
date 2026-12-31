@@ -15,7 +15,7 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fmtNumber, type ComputeTargetId, type ComputeTargetSummary, type Harness, type HarnessFailover, type HarnessId, type CheckpointSettings, type DriveStorageSettings, type DriveStorageUpdate, type GcpSettings, type GcpSettingsUpdate, type DelegationPolicy, type DelegationRule, type OptionChoice, harnessModelLabel, modelLabel, reasoningFor } from "@/api/api";
 import { isRecord } from "@/utils/workspaceState";
 import { m } from "@/paraglide/messages.js";
@@ -151,29 +151,37 @@ export function DelegationPolicyCard({ harnesses }: { harnesses: Harness[] | nul
   const query = useQuery(options);
   const mutation = useMutation({ mutationFn: setDelegationPolicy });
   const [error, setError] = useState<string | null>(null);
+  const saving = useRef({ queue: Promise.resolve(), latest: 0, confirmed: query.data });
   const policy = query.data;
   const enabled = policy?.enabled ?? false;
 
   const ruleFor = (id: HarnessId): DelegationRule =>
     policy?.harnesses.find((rule) => rule.harness === id) ?? { harness: id, allowed: true, models: [] };
 
-  async function save(next: DelegationPolicy) {
+  function save(next: DelegationPolicy) {
     setError(null);
-    const previous = query.data;
+    const state = saving.current;
+    if (state.latest === 0) state.confirmed = query.data;
+    const turn = ++state.latest;
     setScopedQueryData(options.queryKey, () => next);
-    try {
-      const saved = await mutation.mutateAsync(next);
-      setScopedQueryData(options.queryKey, () => saved);
-    } catch (err) {
-      setScopedQueryData(options.queryKey, () => previous);
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    state.queue = state.queue.then(async () => {
+      try {
+        const saved = await mutation.mutateAsync(next);
+        state.confirmed = saved;
+        if (turn === state.latest) setScopedQueryData(options.queryKey, () => saved);
+      } catch (err) {
+        if (turn === state.latest) setScopedQueryData(options.queryKey, () => state.confirmed);
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (turn === state.latest) state.latest = 0;
+      }
+    });
   }
 
   function updateRule(id: HarnessId, patch: Partial<DelegationRule>) {
     if (!policy) return;
     const rule = { ...ruleFor(id), ...patch };
-    void save({ ...policy, harnesses: [...policy.harnesses.filter((entry) => entry.harness !== id), rule] });
+    save({ ...policy, harnesses: [...policy.harnesses.filter((entry) => entry.harness !== id), rule] });
   }
 
   const allowedReady = (harnesses ?? []).filter((harness) => harness.agentReady && ruleFor(harness.id).allowed);
@@ -189,8 +197,8 @@ export function DelegationPolicyCard({ harnesses }: { harnesses: Harness[] | nul
           type="button"
           checked={enabled}
           aria-label={m.settings_delegation_title()}
-          disabled={!policy || mutation.isPending}
-          onClick={() => policy && void save({ ...policy, enabled: !enabled })}
+          disabled={!policy}
+          onClick={() => policy && save({ ...policy, enabled: !enabled })}
         />
       </div>
       {harnesses && (
