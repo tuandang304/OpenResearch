@@ -1,4 +1,3 @@
-pub mod gcp;
 pub mod hf;
 pub mod k8s;
 pub mod localrun;

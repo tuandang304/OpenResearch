@@ -15,7 +15,7 @@ import { ProjectSettingRow } from "./ProjectSettingRow";
 import { showSaveError } from "@/utils/showAlert";
 import { errorText } from "@/utils/errorText";
 
-const FLAVORED_TARGETS: ComputeTargetId[] = ["hf", "modal", "colab", "slurm", "ray", "vercel", "openresearch", "gcp", "kaggle"];
+const FLAVORED_TARGETS: ComputeTargetId[] = ["hf", "modal", "colab", "slurm", "ray", "vercel", "openresearch", "kaggle"];
 const FLAVOR_REQUIRED: ComputeTargetId[] = ["hf", "modal", "openresearch"];
 
 const FLAVOR_SUGGESTIONS: Partial<Record<ComputeTargetId, string[]>> = {
@@ -26,7 +26,6 @@ const FLAVOR_SUGGESTIONS: Partial<Record<ComputeTargetId, string[]>> = {
   vercel: ["cpu", "cpu-1", "cpu-4", "cpu-8", "cpu-16", "cpu-32"],
   openresearch: ["h100_sxm", "h100_sxm:2", "cpu5c", "cpu5g", "cpu5m"],
   colab: ["t4", "l4", "a100", "h100", "g4", "a100:highmem", "cpu", "v5e1", "v6e1"],
-  gcp: ["t4", "l4", "v100", "a100", "a100-80gb", "h100", "a100:2", "cpu"],
   kaggle: ["t4", "t4@auto", "p100", "p100@auto", "tpu", "tpu@auto", "cpu"],
 };
 
@@ -36,7 +35,6 @@ const TARGET_USAGE: Partial<Record<ComputeTargetId, () => string>> = {
   modal: m.compute_usage_modal,
   openresearch: m.compute_usage_openresearch,
   colab: m.compute_usage_colab,
-  gcp: m.compute_usage_gcp,
   kaggle: m.compute_usage_kaggle,
 };
 

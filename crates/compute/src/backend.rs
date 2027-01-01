@@ -96,7 +96,7 @@ pub struct ExpRunArgs {
     /// of your saved Kaggle accounts), or `local` (a detached process on this
     /// machine). k8s, ssh, slurm, ray, openresearch, tinker, colab, kaggle, and
     /// local are local experiments only. The run engine in the OpenResearch server submits
-    /// the job (colab, kaggle and gcp through a controller on this machine) and records its status
+    /// the job (colab and kaggle through a controller on this machine) and records its status
     /// and logs locally. Omitted on a local experiment: launches on
     /// the configured default compute target, if set.
     #[arg(long)]

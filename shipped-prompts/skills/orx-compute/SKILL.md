@@ -81,7 +81,6 @@ If an installed reference cannot be read, `orx skill compute/<name>` prints
 - references/ray.md — Ray Jobs (`ray`)
 - references/vercel.md — Vercel Sandbox (`vercel`)
 - references/openresearch.md — OpenResearch (`openresearch`)
-- references/gcp.md — Google Cloud (`gcp`)
 - references/tinker.md — Tinker (`tinker`)
 - references/local.md — this machine (`local`)
 

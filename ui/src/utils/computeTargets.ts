@@ -13,7 +13,6 @@ export const TARGET_LABELS: Record<ComputeTargetId, () => string> = {
   ray: m.compute_target_ray,
   vercel: m.compute_target_vercel,
   openresearch: m.compute_target_openresearch,
-  gcp: m.compute_target_gcp,
   kaggle: m.compute_target_kaggle,
 };
 

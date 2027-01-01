@@ -174,7 +174,7 @@ export type ComputeSettingsQuery = { projectId?: string | null };
 
 export type ComputeTarget = { id: ComputeTargetId; configured: boolean; fromEnvironmentTab?: boolean | null; unverified?: boolean | null; signedIn?: boolean | null; summary: string; enabled: boolean; disabledReason?: string | null };
 
-export type ComputeTargetId = "local" | "tinker" | "colab" | "hf" | "modal" | "k8s" | "ssh" | "slurm" | "ray" | "vercel" | "openresearch" | "gcp" | "kaggle";
+export type ComputeTargetId = "local" | "tinker" | "colab" | "hf" | "modal" | "k8s" | "ssh" | "slurm" | "ray" | "vercel" | "openresearch" | "kaggle";
 
 export type ComputeUsage = { sampledAt: number; targets: UsageTarget[]; runs: UsageRun[] };
 
@@ -3295,8 +3295,6 @@ export interface Routes {
   "settings.delegation-policy": { params: null; output: unknown };
   "settings.drive-storage": { params: null; output: unknown };
   "settings.fork-lit-sources": { params: null; output: unknown };
-  "settings.gcp": { params: null; output: unknown };
-  "settings.gcp.instances.stop": { params: null; output: unknown };
   "settings.kaggle": { params: null; output: unknown };
   "settings.kaggle.accounts": { params: null; output: unknown };
   "settings.kaggle.accounts.active": { params: null; output: unknown };
@@ -3365,8 +3363,6 @@ export const routes = {
   "settings.delegation-policy": "/api/settings/delegation-policy",
   "settings.drive-storage": "/api/settings/drive-storage",
   "settings.fork-lit-sources": "/api/settings/fork-lit-sources",
-  "settings.gcp": "/api/settings/gcp",
-  "settings.gcp.instances.stop": "/api/settings/gcp/instances/stop",
   "settings.kaggle": "/api/settings/kaggle",
   "settings.kaggle.accounts": "/api/settings/kaggle/accounts",
   "settings.kaggle.accounts.active": "/api/settings/kaggle/accounts/active",

@@ -1,5 +1,5 @@
 //! Launch intents for the backends a controller on this machine drives: Google
-//! Colab and Kaggle through their CLIs, and Google Cloud through `orx gcp-run`.
+//! Colab and Kaggle through their CLIs.
 //! Owned by the tuandang304 fork; see docs/fork-maintenance.md.
 //!
 //! Each one is a local engine run (`engine::adapters::local`) whose `run.sh`
@@ -238,41 +238,6 @@ pub async fn kaggle_launch_spec(
             "url": format!("https://www.kaggle.com/code/{username}/{slug}"),
         }),
     ))
-}
-
-pub async fn gcp_launch_spec(
-    args: &crate::backend::RunSpec,
-    source: &CommitSource,
-    run_id: &str,
-    command: &str,
-) -> Result<LaunchSpec> {
-    let mut controller =
-        crate::prepare::gcp::controller_spec(args, source, run_id, command).await?;
-    controller.env_keys = forwarded_env_keys(args, source, run_id)?;
-    let orx = std::env::current_exe()
-        .and_then(system::paths::canonicalize)
-        .map_err(|e| anyhow!("Could not find the orx executable for the Google Cloud run: {e}"))?;
-    let files = [(
-        crate::prepare::gcp::CONTROLLER_FILE.to_string(),
-        serde_json::to_string_pretty(&controller)?,
-    )];
-    let run_sh = materialize(
-        &files,
-        &format!(
-            "{}exec {} gcp-run {}",
-            write_source_tar(source),
-            sh_quote(&system::process::bash_path(&orx)),
-            sh_quote(crate::prepare::gcp::CONTROLLER_FILE)
-        ),
-    );
-    let mut launch = spec(
-        "gcp_job",
-        Some(controller.project.clone()),
-        run_sh,
-        json!({ "flavor": controller.flavor, "timeout_seconds": controller.timeout_secs }),
-    );
-    launch.options["cancel_sh"] = crate::prepare::gcp::cancel_script(&controller)?.into();
-    Ok(launch)
 }
 
 /// The descriptor a run shows, for an engine run as for a 0.2 one, so code that

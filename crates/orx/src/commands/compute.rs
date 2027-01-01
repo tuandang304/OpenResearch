@@ -15,10 +15,6 @@ use system::output::print_table;
 mod prices;
 use prices::prices;
 pub use prices::PricesArgs;
-// `orx compute gpu-zones`, added by the tuandang304 fork.
-mod gpu_zones;
-use gpu_zones::gpu_zones;
-pub use gpu_zones::GpuZonesArgs;
 // `orx compute drive`, added by the tuandang304 fork.
 mod drive;
 pub use drive::DriveCommand;
@@ -162,7 +158,6 @@ pub enum Backend {
     K8s,
     Vercel,
     Openresearch,
-    Gcp,
     Kaggle,
 }
 impl Backend {
@@ -179,7 +174,6 @@ impl Backend {
             Self::K8s => "k8s",
             Self::Vercel => "vercel",
             Self::Openresearch => "openresearch",
-            Self::Gcp => "gcp",
             Self::Kaggle => "kaggle",
         }
     }
@@ -191,8 +185,6 @@ pub enum ComputeCommand {
     Catalog(CatalogArgs),
     /// Remaining credit and GPU prices on every provider, cheapest first.
     Prices(PricesArgs),
-    /// Google Cloud zones that offer each GPU (`gcloud compute accelerator-types list`).
-    GpuZones(GpuZonesArgs),
     /// List backends and the default for the chat's or folder's project.
     Status,
     /// Inspect backend configuration and hardware or credential sources.
@@ -215,7 +207,7 @@ pub enum ComputeCommand {
         #[command(subcommand)]
         command: SshConfigCommand,
     },
-    /// Where Google Cloud and Modal runs save `$ORX_CHECKPOINT_DIR` (an rclone remote such as
+    /// Where Modal runs save `$ORX_CHECKPOINT_DIR` (an rclone remote such as
     /// Google Drive), so checkpoints outlive the machine.
     Checkpoints {
         #[command(subcommand)]
@@ -312,31 +304,10 @@ pub struct ConfigureArgs {
     namespace: Option<String>,
     #[arg(long)]
     address: Option<String>,
-    /// Google Cloud project that owns and pays for the VMs (gcp).
-    #[arg(long)]
-    project: Option<String>,
-    /// Compute Engine zone for new VMs, e.g. us-central1-a (gcp).
-    #[arg(long)]
-    zone: Option<String>,
-    /// Use cheaper Spot VMs that Google can reclaim mid-run (gcp).
-    #[arg(long)]
-    spot: Option<bool>,
-    /// VM image family and its project (gcp; defaults to a Deep Learning VM image).
-    #[arg(long)]
-    image_family: Option<String>,
-    #[arg(long)]
-    image_project: Option<String>,
-    /// Boot disk size in GB (gcp).
-    #[arg(long)]
-    disk_gb: Option<u64>,
-    /// Credit left in USD, from Billing → Credits in the Google Cloud console
-    /// (gcp) or Usage & Billing in the Modal dashboard (modal); orx subtracts
-    /// spend from now on.
+    /// Credit left in USD, from Usage & Billing in the Modal dashboard (modal);
+    /// orx subtracts spend from now on.
     #[arg(long)]
     credit_usd: Option<f64>,
-    /// BigQuery billing export table (project.dataset.table) for exact spend (gcp).
-    #[arg(long)]
-    billing_export_table: Option<String>,
     /// Delete a saved account: a Kaggle username (kaggle) or a Google email (colab).
     #[arg(long)]
     remove_account: Option<String>,
@@ -463,17 +434,6 @@ impl ConfigureArgs {
                 "resumeAccount",
                 "import",
             ],
-            "gcp" => &[
-                "project",
-                "zone",
-                "spot",
-                "imageFamily",
-                "imageProject",
-                "diskGb",
-                "creditUsd",
-                "clearCredit",
-                "billingExportTable",
-            ],
             _ => return Err(anyhow!("{backend} has no editable settings.")),
         };
         let mut body = Map::new();
@@ -490,11 +450,6 @@ impl ConfigureArgs {
             ("context", self.context),
             ("namespace", self.namespace),
             ("address", self.address),
-            ("project", self.project),
-            ("zone", self.zone),
-            ("imageFamily", self.image_family),
-            ("imageProject", self.image_project),
-            ("billingExportTable", self.billing_export_table),
             ("removeAccount", self.remove_account),
             ("pauseAccount", self.pause_account),
             ("resumeAccount", self.resume_account),
@@ -505,12 +460,6 @@ impl ConfigureArgs {
         }
         if self.import {
             body.insert("import".into(), json!(true));
-        }
-        if let Some(spot) = self.spot {
-            body.insert("spot".into(), json!(spot));
-        }
-        if let Some(disk) = self.disk_gb {
-            body.insert("diskGb".into(), json!(disk));
         }
         if let Some(credit) = self.credit_usd {
             body.insert("creditUsd".into(), json!(credit));
@@ -561,9 +510,6 @@ impl ConfigureArgs {
                 "time-limit" => "timeLimit",
                 "cpus-per-task" => "cpusPerTask",
                 "default-host" => "defaultHost",
-                "image-family" => "imageFamily",
-                "image-project" => "imageProject",
-                "billing-export-table" => "billingExportTable",
                 "credit" | "credit-usd" => "clearCredit",
                 "remote-root" => "remoteRoot",
                 "keep-remote-runs" => "keepRemoteRuns",
@@ -574,7 +520,7 @@ impl ConfigureArgs {
             if !allowed.contains(&key)
                 || matches!(key, "token" | "key" | "tokenId" | "tokenSecret")
                 || (backend == "ssh" && key == "host")
-                || matches!(key, "spot" | "diskGb" | "creditUsd")
+                || key == "creditUsd"
             {
                 return Err(anyhow!("Cannot clear {field} for {backend}."));
             }
@@ -666,7 +612,7 @@ async fn show(backend: Backend) -> Result<Value> {
             relay::<crate::commands::up::openresearch_settings::GetOpenResearchSettings>(&(), &())
                 .await
         }
-        Backend::Colab | Backend::Gcp | Backend::Kaggle => {
+        Backend::Colab | Backend::Kaggle => {
             let path = format!("settings/{}", backend.name());
             crate::plane::local_plane::api(reqwest::Method::GET, &path, None).await
         }
@@ -697,7 +643,6 @@ async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
         ComputeCommand::Connect(ConnectArgs { check: args }) => check(&args, "connect").await?,
         ComputeCommand::Catalog(a) => return catalog(a, json_output).await,
         ComputeCommand::Prices(a) => return prices(a, json_output).await,
-        ComputeCommand::GpuZones(a) => return gpu_zones(a, json_output).await,
         ComputeCommand::Drive { command } => return drive::run(command, json_output).await,
         ComputeCommand::Doctor(args) => serde_json::to_value(
             super::compute_doctor::diagnose(
@@ -992,11 +937,6 @@ async fn connect(args: &CheckArgs) -> Result<()> {
                 account.username,
                 if account.active { " (default)" } else { "" }
             );
-        }
-        Backend::Gcp => {
-            if compute::jobs::gcp::account().await.is_none() {
-                interactive_command("gcloud", &["auth".into(), "login".into()]).await?;
-            }
         }
         Backend::Vercel => {
             eprintln!(

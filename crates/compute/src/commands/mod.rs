@@ -1914,16 +1914,6 @@ fn compute_settings_view(ssh: SshReadiness) -> Result<ComputeSettings> {
         crate::jobs::ray::AddressSource::Default => "Default localhost:8265",
     };
     let or_logged_in = account::credentials::credentials_present().unwrap_or(false);
-    let gcp_settings = crate::jobs::gcp::load_settings()
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let gcp_cli = crate::jobs::gcp::find_cli().is_some();
-    let gcp_project = gcp_settings
-        .project
-        .clone()
-        .or_else(crate::jobs::gcp::configured_project_on_disk);
-    let gcp_zone = gcp_settings.zone.unwrap_or_else(|| "gcloud default".into());
     // Paused accounts are not offered to routing.
     let colab_ready = colab_configured
         && (colab_accounts.accounts.is_empty() || colab_paused < colab_accounts.accounts.len());
@@ -1955,12 +1945,6 @@ fn compute_settings_view(ssh: SshReadiness) -> Result<ComputeSettings> {
         (true, n, Some(active)) => format!("{n} accounts, default {active}"),
         (true, n, None) => format!("{n} accounts"),
     };
-    let gcp_summary = match (gcp_cli, &gcp_project) {
-        (false, _) => "Google Cloud CLI not installed".to_string(),
-        (true, None) => "gcloud installed, no project".to_string(),
-        (true, Some(project)) => format!("Project {project} / zone {gcp_zone}"),
-    };
-
     let source_label = |s: &crate::jobs::huggingface::TokenSource| match s {
         crate::jobs::huggingface::TokenSource::Env => "HF_TOKEN env var",
         crate::jobs::huggingface::TokenSource::OpenresearchEnv => "Token from Environment tab",
@@ -2046,7 +2030,6 @@ fn compute_settings_view(ssh: SshReadiness) -> Result<ComputeSettings> {
         target("k8s", k8s_settings.is_some(), k8s_summary),
         target("slurm", slurm_host.is_some(), slurm_summary),
         target("ray", ray_configured, ray_summary),
-        target("gcp", gcp_cli && gcp_project.is_some(), gcp_summary),
         ComputeTarget {
             from_environment_tab: Some(vercel_source == Some("syncedEnv")),
             ..target("vercel", vercel_source.is_some(), vercel_summary)
@@ -2197,7 +2180,6 @@ async fn show(wiring: &Arc<Wiring>, backend: &str) -> Answer<Value> {
         "colab" => fork::colab_settings_with(true).await.map(|Json(v)| v),
         "k8s" => value(Ok(k8s_settings().await)),
         "openresearch" => (wiring.openresearch_settings)().await,
-        "gcp" => fork::gcp_settings().await.map(|Json(v)| v),
         "kaggle" => fork::kaggle_settings_with(true).await.map(|Json(v)| v),
         _ => Err(bad_request(format!("Unknown compute backend: {backend}"))),
     }
@@ -2323,9 +2305,6 @@ async fn configure(wiring: &Arc<Wiring>, backend: String, body: Value) -> Answer
         }
         "modal" => value(set_modal_token(parsed(body)?).await),
         "tinker" => value(set_tinker_key(parsed(body)?).await),
-        "gcp" => fork::set_gcp_settings(Json(parsed(body)?))
-            .await
-            .map(|Json(v)| v),
         "kaggle" => fork::configure_kaggle(body).await.map(|Json(v)| v),
         "colab" => fork::configure_colab(body).await.map(|Json(v)| v),
         _ => Err(bad_request(format!(
@@ -2402,7 +2381,7 @@ pub async fn check(
                 && value["sshKeyStatus"] == "matched"
                 && value["error"].is_null()
         }
-        "modal" | "gcp" | "vercel" => value["ready"] == true,
+        "modal" | "vercel" => value["ready"] == true,
         // Ready once some unpaused account answered with its sign-in.
         "colab" => {
             value["ready"] == true
