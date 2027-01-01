@@ -407,12 +407,6 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, call: R
     refetchInterval: 60_000,
   });
 
-  const getGcpSettingsQuery = () => queryOptions({
-    queryKey: workspaceKey("getGcpSettings"),
-    queryFn: ({ signal }) => api.getGcpSettings(signal),
-    staleTime: 30_000,
-  });
-
   const getDriveStorageSettingsQuery = () => queryOptions({
     queryKey: workspaceKey("getDriveStorageSettings"),
     queryFn: ({ signal }) => api.getDriveStorageSettings(signal),
@@ -512,7 +506,6 @@ export function createSettingsQueries(client: WorkspaceClient, api: Api, call: R
     getColabSettingsQuery,
     getKaggleSettingsQuery,
     getKaggleLiveKernelsQuery,
-    getGcpSettingsQuery,
     getCheckpointSettingsQuery,
     getDriveStorageSettingsQuery,
     getComputeRoutingSettingsQuery,

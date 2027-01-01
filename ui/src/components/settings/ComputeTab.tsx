@@ -26,7 +26,7 @@ import { ComputeActivity } from "./ComputeActivity";
 import { ChoiceGrid } from "./AgentTiles";
 import { ComputeDoctor } from "@/features/research/ComputeDoctor";
 import { ColabSection, KaggleSection } from "@/features/fork/ComputeSections";
-import { ComputeRoutingCard, CheckpointStorageCard, DriveStorageCard, ProviderPricesCard, GcpSection } from "@/features/fork/SettingsCards";
+import { ComputeRoutingCard, CheckpointStorageCard, DriveStorageCard, ProviderPricesCard } from "@/features/fork/SettingsCards";
 
 const TARGET_CARD_DESCRIPTIONS: Record<ComputeTargetId, () => string> = {
   local: m.compute_description_local,
@@ -40,11 +40,10 @@ const TARGET_CARD_DESCRIPTIONS: Record<ComputeTargetId, () => string> = {
   vercel: m.compute_description_vercel,
   openresearch: m.compute_description_openresearch,
   colab: m.compute_description_colab,
-  gcp: m.compute_description_gcp,
   kaggle: m.compute_description_kaggle,
 };
 
-const QUICK_SETUP_TARGETS: ComputeTargetId[] = ["tinker", "colab", "kaggle", "gcp", "hf", "modal", "ray", "k8s", "vercel"];
+const QUICK_SETUP_TARGETS: ComputeTargetId[] = ["tinker", "colab", "kaggle", "hf", "modal", "ray", "k8s", "vercel"];
 
 function ComputeRow({ target, name, isDefault, detail, attention, onOpen, onOpenEnvironment }: {
   target: ComputeTargetSummary;
@@ -234,7 +233,6 @@ function ComputeSetupDialog({ targetId: openedTarget, projectId, remote, cancel,
             {targetId === "k8s" && <K8sSection onEditState={updateEditState} />}
             {targetId === "vercel" && <VercelSection />}
             {targetId === "colab" && <ColabSection />}
-            {targetId === "gcp" && <GcpSection />}
             {targetId === "kaggle" && <KaggleSection />}
             {targetId === "slurm" && <div className="font-sans text-base text-text"><SlurmSection /></div>}
             {targetId === "openresearch" && <div className="font-sans text-base text-text"><OpenResearchSection remote={remote} /></div>}

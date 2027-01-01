@@ -160,12 +160,6 @@
       "path": "/api/settings/fork-lit-sources"
     },
     {
-      "path": "/api/settings/gcp"
-    },
-    {
-      "path": "/api/settings/gcp/instances/stop"
-    },
-    {
       "path": "/api/settings/kaggle"
     },
     {
@@ -8944,7 +8938,6 @@
         "ray",
         "vercel",
         "openresearch",
-        "gcp",
         "kaggle"
       ]
     },
@@ -10400,7 +10393,7 @@
             "string",
             "null"
           ],
-          "description": "orx-supervised executor: `hf` (Hugging Face Jobs,\nbilled to your HF account), `modal` (a Modal Sandbox on your own Modal\naccount, billed per second), `k8s` (a Job on your own Kubernetes\ncluster), `ssh` (a detached process on one of your own boxes), `slurm`\n(a batch job on your Slurm cluster, submitted via its login node),\n`ray` (a job on your Ray cluster, via the Ray Jobs API), `vercel` (a\nCPU-only Vercel Sandbox microVM on your own Vercel project), `openresearch`\n(an ephemeral OpenResearch GPU/CPU box billed to your org; needs\n`orx login`), `tinker` (a local controller using remote Tinker model\ncompute), `colab` (a Google Colab GPU/TPU runtime through the `colab`\nCLI), `kaggle` (a private Kaggle kernel through the `kaggle` CLI, on one\nof your saved Kaggle accounts), or `local` (a detached process on this\nmachine). k8s, ssh, slurm, ray, openresearch, tinker, colab, kaggle, and\nlocal are local experiments only. The run engine in the OpenResearch server submits\nthe job (colab, kaggle and gcp through a controller on this machine) and records its status\nand logs locally. Omitted on a local experiment: launches on\nthe configured default compute target, if set."
+          "description": "orx-supervised executor: `hf` (Hugging Face Jobs,\nbilled to your HF account), `modal` (a Modal Sandbox on your own Modal\naccount, billed per second), `k8s` (a Job on your own Kubernetes\ncluster), `ssh` (a detached process on one of your own boxes), `slurm`\n(a batch job on your Slurm cluster, submitted via its login node),\n`ray` (a job on your Ray cluster, via the Ray Jobs API), `vercel` (a\nCPU-only Vercel Sandbox microVM on your own Vercel project), `openresearch`\n(an ephemeral OpenResearch GPU/CPU box billed to your org; needs\n`orx login`), `tinker` (a local controller using remote Tinker model\ncompute), `colab` (a Google Colab GPU/TPU runtime through the `colab`\nCLI), `kaggle` (a private Kaggle kernel through the `kaggle` CLI, on one\nof your saved Kaggle accounts), or `local` (a detached process on this\nmachine). k8s, ssh, slurm, ray, openresearch, tinker, colab, kaggle, and\nlocal are local experiments only. The run engine in the OpenResearch server submits\nthe job (colab and kaggle through a controller on this machine) and records its status\nand logs locally. Omitted on a local experiment: launches on\nthe configured default compute target, if set."
         },
         "flavor": {
           "type": [

@@ -1185,11 +1185,10 @@ fn spawn_background_tasks(check_updates: bool) {
             account::telemetry::retry_outbox(crate::OWNERS);
         }
     });
-    // A Colab runtime or Google Cloud VM outliving its run keeps billing.
+    // A Colab runtime outliving its run keeps billing.
     tokio::spawn(async {
         loop {
             compute::jobs::colab_runtimes::reap_orphans().await;
-            compute::jobs::gcp::reap_orphans().await;
             tokio::time::sleep(compute::jobs::colab_runtimes::REAP_INTERVAL).await;
         }
     });

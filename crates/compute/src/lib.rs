@@ -38,7 +38,6 @@ pub const BACKENDS: &[&str] = &[
     "ray",
     "vercel",
     "openresearch",
-    "gcp",
     "kaggle",
 ];
 
@@ -50,7 +49,6 @@ pub const FLAVORED_BACKENDS: &[&str] = &[
     "ray",
     "vercel",
     "openresearch",
-    "gcp",
     "kaggle",
 ];
 
@@ -533,31 +531,6 @@ backend_adapter!(
     _command | prepare::openresearch::launch_spec(spec).await
 );
 
-backend_adapter!(
-    GcpCompute,
-    "gcp",
-    "Google Cloud",
-    true,
-    false,
-    preflight | args | {
-        if let Some(flavor) = args.flavor.as_deref() {
-            crate::jobs::gcp::parse_flavor(flavor)?;
-        }
-        let settings = crate::jobs::gcp::load_settings()?.unwrap_or_default();
-        let check = crate::jobs::gcp::preflight(&settings).await;
-        if !check.compute_ready {
-            return Ok(not_ready(check.error.unwrap_or_else(|| {
-                "Google Cloud is not ready. Run `orx compute test gcp`.".to_string()
-            })));
-        }
-        ready()
-    },
-    prepare | args,
-    source,
-    run_id,
-    command | crate::controller_runs::gcp_launch_spec(args, source, run_id, command).await
-);
-
 fn kind(id: &str) -> Result<Box<dyn ComputeBackend>> {
     match id {
         "local" => Ok(Box::new(LocalCompute)),
@@ -571,7 +544,6 @@ fn kind(id: &str) -> Result<Box<dyn ComputeBackend>> {
         "ray" => Ok(Box::new(RayCompute)),
         "vercel" => Ok(Box::new(VercelCompute)),
         "openresearch" => Ok(Box::new(OpenResearchCompute)),
-        "gcp" => Ok(Box::new(GcpCompute)),
         "kaggle" => Ok(Box::new(KaggleCompute)),
         _ => Err(anyhow!("Unknown compute backend '{id}'.")),
     }
@@ -749,7 +721,7 @@ pub fn validate_run_args(spec: &RunSpec) -> Result<()> {
                  slurm (your Slurm cluster), ray (a Ray Jobs cluster), \
                  vercel (Vercel Sandbox microVMs), \
                  openresearch (an ephemeral OpenResearch box), tinker (local controller with remote model compute), \
-                 colab (a Google Colab GPU runtime), gcp (a Google Cloud GPU VM), kaggle (a Kaggle kernel), local (this machine)."
+                 colab (a Google Colab GPU runtime), kaggle (a Kaggle kernel), local (this machine)."
             ));
         }
     }

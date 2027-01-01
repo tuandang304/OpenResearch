@@ -12,7 +12,7 @@ each provider's remaining credit and per-hour GPU prices.
   just failed with a capacity error, and use the next one.
 - Never start a run that its provider's credit cannot finish. An offer's
   `runwayHours` is how long the provider's remaining balance lasts at that
-  rate: Colab compute units, or the Google Cloud credit the user entered. When
+  rate: Colab compute units, or the Modal credit the user entered. When
   the expected duration plus a 25% margin exceeds it, and the run does not
   checkpoint and resume, choose another provider or a cheaper flavor. Subtract
   runs already in flight on that provider (Colab's `balance.burningPerHour`).
@@ -21,8 +21,7 @@ each provider's remaining credit and per-hour GPU prices.
   limited by their hardware and quota.
 - `estimated: true` marks a published or third-party price, not the account's
   own rate. Re-read with `--fresh` before a long or expensive launch.
-- Smoke-test and debug on the cheapest option (`local`, Colab `cpu`/`t4`, a
-  Google Cloud `t4`)
+- Smoke-test and debug on the cheapest option (`local`, Colab `cpu`/`t4`)
   before spending on large GPUs.
 - Independent experiments may run at the same time on different providers to
   finish sooner. Never split one experiment's run across providers.

@@ -1,4 +1,4 @@
-// Colab, Google Cloud and Kaggle settings API, owned by the tuandang304 fork.
+// Colab and Kaggle settings API, owned by the tuandang304 fork.
 // Re-exported from api.ts and spread into each workspace's API; see docs/fork-maintenance.md.
 
 export interface ColabAccelerator {
@@ -76,62 +76,6 @@ export interface ColabAccount {
   error: string | null;
 }
 
-export interface GcpInstance {
-  name: string;
-  zone: string;
-  status: string;
-  machineType: string;
-  externalIp: string | null;
-  runId: string | null;
-  gpu: string | null;
-  gpuCount: number;
-}
-
-export interface GcpSettings {
-  settings: {
-    project: string | null;
-    zone: string | null;
-    spot: boolean;
-    imageFamily: string | null;
-    imageProject: string | null;
-    diskGb: number | null;
-    creditUsd: number | null;
-    creditAsOf: number | null;
-    billingExportTable: string | null;
-  };
-  preflight: {
-    cliPath: string | null;
-    account: string | null;
-    project: string | null;
-    zone: string;
-    computeReady: boolean;
-    error: string | null;
-  };
-  ready: boolean;
-  /** VMs orx created that still exist; `null` when they could not be listed. */
-  instances: GcpInstance[] | null;
-  billing: { id: string; name: string | null; open: boolean | null; enabled: boolean } | null;
-  /** What is left to spend; `null` until the user enters the credit. */
-  balance: {
-    availableUsd: number;
-    creditUsd: number;
-    asOf: number;
-    spentUsd: number;
-    source: "export" | "estimate";
-    error: string | null;
-  } | null;
-  gpus: { id: string; label: string; vramGb: number; usdPerHour: number }[];
-}
-
-export type GcpSettingsUpdate = {
-  project?: string;
-  zone?: string;
-  spot?: boolean;
-  creditUsd?: number;
-  clearCredit?: boolean;
-  billingExportTable?: string;
-};
-
 export interface KaggleAccelerator {
   id: string;
   kind: "cpu" | "gpu" | "tpu";
@@ -194,7 +138,7 @@ export interface KaggleLiveKernel {
   url: string;
 }
 
-/** Where Google Cloud and Modal runs save `$ORX_CHECKPOINT_DIR`. */
+/** Where Modal runs save `$ORX_CHECKPOINT_DIR`. */
 export type CheckpointSettings =
   | { enabled: false }
   | {

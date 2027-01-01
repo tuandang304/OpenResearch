@@ -110,9 +110,9 @@ export interface DelegationPolicy {
   harnesses: DelegationRule[];
 }
 
-// Fork-owned compute settings (Colab, GCP, Kaggle).
+// Fork-owned compute settings (Colab, Kaggle).
 export * from "@/features/fork/computeApi";
-import type { CheckpointSettings, ColabSettings, DriveStorageSettings, DriveStorageUpdate, GcpSettings, GcpSettingsUpdate, KaggleLiveKernel, KaggleSettings, NewKaggleAccount } from "@/features/fork/computeApi";
+import type { CheckpointSettings, ColabSettings, DriveStorageSettings, DriveStorageUpdate, KaggleLiveKernel, KaggleSettings, NewKaggleAccount } from "@/features/fork/computeApi";
 
 export interface DiagnosticReport {
   backend: string;
@@ -143,14 +143,6 @@ function createResearchApi(get: Get, post: Post) {
 }
 
 function createForkComputeApi(get: Get, post: Post) {
-  const getGcpSettings = (signal?: AbortSignal) => get<GcpSettings>("/api/settings/gcp", signal);
-
-  const saveGcpSettings = (update: GcpSettingsUpdate) =>
-    post<GcpSettings>("/api/settings/gcp", update);
-
-  const stopGcpInstance = (zone: string, name: string) =>
-    post<{ ok: true }>("/api/settings/gcp/instances/stop", { zone, name });
-
   const getCheckpointSettings = (signal?: AbortSignal) =>
     get<CheckpointSettings>("/api/settings/checkpoints", signal);
 
@@ -212,9 +204,6 @@ function createForkComputeApi(get: Get, post: Post) {
     post<KaggleSettings>("/api/settings/kaggle/accounts/remove", { username });
 
   return {
-    getGcpSettings,
-    saveGcpSettings,
-    stopGcpInstance,
     getCheckpointSettings,
     saveCheckpointSettings,
     getDriveStorageSettings,

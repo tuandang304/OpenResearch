@@ -19,7 +19,6 @@ export const TARGET_KIND: Record<ComputeTargetId, string> = {
   vercel: "vercel_job",
   openresearch: "openresearch_job",
   colab: "colab_job",
-  gcp: "gcp_job",
   kaggle: "kaggle_job",
 };
 

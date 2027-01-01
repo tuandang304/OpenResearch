@@ -190,11 +190,6 @@ enum Command {
     #[command(name = "remote-host", hide = true)]
     RemoteHost(RemoteHostArgs),
 
-    /// Internal: the controller of a Google Cloud run, which the run engine
-    /// starts with the run's `gcp-run.json`.
-    #[command(name = "gcp-run", hide = true)]
-    GcpRun { spec: std::path::PathBuf },
-
     /// Internal: writes what orx gives agents as JSON, for `scripts/agent-surface.ts`.
     #[command(name = "agent-surface", hide = true)]
     AgentSurface { out: std::path::PathBuf },
@@ -1444,15 +1439,6 @@ async fn run_cli() {
         }
         return;
     }
-    if let Command::GcpRun { spec } = &command {
-        match compute::prepare::gcp::run_controller(spec).await {
-            Ok(code) => std::process::exit(code),
-            Err(err) => {
-                println!("[orx] {err}");
-                std::process::exit(1);
-            }
-        }
-    }
     if let Command::PublishBranch(args) = &command {
         let publish = || -> system::error::Result<()> {
             let lock = system::lock::open_lifecycle_lock()?;
@@ -1690,7 +1676,6 @@ fn command_name(command: &Command) -> &'static str {
         Command::AntigravityGate => "antigravity-gate",
         Command::PublishBranch(_) => "publish-branch",
         Command::RemoteHost(_) => "remote-host",
-        Command::GcpRun { .. } => "gcp-run",
         Command::AgentSurface { .. } => "agent-surface",
         Command::Schema { .. } => "schema",
     }
@@ -1778,7 +1763,6 @@ async fn dispatch(command: Command) -> system::error::Result<()> {
         Command::AlphaxivMcp => unreachable!("handled before dispatch"),
         Command::PublishBranch(_) => unreachable!("handled before dispatch"),
         Command::RemoteHost(_) => unreachable!("handled before dispatch"),
-        Command::GcpRun { .. } => unreachable!("handled before dispatch"),
         Command::AgentSurface { out } => local::agent_surface::write(&out),
         Command::Schema {
             check_frozen: true, ..

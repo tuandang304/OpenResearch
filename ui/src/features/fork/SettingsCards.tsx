@@ -1,6 +1,6 @@
 import { showAlert } from "@/utils/showAlert";
 import { useWorkspace } from "@/hooks/useWorkspace";
-// Routing, provider prices and GCP settings
+// Routing and provider prices settings
 // cards, owned by the tuandang304 fork. Kept out of SettingsPage.tsx so upstream
 // edits there merge cleanly; see docs/fork-maintenance.md.
 import { cn } from "@/components/ui/cn";
@@ -12,11 +12,10 @@ import {
   ArrowDown,
   ArrowUp,
   RefreshCw,
-  Square,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { fmtNumber, type ComputeTargetId, type ComputeTargetSummary, type Harness, type HarnessFailover, type HarnessId, type CheckpointSettings, type DriveStorageSettings, type DriveStorageUpdate, type GcpSettings, type GcpSettingsUpdate, type DelegationPolicy, type DelegationRule, type OptionChoice, harnessModelLabel, modelLabel, reasoningFor } from "@/api/api";
+import { fmtNumber, type ComputeTargetId, type ComputeTargetSummary, type Harness, type HarnessFailover, type HarnessId, type CheckpointSettings, type DriveStorageSettings, type DriveStorageUpdate, type DelegationPolicy, type DelegationRule, type OptionChoice, harnessModelLabel, modelLabel, reasoningFor } from "@/api/api";
 import { isRecord } from "@/utils/workspaceState";
 import { m } from "@/paraglide/messages.js";
 import { fmtUnits } from "@/features/fork/ComputeSections";
@@ -34,7 +33,7 @@ import {
   Spinner,
   Switch,
 } from "@/components/ui";
-import { COMPUTE_DIAGNOSTIC_CLASS_NAME, FORM_CLASS_NAME, PROJECT_DEFAULT_ROW_CLASS_NAME, SETTINGS_CARD_CLASS_NAME } from "./settingsStyles";
+import { COMPUTE_DIAGNOSTIC_CLASS_NAME, PROJECT_DEFAULT_ROW_CLASS_NAME, SETTINGS_CARD_CLASS_NAME } from "./settingsStyles";
 import { TARGET_KIND } from "@/components/settings/TargetLogo";
 import { harnessStatus } from "@/components/settings/AgentList";
 
@@ -829,290 +828,6 @@ export function ProviderPricesCard() {
       )}
       {error && <div className="error">{error}</div>}
     </div>
-  );
-}
-
-/** Google Cloud: gcloud sign-in, project and zone, Spot VMs, the GPUs a run
- * can ask for, and the VMs orx created that still exist. */
-export function GcpSection() {
-  const { queryClient } = useWorkspace();
-  const { getGcpSettingsQuery } = useWorkspace().queries;
-  const { getGcpSettings, saveGcpSettings, stopGcpInstance } = useWorkspace().api;
-  const options = getGcpSettingsQuery();
-  const query = useQuery(options);
-  const data: GcpSettings | null = query.data ?? null;
-  const [project, setProject] = useState("");
-  const [zone, setZone] = useState("");
-  const [credit, setCredit] = useState("");
-  const [exportTable, setExportTable] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [deleting, setDeleting] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!data) return;
-    setProject(data.settings.project ?? "");
-    setZone(data.settings.zone ?? "");
-    setExportTable(data.settings.billingExportTable ?? "");
-    setCredit("");
-  }, [data]);
-
-  async function refresh() {
-    setRefreshing(true);
-    setError(null);
-    try {
-      queryClient.setQueryData(options.queryKey, await getGcpSettings());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRefreshing(false);
-    }
-  }
-
-  async function save(update: GcpSettingsUpdate) {
-    setSaving(true);
-    setError(null);
-    try {
-      queryClient.setQueryData(options.queryKey, await saveGcpSettings(update));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function deleteInstance(zone: string, name: string) {
-    if (!window.confirm(m.settings_gcp_delete_confirm({ name }))) return;
-    setDeleting(name);
-    setError(null);
-    try {
-      await stopGcpInstance(zone, name);
-      queryClient.setQueryData(options.queryKey, await getGcpSettings());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setDeleting(null);
-    }
-  }
-
-  if (query.isPending) {
-    return (
-      <LoadingRow>
-        <Spinner /> {m.common_checking()}
-      </LoadingRow>
-    );
-  }
-  if (!data) return <div className="error">{query.error?.message ?? error}</div>;
-  const { preflight } = data;
-  const unchanged = project === (data.settings.project ?? "") && zone === (data.settings.zone ?? "");
-  return (
-    <>
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge variant={data.ready ? "success" : "warning"}>
-          {data.ready
-            ? m.settings_page_ready_to_use()
-            : !preflight.cliPath
-              ? m.settings_gcp_not_installed()
-              : !preflight.account
-                ? m.settings_gcp_not_signed_in()
-                : m.settings_gcp_not_ready()}
-        </Badge>
-        {preflight.account && <span className="truncate text-sm text-subtext">{preflight.account}</span>}
-        <div className="flex-1" />
-        <Button size="small" onClick={() => void refresh()} disabled={refreshing}>
-          <RefreshCw size={12} className={refreshing ? "animate-[spin_0.9s_linear_infinite]" : ""} /> {m.settings_page_refresh()}
-        </Button>
-      </div>
-      {preflight.error && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{preflight.error}</p>}
-      {data.ready && (
-        <div className="mt-4 rounded-lg border border-border bg-surface px-4 py-3">
-          <div className="text-sm text-subtext">{m.settings_gcp_available()}</div>
-          <div className={cn("mt-1 text-2xl font-semibold tabular-nums", data.balance && data.balance.availableUsd <= 0 ? "text-accent-red" : "text-text")}>
-            {data.balance ? `≈ ${fmtUsd(data.balance.availableUsd)}` : "—"}
-          </div>
-          {data.balance ? (
-            <div className="mt-0.5 text-sm text-subtext">
-              {m.settings_gcp_balance_detail({
-                credit: fmtUsd(data.balance.creditUsd),
-                date: new Date(data.balance.asOf).toLocaleDateString(),
-                spent: fmtUsd(data.balance.spentUsd),
-              })}{" "}
-              {data.balance.source === "export" ? m.settings_gcp_source_export() : m.settings_gcp_source_estimate()}
-            </div>
-          ) : (
-            <div className="mt-0.5 text-sm text-subtext">{m.settings_gcp_no_credit()}</div>
-          )}
-          {data.balance?.error && <div className="mt-1 text-sm text-subtext">{data.balance.error}</div>}
-          {data.billing && (
-            <div className="mt-1 text-sm text-subtext">
-              {data.billing.enabled
-                ? m.settings_gcp_billing_account({ name: data.billing.name ?? data.billing.id })
-                : m.settings_gcp_billing_disabled()}
-            </div>
-          )}
-          <form
-            className="mt-3 flex flex-wrap items-end gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const amount = Number(credit);
-              if (credit.trim() && Number.isFinite(amount) && amount >= 0) void save({ creditUsd: amount });
-            }}
-          >
-            <label className="flex min-w-48 flex-1 flex-col gap-1 text-sm">
-              {m.settings_gcp_credit_label()}
-              <Input
-                type="number"
-                min="0"
-                step="0.01"
-                inputMode="decimal"
-                value={credit}
-                onChange={(event) => setCredit(event.target.value)}
-                placeholder={data.settings.creditUsd != null ? String(data.settings.creditUsd) : "300.00"}
-              />
-            </label>
-            <Button type="submit" disabled={saving || !credit.trim()}>
-              {m.common_save()}
-            </Button>
-            {data.settings.creditUsd != null && (
-              <Button type="button" variant="ghost" disabled={saving} onClick={() => void save({ clearCredit: true })}>
-                {m.settings_gcp_clear_credit()}
-              </Button>
-            )}
-          </form>
-          <p className="mt-1.5 mb-0 text-sm text-subtext">{m.settings_gcp_credit_hint()}</p>
-          <form
-            className="mt-3 flex flex-wrap items-end gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void save({ billingExportTable: exportTable });
-            }}
-          >
-            <label className="flex min-w-48 flex-1 flex-col gap-1 text-sm">
-              {m.settings_gcp_export_label()}
-              <Input
-                type="text"
-                value={exportTable}
-                onChange={(event) => setExportTable(event.target.value)}
-                placeholder="my-project.billing.gcp_billing_export_v1_XXXX"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <Button type="submit" disabled={saving || exportTable === (data.settings.billingExportTable ?? "")}>
-              {m.common_save()}
-            </Button>
-          </form>
-          <p className="mt-1.5 mb-0 text-sm text-subtext">{m.settings_gcp_export_hint()}</p>
-        </div>
-      )}
-      {!preflight.cliPath && (
-        <p className="mt-3 mb-0 text-sm text-subtext">
-          {m.settings_gcp_install_hint()} <code>gcloud auth login</code>
-        </p>
-      )}
-      <form
-        className={FORM_CLASS_NAME}
-        onSubmit={(event) => {
-          event.preventDefault();
-          void save({ project, zone });
-        }}
-      >
-        <label>
-          {m.settings_gcp_project()}
-          <Input
-            type="text"
-            value={project}
-            onChange={(event) => setProject(event.target.value)}
-            placeholder={preflight.project ?? "my-project-id"}
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </label>
-        <label>
-          {m.settings_gcp_zone()}
-          <Input
-            type="text"
-            value={zone}
-            onChange={(event) => setZone(event.target.value)}
-            placeholder={preflight.zone}
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </label>
-        <p className="m-0 text-sm text-subtext">{m.settings_gcp_location_hint()}</p>
-        <div className="actions">
-          <Button variant="primary" type="submit" disabled={saving || unchanged}>
-            {saving ? m.common_saving() : m.common_save()}
-          </Button>
-        </div>
-      </form>
-      <div className="mt-4 flex items-center justify-between gap-6">
-        <div>
-          <div className="text-sm font-medium">{m.settings_gcp_spot()}</div>
-          <p className="mt-0.5 mb-0 text-sm text-subtext">{m.settings_gcp_spot_hint()}</p>
-        </div>
-        <Switch
-          type="button"
-          checked={data.settings.spot}
-          aria-label={m.settings_gcp_spot()}
-          disabled={saving}
-          onClick={() => void save({ spot: !data.settings.spot })}
-        />
-      </div>
-      {data.instances && (
-        <div className="mt-4">
-          <p className="mt-0 mb-2 text-sm font-medium text-subtext">{m.settings_gcp_instances()}</p>
-          {data.instances.length === 0 ? (
-            <p className="m-0 text-sm text-subtext">{m.settings_gcp_no_instances()}</p>
-          ) : (
-            <ul className="m-0 flex list-none flex-col gap-1.5 p-0 text-sm">
-              {data.instances.map((instance) => (
-                <li key={instance.name} className="flex items-center gap-3 rounded-md border border-border px-3 py-2">
-                  <code>{instance.machineType}</code>
-                  <span className="min-w-0 flex-1 truncate text-subtext">
-                    {instance.zone} · {instance.status}
-                    {instance.runId && <> · {m.settings_gcp_instance_run({ run: instance.runId.slice(0, 8) })}</>}
-                  </span>
-                  <Button
-                    size="small"
-                    disabled={deleting === instance.name}
-                    onClick={() => void deleteInstance(instance.zone, instance.name)}
-                  >
-                    {deleting === instance.name ? <Spinner /> : <Square size={12} />} {m.settings_gcp_delete()}
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <p className="mt-2 mb-0 text-sm text-subtext">{m.settings_gcp_auto_delete()}</p>
-        </div>
-      )}
-      <div className="mt-4 overflow-x-auto">
-        <table className="gcp-gpus w-full border-collapse text-sm">
-          <thead>
-            <tr className="text-subtext [&_th]:border-b [&_th]:border-border [&_th]:pb-1.5 [&_th]:font-medium">
-              <th className="text-start">{m.settings_prices_col_flavor()}</th>
-              <th className="text-start">{m.settings_prices_col_gpu()}</th>
-              <th className="text-end">{m.settings_colab_col_memory()}</th>
-              <th className="text-end">{m.settings_prices_col_price()}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {[...data.gpus].sort((a, b) => a.usdPerHour - b.usdPerHour).map((gpu) => (
-              <tr key={gpu.id} className="[&_td]:border-b [&_td]:border-border [&_td]:py-1.5">
-                <td><code>{gpu.id}</code></td>
-                <td>{gpu.label}</td>
-                <td className="text-end tabular-nums">{m.settings_colab_memory_gb({ gb: fmtNumber(gpu.vramGb) })}</td>
-                <td className="text-end tabular-nums">≈ {m.settings_prices_per_hour({ price: fmtUsd(gpu.usdPerHour) })}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <p className="mt-2 mb-0 text-sm text-subtext">{m.settings_gcp_prices_note()}</p>
-      </div>
-      {error && <div className="error mt-2.5">{error}</div>}
-    </>
   );
 }
 
